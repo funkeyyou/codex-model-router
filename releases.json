@@ -1,6 +1,15 @@
 {
-  "latest": "1.48.5",
+  "latest": "1.48.6",
   "releases": [
+    {
+      "version": "1.48.6",
+      "date": "2026-11-29",
+      "changes": [
+        "提高路由器本機請求與歷史快照的預設上限（由 128 MiB 調高至 256 MiB），減少長對話累積截圖後在 HTTP、zstd 解壓或快照重建階段誤撞 413 的情況。",
+        "WebSocket 單則訊息上限改為跟隨 settings.json 的 maxHttpBodyBytes（最高 512 MiB），未手動設定 maxHistoryBytes 時預設歷史預算也會同步放大；超限訊框改以 1009 關閉並寫入診斷紀錄，不再誤報成 1002 幀無效。",
+        "413 錯誤訊息與診斷紀錄（router.err.log、/healthz）會顯示實際上限與接收／壓縮大小，並說明長對話截圖累積與 maxHttpBodyBytes 調整方向。"
+      ]
+    },
     {
       "version": "1.48.5",
       "date": "2026-11-27",

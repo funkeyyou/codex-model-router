@@ -58,10 +58,10 @@ test("標頭一到就拒絕超過上限的訊框，不必等資料收完", () =>
   const header = Buffer.alloc(10);
   header[0] = 0x81;
   header[1] = 127;
-  header.writeBigUInt64BE(BigInt(200 * 1024 * 1024), 2);
+  header.writeBigUInt64BE(BigInt(300 * 1024 * 1024), 2);
   const reader = createWebSocketFrameReader();
-  assert.throws(() => reader.push(header), /超過路由器限制/);
-  assert.throws(() => webSocketFrameLength(header, 1024), /超過路由器限制/);
+  assert.throws(() => reader.push(header), { code: "WS_MESSAGE_TOO_LARGE", message: /超過路由器限制/ });
+  assert.throws(() => webSocketFrameLength(header, 1024), { code: "WS_MESSAGE_TOO_LARGE", message: /超過路由器限制/ });
 });
 
 test("握手回應後面緊跟的訊框（leftover）會在下一塊資料到達時一起解析", () => {
@@ -83,7 +83,7 @@ test("握手後殘留的資料就算帶著超大標頭，也不會在建構時�
   const header = Buffer.alloc(10);
   header[0] = 0x81;
   header[1] = 127;
-  header.writeBigUInt64BE(BigInt(200 * 1024 * 1024), 2);
+  header.writeBigUInt64BE(BigInt(300 * 1024 * 1024), 2);
   const reader = createWebSocketFrameReader(header);
   assert.throws(() => reader.push(Buffer.from([0])), /超過路由器限制/, "由呼叫端的錯誤處理接住");
 });

@@ -519,9 +519,9 @@ API Key 只有目前的 Windows 用户账号解得开，换账号或搬到别台
   重复加入工具结果；若对应快照已不存在，会明确要求重新送出完整对话。
   1.21.0 起取消会关闭该上游 WebSocket，避免迟到的旧事件混进下一轮；切换官方模型时
   重播完整历史。GPT 的 HTTP/SSE 回退同样检查终止事件，提早结束会明确反馈失败。
-  HTTP 接收与 zstd 解压默认上限为 128 MiB；历史快照依序列化位元组计帐，总预算
-  128 MiB、30 分钟过期，同时保留原本最多 32 组、每组 4 个回应的限制。可在 settings.json
-  设置 `maxHttpBodyBytes`（最高 512 MiB）、`maxHistoryBytes`、`historyTtlMs`，重启路由器后生效。
+  HTTP 接收、zstd 解压与 WebSocket 单则讯息默认上限均为 256 MiB；历史快照依序列化位元组计帐，总预算
+  默认 256 MiB（并随调高的 `maxHttpBodyBytes` 同步放大）、30 分钟过期，同时保留原本最多 32 组、每组 4 个回应的限制。可在 settings.json
+  设置 `maxHttpBodyBytes`（最高 512 MiB，同时作用于 HTTP、zstd 解压与 WebSocket）、`maxHistoryBytes`、`historyTtlMs`，重启路由器后生效。
   这些是路由器的资源限制，不改 Codex 的上下文设置；快照淘汰后要求完整重送，不截断内容。
 - **可定位的网路错误**——DNS、TLS、连线中断、逾时与登录验证遭拒分开反馈，附诊断 ID。
   `/healthz` 的 `stats.lastError` 与 `router.err.log` 可对照时间、上游主机、阶段与原因码，

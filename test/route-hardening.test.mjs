@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
+import net from "node:net";
 import { zstdCompressSync } from "node:zlib";
 import { loadPayloads, loadRouterWith } from "./helpers/payloads.mjs";
 
@@ -393,7 +394,95 @@ test("真實 HTTP：GPT 截斷通知、官方搜尋/筆記透傳、壓縮錯誤�
   for (const path of ["/v1/responses", "/v1/images/generations", "/v1/alpha/search"]) {
     assert.equal((await post(path, "x".repeat(201))).status, 413);
   }
-  assert.equal((await post("/v1/responses", zstdCompressSync(Buffer.alloc(400)), { "content-encoding": "zstd" })).status, 413);
+  const compressedTooLarge = zstdCompressSync(Buffer.alloc(400));
+  const decompressed413 = await post("/v1/responses", compressedTooLarge, { "content-encoding": "zstd" });
+  assert.equal(decompressed413.status, 413);
+  const errorBody = await decompressed413.json();
+  assert.equal(errorBody.error.code, "router_request_too_large");
+  assert.match(errorBody.error.message, /200 B/);
+  assert.match(errorBody.error.message, /maxHttpBodyBytes/);
+  const health = await (await fetch(`${base}/healthz`)).json();
+  assert.equal(health.stats.lastError.code, "router_request_too_large");
+  assert.deepEqual(health.stats.lastError.requestLimit, {
+    kind: "decompressed",
+    limitBytes: 200,
+    receivedBytes: compressedTooLarge.length,
+  });
   assert.equal((await post("/v1/responses", "invalid", { "content-encoding": "zstd" })).status, 400);
   assert.equal(seen.length, before);
+});
+
+async function sendWsAndReadClose(port, payload) {
+  const socket = net.connect(port, "127.0.0.1");
+  await once(socket, "connect");
+  const closed = new Promise((resolve, reject) => {
+    let raw = Buffer.alloc(0);
+    let upgraded = false;
+    const wsChunks = [];
+    socket.on("error", reject);
+    socket.on("data", (chunk) => {
+      if (!upgraded) {
+        raw = Buffer.concat([raw, chunk]);
+        const end = raw.indexOf("\r\n\r\n");
+        if (end === -1) return;
+        upgraded = true;
+        assert.match(raw.subarray(0, end).toString("utf8"), /^HTTP\/1\.1 101 /);
+        const extra = raw.subarray(end + 4);
+        if (extra.length) wsChunks.push(extra);
+        socket.write(payload);
+        return;
+      }
+      wsChunks.push(chunk);
+    });
+    socket.on("end", () => resolve(Buffer.concat(wsChunks)));
+  });
+  socket.write(
+    "GET /v1/responses HTTP/1.1\r\n" +
+    `Host: 127.0.0.1:${port}\r\n` +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+    "Sec-WebSocket-Version: 13\r\n\r\n",
+  );
+  const frames = router.parseWebSocketFrames(await closed).frames;
+  socket.destroy();
+  const close = frames.find((frame) => frame.opcode === 0x8);
+  assert.ok(close && close.payload.length >= 2, "應收到 WebSocket Close 訊框");
+  return close.payload.readUInt16BE(0);
+}
+
+test("WebSocket 上限與歷史預設預算跟隨 maxHttpBodyBytes，超限訊框回 1009 並記錄診斷", async (t) => {
+  const raisedBytes = 384 * 1024 * 1024;
+  const raised = await loadRouterWith({ maxHttpBodyBytes: raisedBytes });
+  assert.equal(raised.historyCacheInfo().maxBytes, raisedBytes);
+  const header = Buffer.alloc(10);
+  header[0] = 0x81;
+  header[1] = 127;
+  header.writeBigUInt64BE(300n * 1024n * 1024n, 2);
+  assert.equal(raised.webSocketFrameLength(header), 10 + 300 * 1024 * 1024);
+  header.writeBigUInt64BE(400n * 1024n * 1024n, 2);
+  assert.throws(() => raised.webSocketFrameLength(header), { code: "WS_MESSAGE_TOO_LARGE" });
+
+  const explicitHistory = await loadRouterWith({ maxHttpBodyBytes: raisedBytes, maxHistoryBytes: 64 * 1024 * 1024 });
+  assert.equal(explicitHistory.historyCacheInfo().maxBytes, 64 * 1024 * 1024);
+
+  const instance = await loadRouterWith({ maxHttpBodyBytes: 200 });
+  const server = instance.routerServer;
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const port = server.address().port;
+
+  const singleTooBig = instance.encodeMaskedWebSocketFrame(0x1, Buffer.alloc(250, 0x61));
+  assert.equal(await sendWsAndReadClose(port, singleTooBig), 1009);
+  let health = await (await fetch(`http://127.0.0.1:${port}/healthz`)).json();
+  assert.equal(health.stats.lastError.code, "router_request_too_large");
+  assert.equal(health.stats.lastError.transport, "websocket");
+  assert.deepEqual(health.stats.lastError.requestLimit, { kind: "websocket", limitBytes: 200, receivedBytes: 250 });
+
+  const part1 = instance.encodeMaskedWebSocketFrame(0x1, Buffer.alloc(120, 0x61));
+  part1[0] &= 0x7f;
+  const part2 = instance.encodeMaskedWebSocketFrame(0x0, Buffer.alloc(120, 0x62));
+  assert.equal(await sendWsAndReadClose(port, Buffer.concat([part1, part2])), 1009);
+  health = await (await fetch(`http://127.0.0.1:${port}/healthz`)).json();
+  assert.deepEqual(health.stats.lastError.requestLimit, { kind: "websocket", limitBytes: 200, receivedBytes: 240 });
 });

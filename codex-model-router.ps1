@@ -176,7 +176,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.48.5";
+const INSTALLER_VERSION = "1.48.6";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -11229,8 +11229,38 @@ const authValidationTtlMs = 5 * 60 * 1000;
 const maxRememberedThreads = 2048;
 const maxValidatedAuthDigests = 64;
 const maxPendingMessages = 8;
+const defaultMaxHttpBodyBytes = 256 * 1024 * 1024;
+const maxAllowedHttpBodyBytes = 512 * 1024 * 1024;
 const maxHttpBodyBytes = Number.isSafeInteger(settings.maxHttpBodyBytes) && settings.maxHttpBodyBytes > 0
-  ? Math.min(settings.maxHttpBodyBytes, 512 * 1024 * 1024) : 128 * 1024 * 1024;
+  ? Math.min(settings.maxHttpBodyBytes, maxAllowedHttpBodyBytes) : defaultMaxHttpBodyBytes;
+
+function formatByteSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes >= 1024 * 1024) {
+    const mib = bytes / (1024 * 1024);
+    return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+function requestTooLargeError(kind, bytes, limit) {
+  const limitText = formatByteSize(limit);
+  const receivedText = Number.isFinite(bytes) ? formatByteSize(bytes) : "";
+  const hint = "長對話累積的工具截圖或大型附件都可能超限；可開新對話、縮小附件，或在 settings.json 調高 maxHttpBodyBytes（最高 512 MiB）。";
+  const prefix = kind === "decompressed"
+    ? `解壓後的請求超過路由器本機上限（${limitText}${receivedText ? `，壓縮內容 ${receivedText}` : ""}）。`
+    : kind === "websocket"
+      ? `本機 WebSocket 請求超過路由器上限（${limitText}${receivedText ? `，收到 ${receivedText}` : ""}）。`
+      : `本機接收的請求超過路由器上限（${limitText}）。`;
+  const error = new RouterRequestError(413, "router_request_too_large", `${prefix}${hint}`, "request");
+  error.requestLimit = {
+    kind,
+    limitBytes: limit,
+    ...(Number.isFinite(bytes) ? { receivedBytes: bytes } : {}),
+  };
+  return error;
+}
 
 // 在 Buffer.concat / 解壓 / JSON.parse 之前限制接收量；不可截掉內容後繼續送模型。
 export async function readRequestBody(request, limit = maxHttpBodyBytes) {
@@ -11239,7 +11269,7 @@ export async function readRequestBody(request, limit = maxHttpBodyBytes) {
   const input = request.iterator ? request.iterator({ destroyOnReturn: false }) : request;
   for await (const chunk of input) {
     bytes += chunk.length;
-    if (bytes > limit) throw new RouterRequestError(413, "router_request_too_large", "本機接收的請求過大，請縮小附件或分批處理。", "request");
+    if (bytes > limit) throw requestTooLargeError("http", bytes, limit);
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -11249,11 +11279,11 @@ export function decodeRequestBody(raw, encoding, limit = maxHttpBodyBytes) {
   if (encoding && encoding !== "identity" && encoding !== "zstd") {
     throw new RouterRequestError(415, "unsupported_content_encoding", "不支援的請求內容編碼。", "request");
   }
-  if (raw.length > limit) throw new RouterRequestError(413, "router_request_too_large", "本機接收的請求過大。", "request");
+  if (raw.length > limit) throw requestTooLargeError("http", raw.length, limit);
   if (encoding !== "zstd") return raw;
   try { return zstdDecompressSync(raw, { maxOutputLength: limit }); }
   catch (error) {
-    if (error.code === "ERR_BUFFER_TOO_LARGE") throw new RouterRequestError(413, "router_request_too_large", "解壓後的請求過大，請縮小附件。", "request");
+    if (error.code === "ERR_BUFFER_TOO_LARGE") throw requestTooLargeError("decompressed", raw.length, limit);
     throw new RouterRequestError(400, "invalid_compressed_body", "無法解壓請求內容。", "request");
   }
 }
@@ -11748,8 +11778,9 @@ const websocketOnlyFields = [
 const threadHistories = new Map();
 const maxRememberedHistories = 32;
 const maxResponsesPerHistory = 4;
+const defaultMaxHistoryBytes = Math.max(defaultMaxHttpBodyBytes, maxHttpBodyBytes);
 const maxHistoryBytes = Number.isSafeInteger(settings.maxHistoryBytes) && settings.maxHistoryBytes > 0
-  ? settings.maxHistoryBytes : 128 * 1024 * 1024;
+  ? settings.maxHistoryBytes : defaultMaxHistoryBytes;
 const historyTtlMs = Number.isSafeInteger(settings.historyTtlMs) && settings.historyTtlMs > 0
   ? settings.historyTtlMs : 30 * 60 * 1000;
 // 診斷只留雜湊與原因，不保存第二份對話；服務重啟後未知原因不能冒充已確認的重啟。
@@ -13497,6 +13528,7 @@ export function describeRouterError(error) {
     const { status, code, message, phase, upstreamStatus } = error;
     return { status, code, message, phase, upstreamStatus, causeCode: null,
       ...(code === "router_history_unavailable" ? { historyReason: error.historyReason || "unknown" } : {}),
+      ...(code === "router_request_too_large" && error.requestLimit ? { requestLimit: error.requestLimit } : {}),
       ...(code === "tool_output_call_id_missing" && error.toolOutput ? { toolOutput: error.toolOutput } : {}),
     };
   }
@@ -15044,7 +15076,10 @@ async function handleResponses(request, response, incomingUrl) {
   try {
     body = JSON.parse(decodedBody.toString("utf8"));
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("invalid request object");
-  } catch {
+  } catch (error) {
+    if (error?.code === "ERR_STRING_TOO_LONG") {
+      throw requestTooLargeError("http", decodedBody.length, maxHttpBodyBytes);
+    }
     writeJson(response, 400, { error: { message: "JSON 格式無效", type: "router_error" } });
     return;
   }
@@ -15121,8 +15156,18 @@ async function handleResponses(request, response, incomingUrl) {
 
 const websocketMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 // 本機必須先收得到含舊截圖的完整請求，才有機會縮減；與上游 32 MB 門檻分開。
-// 仍設有限的接收上限，避免依不合理的訊框長度配置記憶體。
-const maxWebSocketMessageBytes = 128 * 1024 * 1024;
+// 與 maxHttpBodyBytes 共用上限，避免調高設定後仍被 WebSocket 寫死門檻截斷。
+const maxWebSocketMessageBytes = maxHttpBodyBytes;
+
+function webSocketLimitError(payloadLength, limit) {
+  const error = new Error("WebSocket 訊息超過路由器限制");
+  error.code = "WS_MESSAGE_TOO_LARGE";
+  error.limit = limit;
+  error.payloadBytes = typeof payloadLength === "bigint"
+    ? (payloadLength <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(payloadLength) : null)
+    : (Number.isFinite(payloadLength) ? payloadLength : null);
+  return error;
+}
 
 export function encodeWebSocketFrame(opcode, payload = Buffer.alloc(0)) {
   const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
@@ -15289,10 +15334,10 @@ export function webSocketFrameLength(buffer, limit = maxWebSocketMessageBytes) {
     header = 10;
     if (buffer.length < header) return header;
     const longLength = buffer.readBigUInt64BE(2);
-    if (longLength > BigInt(limit)) throw new Error("WebSocket 訊息超過路由器限制");
+    if (longLength > BigInt(limit)) throw webSocketLimitError(longLength, limit);
     payloadLength = Number(longLength);
   }
-  if (payloadLength > limit) throw new Error("WebSocket 訊息超過路由器限制");
+  if (payloadLength > limit) throw webSocketLimitError(payloadLength, limit);
   if (second & 0x80) header += 4;
   return header + payloadLength;
 }
@@ -15355,13 +15400,13 @@ export function parseWebSocketFrames(buffer, limit = maxWebSocketMessageBytes) {
       if (cursor + 8 > buffer.length) break;
       const longLength = buffer.readBigUInt64BE(cursor);
       if (longLength > BigInt(limit)) {
-        throw new Error("WebSocket 訊息超過路由器限制");
+        throw webSocketLimitError(longLength, limit);
       }
       payloadLength = Number(longLength);
       cursor += 8;
     }
     if (payloadLength > limit) {
-      throw new Error("WebSocket 訊息超過路由器限制");
+      throw webSocketLimitError(payloadLength, limit);
     }
     const masked = (second & 0x80) !== 0;
     let mask = null;
@@ -16291,6 +16336,7 @@ function handleWebSocketUpgrade(request, socket, head) {
   const frameReader = createWebSocketFrameReader();
   let fragmentOpcode = null;
   let fragmentChunks = [];
+  let incomingClosed = false;
   let activeAbortController = null;
   const pendingMessages = [];
   let pendingMessageBytes = 0;
@@ -16305,7 +16351,17 @@ function handleWebSocketUpgrade(request, socket, head) {
     let message;
     try {
       message = JSON.parse(payload.toString("utf8"));
-    } catch {
+    } catch (error) {
+      if (error?.code === "ERR_STRING_TOO_LONG") {
+        recordRouterError(
+          requestTooLargeError("websocket", payload.length, maxWebSocketMessageBytes),
+          { transport: "websocket", route: "official" },
+        );
+        incomingClosed = true;
+        closeWebSocket(socket, 1009, "訊息過大");
+        return;
+      }
+      incomingClosed = true;
       closeWebSocket(socket, 1007, "JSON 無效");
       return;
     }
@@ -16398,10 +16454,12 @@ function handleWebSocketUpgrade(request, socket, head) {
   }
 
   const consume = (chunk) => {
+    if (incomingClosed) return;
     try {
       for (const frame of frameReader.push(chunk)) {
         if (frame.opcode === 0x8) {
           activeAbortController?.abort();
+          incomingClosed = true;
           closeWebSocket(socket);
           return;
         }
@@ -16416,6 +16474,7 @@ function handleWebSocketUpgrade(request, socket, head) {
         } else if (frame.opcode === 0x0 && fragmentOpcode != null) {
           fragmentChunks.push(frame.payload);
         } else {
+          incomingClosed = true;
           closeWebSocket(socket, 1002, "幀類型不受支援");
           return;
         }
@@ -16424,6 +16483,11 @@ function handleWebSocketUpgrade(request, socket, head) {
           0,
         );
         if (fragmentBytes > maxWebSocketMessageBytes) {
+          recordRouterError(
+            requestTooLargeError("websocket", fragmentBytes, maxWebSocketMessageBytes),
+            { transport: "websocket", route: "official" },
+          );
+          incomingClosed = true;
           closeWebSocket(socket, 1009, "訊息過大");
           return;
         }
@@ -16434,7 +16498,16 @@ function handleWebSocketUpgrade(request, socket, head) {
           handleMessage(messagePayload);
         }
       }
-    } catch {
+    } catch (error) {
+      incomingClosed = true;
+      if (error?.code === "WS_MESSAGE_TOO_LARGE") {
+        recordRouterError(
+          requestTooLargeError("websocket", error.payloadBytes ?? null, error.limit ?? maxWebSocketMessageBytes),
+          { transport: "websocket", route: "official" },
+        );
+        closeWebSocket(socket, 1009, "訊息過大");
+        return;
+      }
       closeWebSocket(socket, 1002, "幀無效");
     }
   };
@@ -23768,7 +23841,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "enErrors": {
 "provider_not_configured": "The provider for this model isn't configured. Run the installer's update, or delete and re-add the model.",
 "unknown_provider": "The provider chosen for relay image generation no longer exists. Set up relay image generation again.",
-"router_request_too_large": "The request received by the local router is too large. Shrink attachments or split the work.",
+"router_request_too_large": "The request received by the local router exceeds its size limit. Accumulated screenshots in long threads or large attachments can trigger this; start a new chat, shrink attachments, or raise maxHttpBodyBytes in settings.json.",
 "unsupported_content_encoding": "Unsupported request content encoding.",
 "invalid_compressed_body": "Couldn't decompress the request body.",
 "chatgpt_auth_required": "ChatGPT sign-in is required.",
