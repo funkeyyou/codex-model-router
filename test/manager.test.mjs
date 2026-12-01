@@ -402,8 +402,9 @@ test("管理頁腳本可編譯，且符合 CSP：無行內事件、無 style 屬
   assert.deepEqual([...jobTypes].sort(), ["add-backup-key", "add-models", "add-provider", "antigravity-add", "antigravity-cli-install", "antigravity-cli-update", "apply-update", "chatgpt-login", "claude-cli-add", "claude-cli-install",
     "claude-cli-login", "claude-cli-update", "connect-claude-desktop", "connect-codex", "detect-fast", "edit-model", "edit-provider", "imagegen-disable", "imagegen-setup", "install", "install-antigravity", "install-claude", "remove-backup-key", "remove-models",
     "remove-provider", "reorder-models", "repair-models", "restart-desktop", "restart-router", "restore-claude-desktop", "save-combo",
-    "set-background-model", "set-claude-desktop", "set-global-context", "set-hidden-models", "set-keysmith", "set-official-model-visibility", "set-quota-mode",
-    "set-tool-output-budget", "set-upstream-image-guard",
+    "set-background-model", "set-classic-subagents", "set-claude-desktop", "set-default-subagent", "set-global-context",
+    "set-hidden-models", "set-keysmith", "set-official-model-visibility", "set-privacy-filter", "set-quota-mode",
+    "set-quota-protection", "set-tool-output-budget", "set-upstream-image-guard",
     "uninstall", "update"]);
   // 頁面用到的查詢都要是安裝器提供的。
   const queryTypes = new Set([...managerPage.matchAll(/(?:ensureQuery|refreshButton|reloadQuery)\("([a-z-]+)"/g)].map((match) => match[1]));
@@ -431,4 +432,175 @@ test("新增模型與新增供應商都提供 Claude 訂閱，並共用 Claude C
   // Esc 只關最上層的對話框：疊開確認框時，不能連下面的新增對話框一起關掉。
   assert.match(body("openModal"), /modalStack\.push\(entry\)/);
   assert.doesNotMatch(body("openModal"), /addEventListener\("keydown"/);
+});
+
+test("官方額度保護、跨供應商子 Agent 與隱私脫敏開關正確反映狀態並可雙向切換", () => {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(managerPage)[1];
+  // 確認所有 switchLine 呼叫都傳 on，而非不存在的 checked 參數。
+  for (const match of script.matchAll(/(?<!function\s)switchLine\(\{[\s\S]*?\}\)/g)) {
+    assert.doesNotMatch(match[0], /\bchecked\s*:/, match[0]);
+  }
+  const fn = (name) => {
+    const start = script.indexOf("\nfunction " + name + "(");
+    assert.ok(start >= 0, "缺少 " + name);
+    return script.slice(start, script.indexOf("\nfunction ", start + 1));
+  };
+  const code = ["switchLine", "renderQuotaProtectionPanel", "renderSubagentSettingsPanel", "renderPrivacyFilterPanel"].map(fn).join("\n");
+  const jobs = [];
+  const context = vm.createContext({
+    state: {},
+    t: (text) => text,
+    formatNumber: (n) => String(n),
+    desktopName: () => "Codex",
+    paragraph: (text) => ({ tag: "p", text }),
+    banner: (kind, icon, text) => ({ tag: "banner", kind, text }),
+    toast: () => {},
+    runJob: (type, params) => { jobs.push({ type, params }); },
+    settingRow: (head, ...children) => ({ tag: "row", head, children }),
+    h(tag, attrs, ...children) {
+      return { tag, attrs: attrs || {}, checked: attrs?.checked, value: attrs?.value, children, append(...items) { this.children.push(...items); } };
+    },
+  });
+  vm.runInContext(code, context);
+  const findSwitch = (root) => {
+    let found = null;
+    const visit = (node) => {
+      if (!node || found) return;
+      if (Array.isArray(node)) { node.forEach(visit); return; }
+      if (node.tag === "label" && node.attrs?.class === "check-line") {
+        const input = node.children.find((c) => c?.tag === "input" && c.attrs?.role === "switch");
+        const span = node.children.find((c) => c?.tag === "span");
+        if (input) { found = { input, label: span?.attrs?.text }; return; }
+      }
+      node.children?.forEach(visit);
+    };
+    visit(root);
+    return found;
+  };
+  const cases = [
+    {
+      render: "renderQuotaProtectionPanel(false)",
+      jobType: "set-quota-protection",
+      setState: (on) => { context.state = { quotaProtection: { enabled: on, fiveHourThreshold: 95, weeklyThreshold: 98 }, router: {} }; },
+    },
+    {
+      render: "renderSubagentSettingsPanel(false)",
+      jobType: "set-classic-subagents",
+      setState: (on) => { context.state = { classicSubagents: on, forcesMultiAgentV2: false, models: [], config: {} }; },
+    },
+    {
+      render: "renderPrivacyFilterPanel(false)",
+      jobType: "set-privacy-filter",
+      setState: (on) => { context.state = { privacyFilter: { enabled: on, scrubPii: true, scrubSecrets: true, scrubToolResults: false }, router: {} }; },
+    },
+  ];
+  for (const item of cases) {
+    for (const on of [false, true]) {
+      jobs.length = 0;
+      item.setState(on);
+      const sw = findSwitch(vm.runInContext(item.render, context));
+      assert.ok(sw, item.render);
+      assert.equal(sw.input.attrs.checked, on, `${item.render} on=${on}`);
+      assert.equal(sw.label, on ? "已開啟" : "未開啟", `${item.render} label on=${on}`);
+      const target = { checked: !on };
+      sw.input.attrs.onchange({ target });
+      assert.equal(jobs.length, 1);
+      assert.equal(jobs[0].type, item.jobType);
+      assert.equal(jobs[0].params.enabled, !on, `${item.render} toggle on=${on}`);
+    }
+  }
+});
+
+test("輕量開關與設定在背景佇列執行，不開彈窗；失敗時提供查看記錄，長任務維持彈窗", async () => {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(managerPage)[1];
+  const start = script.indexOf("const BACKGROUND_JOB_TYPES");
+  const end = script.indexOf("\nfunction watchJob(", start);
+  assert.ok(start >= 0 && end > start, "缺少背景工作區段");
+  const code = script.slice(start, end);
+
+  const toasts = [];
+  const modals = [];
+  const watchCalls = [];
+  const postOrder = [];
+  let refreshes = 0;
+  let counter = 0;
+  const jobViews = new Map();
+
+  const makeNode = (tag, attrs = {}, ...children) => {
+    const node = {
+      tag, className: attrs?.class || "", textContent: attrs?.text || "", attrs: attrs || {},
+      children: children.flat(Infinity).filter((c) => c != null && c !== false),
+      removed: false,
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = items; },
+      remove() { this.removed = true; },
+    };
+    return node;
+  };
+
+  const context = vm.createContext({
+    locale: "zh-TW",
+    currentView: "settings",
+    pendingDesktopRestart: false,
+    setTimeout: (fn) => { queueMicrotask(fn); return 0; },
+    t: (text, vars = {}) => text.replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? "")),
+    serverText: (text) => text,
+    logText: (text) => text,
+    desktopName: () => "ChatGPT Desktop",
+    jobTitle: (type) => type,
+    icon: (name) => makeNode("svg", { name }),
+    paragraph: (text) => makeNode("p", { text }),
+    banner: (kind, iconName, text) => makeNode("div", { class: "banner " + kind, text }),
+    h: makeNode,
+    toast: (msg, kind) => { toasts.push(makeNode("div", { class: "toast " + (kind || ""), text: msg })); },
+    document: { getElementById: () => ({ append: (node) => toasts.push(node) }) },
+    openModal: (opts) => { const m = { opts, foot: [], closed: false, setFoot(...n) { this.foot = n; }, close() { this.closed = true; } }; modals.push(m); return m; },
+    watchJob: (job, title) => { watchCalls.push({ job, title }); return Promise.resolve({ status: "succeeded" }); },
+    invalidateQueries: () => {},
+    refreshState: async () => { refreshes += 1; },
+    refreshVersion: () => {},
+    refreshErrors: () => {},
+    restartManager: () => {},
+    api: async (path, options = {}) => {
+      if (path === "/api/jobs" && options.method === "POST") {
+        counter += 1;
+        const id = `job-${counter}`;
+        postOrder.push(options.body.type);
+        return { id, type: options.body.type, title: options.body.type, status: "running", output: "", offset: 0 };
+      }
+      const id = /\/api\/jobs\/([^?]+)/.exec(path)?.[1];
+      return jobViews.get(id);
+    },
+  });
+  vm.runInContext(code, context);
+
+  // 連續切換兩個開關：不開彈窗、依序排隊執行、成功後刷新並標記需重啟桌面版。
+  jobViews.set("job-1", { id: "job-1", status: "succeeded", output: "ok", offset: 2, result: { changed: true } });
+  jobViews.set("job-2", { id: "job-2", status: "succeeded", output: "ok", offset: 2, result: { changed: true, restartDesktop: true } });
+  const p1 = context.runJob("set-privacy-filter", { enabled: true }, { title: "設定隱私脫敏過濾" });
+  const p2 = context.runJob("set-classic-subagents", { enabled: true }, { title: "設定跨供應商子 Agent 經典工具" });
+  await Promise.all([p1, p2]);
+  assert.deepEqual(postOrder, ["set-privacy-filter", "set-classic-subagents"]);
+  assert.equal(watchCalls.length, 0, "背景設定不應開啟進度彈窗");
+  assert.equal(modals.length, 0);
+  assert.equal(refreshes, 2);
+  assert.equal(context.pendingDesktopRestart, true);
+  assert.match(toasts[0].className, /success/);
+  assert.match(toasts[1].children[1].textContent, /需重新啟動 ChatGPT Desktop 生效/);
+
+  // 失敗時顯示錯誤提示條與「查看記錄」按鈕，點開才顯示完整記錄彈窗。
+  jobViews.set("job-3", { id: "job-3", status: "failed", output: "詳細錯誤日誌", offset: 6, error: "寫入失敗", result: null });
+  await context.runJob("set-quota-protection", { enabled: true }, { title: "設定官方額度保護" });
+  const failToast = toasts[2];
+  assert.match(failToast.className, /error/);
+  const logBtn = failToast.children.find((child) => child.tag === "button");
+  assert.ok(logBtn, "有輸出時應提供查看記錄按鈕");
+  logBtn.attrs.onclick();
+  assert.equal(modals.length, 1);
+  assert.equal(modals[0].opts.title, "設定官方額度保護");
+
+  // 非輕量操作（例如 add-models、set-quota-mode）仍走原本的 watchJob 彈窗。
+  await context.runJob("set-quota-mode", { enabled: true }, { title: "開啟 API Key 模式" });
+  assert.equal(watchCalls.length, 1);
+  assert.equal(watchCalls[0].job.type, "set-quota-mode");
 });

@@ -379,6 +379,9 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .toast { padding: 10px 14px; border-radius: 10px; background: var(--panel-3); border: 1px solid var(--border-strong); max-width: 440px; box-shadow: 0 12px 34px rgba(0, 0, 0, .5); }
 .toast.error { border-color: rgba(251, 113, 133, .5); color: #fecdd3; }
 .toast.success { border-color: rgba(52, 211, 153, .45); color: #bbf7d0; }
+.toast-job { display: flex; align-items: center; gap: 8px; }
+.toast-job svg { width: 16px; height: 16px; flex: none; }
+.toast-job .toast-text { flex: 1; min-width: 0; }
 .overlay { position: fixed; inset: 0; background: rgba(3, 3, 6, .84); display: grid; place-items: center; z-index: 70; }
 .overlay-box { display: grid; gap: 14px; justify-items: center; text-align: center; padding: 30px; max-width: 420px; }
 .overlay-box .spinner { width: 28px; height: 28px; border-width: 3px; }
@@ -1290,7 +1293,49 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "刪除 {count} 個模型#one": "Delete {count} model",
 "將新增供應商「{name}」，並探測以下 {count} 個模型：#one": "Provider “{name}” will be added and this model probed:",
 "將新增供應商（所選模型已有前綴，ID 自動產生），並探測以下 {count} 個模型：#one": "A provider will be added (the selected model already has a prefix, so the ID is generated) and this model probed:",
-"會一併移除它的 {count} 個模型：#one": "Its only model is removed too:"
+"會一併移除它的 {count} 個模型：#one": "Its only model is removed too:",
+"本機迴環自檢異常：發往 127.0.0.1 的請求被系統代理 {proxy} 攔截，Codex 可能回報 502 且路由器無任何記錄。請將 127.0.0.1 加入代理直連或繞過清單。": "Loopback self-check failed: requests to 127.0.0.1 are intercepted by system proxy {proxy}. Codex may see 502 errors with nothing in router logs. Add 127.0.0.1 to your proxy bypass/direct rules.",
+"官方額度保護": "Official quota protection",
+"在官方 5 小時或每週額度耗盡前提前暫停新的官方請求，避免 Codex 鎖死成 Luna Reserve；第三方模型仍可正常使用。": "Pause new official requests before the 5-hour or weekly quota hits 100%, avoiding Codex locking to Luna Reserve while keeping third-party models usable.",
+"開啟官方額度保護": "Enable official quota protection",
+"5 小時門檻（%）": "5-hour threshold (%)",
+"每週門檻（%）": "Weekly threshold (%)",
+"儲存門檻": "Save thresholds",
+"額度門檻必須是 1～99 的整數。": "Quota thresholds must be integers between 1 and 99.",
+"目前使用率：5 小時 {fiveHour}% · 每週 {weekly}%": "Current usage: 5-hour {fiveHour}% · weekly {weekly}%",
+"直接讀取官方回應自帶的額度標頭，正常路徑不額外發請求；調整後立即生效，無需重啟。": "Reads rate-limit headers from official responses with zero extra requests on the normal path. Changes apply immediately without restart.",
+"設定官方額度保護": "Update official quota protection",
+"跨供應商子 Agent 設定": "Cross-provider sub-agents",
+"主 Agent 與子 Agent 分屬不同供應商時，開啟經典工具讓任務以明文傳遞，避免加密任務無法解密；也可指定預設子 Agent 模型。": "When main and sub-agents use different providers, classic tools pass tasks in plaintext so encrypted payloads don't fail; you can also pin a default sub-agent model.",
+"跨供應商子 Agent 經典工具": "Classic sub-agent tools",
+"偵測到 ~/.codex/config.toml 含有 [features] multi_agent_v2 = true，其優先級高於目錄設定；請移除後再重啟 {app}。": "Detected [features] multi_agent_v2 = true in ~/.codex/config.toml, which overrides catalog settings. Remove it and restart {app}.",
+"預設子 Agent 模型": "Default sub-agent model",
+"跟隨主模型": "Follow main model",
+"預設強度": "Default effort",
+"經典工具開關需重啟 {app} 生效；預設子 Agent 模型寫入 config.toml [agents]，新開對話即生效。": "Classic sub-agent toggle requires restarting {app}; the default sub-agent model is written to config.toml [agents] and applies to new chats immediately.",
+"設定跨供應商子 Agent 經典工具": "Update classic sub-agent tools",
+"設定預設子 Agent 模型": "Set default sub-agent model",
+"第三方請求隱私脫敏": "Third-party privacy filter",
+"在請求送往第三方上游前以本機正規式脫敏 PII（信箱、手機、身分證、銀行卡、公網 IP）與常見 API Key／憑證；預設關閉。": "Scrub PII (email, phone, ID card, bank card, public IP) and common API keys/secrets locally via regex before sending requests to third-party upstreams. Off by default.",
+"啟用隱私脫敏過濾": "Enable privacy filter",
+"脫敏個人資訊（PII）": "Scrub personal information (PII)",
+"脫敏 API Key 與憑證": "Scrub API keys and secrets",
+"一併脫敏工具輸出（可能影響程式碼修改比對）": "Also scrub tool outputs (may affect code edit matching)",
+"儲存過濾設定": "Save filter settings",
+"累計脫敏 {count} 處": "{count} redactions so far",
+"累計脫敏 {count} 處#one": "{count} redaction so far",
+"只處理文字內容，不動 thinking、簽名、工具定義與圖片；儲存後立即生效。": "Only scrubs text content; never touches thinking blocks, signatures, tool definitions, or images. Applies immediately.",
+"設定隱私脫敏過濾": "Update privacy filter",
+"純文字": "Text only",
+"推理": "Reasoning",
+"快速新增（略過實測，依 models.dev 與預設能力直接加入）": "Quick add (skip live probing, fill capabilities from models.dev & defaults)",
+"快速新增": "Quick add",
+"快速安裝": "Quick install",
+"正在執行：{title}…": "Running: {title}…",
+"已完成：{title}": "Done: {title}",
+"已完成：{title}（需重新啟動 {app} 生效）": "Done: {title} (restart {app} to apply)",
+"{title}失敗：{reason}": "{title} failed: {reason}",
+"查看記錄": "View log"
 },
 "enSections": {
 "總覽": "Overview",
@@ -1321,7 +1366,9 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "upstream_connection_error": "The upstream connection failed or was interrupted. Check the upstream service, network, or proxy settings.",
 "upstream_auth_rejected": "The upstream rejected the request. Check the API Key and its permissions.",
 "upstream_rate_limited": "The upstream is rate limiting requests. Try again later.",
-"upstream_http_error": "The upstream service returned an HTTP error."
+"upstream_http_error": "The upstream service returned an HTTP error.",
+"official_quota_protection": "Official quota protection paused new official requests to prevent Codex from locking to Luna Reserve. Third-party models remain available.",
+"unreadable_encrypted_agent_task": "The sub-agent task was encrypted by another provider and cannot be decrypted here. Enable Classic sub-agent tools in Codex Settings and restart Codex, or use the same provider for both agents."
 },
 "enServer": [
 ["^Claude Desktop 自動接入目前僅支援 macOS 與 Windows。$", "Automatic Claude Desktop integration currently supports macOS and Windows only."],
@@ -1437,8 +1484,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "Key 只會以 Windows 憑證保護（DPAPI）加密儲存，不會寫進設定檔，也不會再顯示在頁面上。": "Key 只会以 Windows 数据保护（DPAPI）加密保存，不会写进配置文件，也不会再显示在页面上。"
 },
 "t2s": {
-"from": "丟並乾亂佈佔併來係倉個們側偵備傳僅價優儲兒內兩冊冪凍別刪則剛剝劃動務勢匯區協卻參員問啟單嗎嘗嚴國圍圖執報場塊壓壞夠夾實寧審寫寬將專尋對導屆層屬帳帶幀幾庫廠廣張強後徑從復恆惡態慣憑憶應戶拋捲掃掛採換損搶撐擁擇擊擋擔據擠擬擷擺攏攤敗數斂斷於時暫會東條棄極構標樣樹機檔檢檻欄權歡歷歸殘殺殼決沒況洩淨減測湊準溝滾滿潰濾瀏為無熱狀獨現環產畫異當疊發盡監確碼種稱積穩筆節範篩簡簽籤紀約納純級細紹終組結絕給統綁經維網綴緊緒線編緩縮總織繪繼續義聯聲聽脫腦腳臨與舊萬蓋藍處號衝補裝裡製複見規視覽觀觸訂計訊記設許診註詞詢試話該詳誌認語誤說誰調請論謂證識譜譯議護讀變讓負責貴費貼資賠質賴趨蹤軟軸較載輔輪輯輸轉迴這連週進運過達遞遠適遲遷選遺還邊邏郵鄰釋鈕銷錄錨錯鍵鎖鐘鑄鑰長門閉開閒間閘閱關陣陸隊階際隨險隱雖雙雜離難雲電靜韓響頁頂項順須預頭頻題額類顧顯風飄餘駐驗驟體麼點齊",
-"to": "丢并干乱布占并来系仓个们侧侦备传仅价优储儿内两册幂冻别删则刚剥划动务势汇区协却参员问启单吗尝严国围图执报场块压坏够夹实宁审写宽将专寻对导届层属帐带帧几库厂广张强后径从复恒恶态惯凭忆应户抛卷扫挂采换损抢撑拥择击挡担据挤拟撷摆拢摊败数敛断于时暂会东条弃极构标样树机档检槛栏权欢历归残杀壳决没况泄净减测凑准沟滚满溃滤浏为无热状独现环产画异当叠发尽监确码种称积稳笔节范筛简签签纪约纳纯级细绍终组结绝给统绑经维网缀紧绪线编缓缩总织绘继续义联声听脱脑脚临与旧万盖蓝处号冲补装里制复见规视览观触订计讯记设许诊注词询试话该详志认语误说谁调请论谓证识谱译议护读变让负责贵费贴资赔质赖趋踪软轴较载辅轮辑输转回这连周进运过达递远适迟迁选遗还边逻邮邻释钮销录锚错键锁钟铸钥长门闭开闲间闸阅关阵陆队阶际随险隐虽双杂离难云电静韩响页顶项顺须预头频题额类顾显风飘余驻验骤体么点齐",
+"from": "丟並乾亂佇佈佔併來係倉個們側偵備傳僅價優儲兒內兩冊冪凍別刪則剛剝劃動務勢匯區協卻參員問啟單嗎嘗嚴國圍圖執報場塊壓壞夠夾實寧審寫寬將專尋對導屆層屬帳帶幀幾庫廠廣張強彈後徑從復恆惡態慣憑憶應戶拋捲掃掛採換損搶撐擁擇擊擋擔據擠擬擷擺攏攔攤敗數斂斷於時暫會東條棄極構標樣樹機檔檢檻欄權歡歷歸殘殺殼決沒況洩淨減測湊準溝滾滿潰濾瀏為無熱狀獨現環產畫異當疊發盡監確碼礎禦種稱積穩筆節範篩簡簽籤紀約納純級細紹終組結絕給統綁經維網綴緊緒線編緩縮總織繞繪繼續義聯聲聽脫腦腳臨與舊萬蓋藍處號衝補裝裡製複見規視覽觀觸訂計訊記設許診註詞詢試話該詳誌認語誤說誰調請論謂證識譜譯議護讀變讓負責貴費貼資賠質賴趨蹤軟軸較載輔輕輪輯輸轉迴這連週進運過達遞遠適遲遷選遺還邊邏郵鄰釋針鈕銀銷錄錨錯鍵鎖鏡鐘鑄鑰長門閉開閒間閘閱關陣陸隊階際隨險隱雖雙雜離難雲電靜韓響頁頂項順須預頭頻題額類顧顯風飄餘饋駐驗驟體麼點齊",
+"to": "丢并干乱伫布占并来系仓个们侧侦备传仅价优储儿内两册幂冻别删则刚剥划动务势汇区协却参员问启单吗尝严国围图执报场块压坏够夹实宁审写宽将专寻对导届层属帐带帧几库厂广张强弹后径从复恒恶态惯凭忆应户抛卷扫挂采换损抢撑拥择击挡担据挤拟撷摆拢拦摊败数敛断于时暂会东条弃极构标样树机档检槛栏权欢历归残杀壳决没况泄净减测凑准沟滚满溃滤浏为无热状独现环产画异当叠发尽监确码础御种称积稳笔节范筛简签签纪约纳纯级细绍终组结绝给统绑经维网缀紧绪线编缓缩总织绕绘继续义联声听脱脑脚临与旧万盖蓝处号冲补装里制复见规视览观触订计讯记设许诊注词询试话该详志认语误说谁调请论谓证识谱译议护读变让负责贵费贴资赔质赖趋踪软轴较载辅轻轮辑输转回这连周进运过达递远适迟迁选遗还边逻邮邻释针钮银销录锚错键锁镜钟铸钥长门闭开闲间闸阅关阵陆队阶际随险隐虽双杂离难云电静韩响页顶项顺须预头频题额类顾显风飘余馈驻验骤体么点齐",
 "phrases": {
 "程式碼": "代码",
 "原始碼": "源代码",
@@ -2243,7 +2290,10 @@ function renderOverview() {
 
   const invalidDefault = state.config && state.config.model && state.config.model.startsWith("custom/") &&
     !(state.models || []).some(model => model.slug === state.config.model);
-  return [head, ...(invalidDefault ? [banner("warn", "alert", t("全域預設模型已失效，請點擊「同步與修復模型清單」。"))] : []),
+  const loopbackWarn = state.loopbackProxy && state.loopbackProxy.ok === false;
+  return [head,
+    ...(loopbackWarn ? [banner("warn", "alert", t("本機迴環自檢異常：發往 127.0.0.1 的請求被系統代理 {proxy} 攔截，Codex 可能回報 502 且路由器無任何記錄。請將 127.0.0.1 加入代理直連或繞過清單。", { proxy: state.loopbackProxy.proxyUrl }))] : []),
+    ...(invalidDefault ? [banner("warn", "alert", t("全域預設模型已失效，請點擊「同步與修復模型清單」。"))] : []),
     ...(freePlanImagegenHint() ? [freePlanImagegenBanner()] : []), cards, renderErrorsPanel(), renderEnvironmentPanel()];
 }
 
@@ -3842,9 +3892,9 @@ function renderSettings() {
   const blocked = writeBlocked();
   return [
     pageHead(sectionTitle("Codex設定"), t("影響所有模型的 Codex 設定。")),
-    settingGroup(t("帳號"), renderQuotaModePanel(blocked)),
+    settingGroup(t("帳號"), renderQuotaModePanel(blocked), renderQuotaProtectionPanel(blocked)),
     settingGroup(t("上下文與歷史"), renderGlobalContextPanel(blocked), renderToolOutputBudgetPanel(blocked)),
-    settingGroup(t("其他"), renderKeysmithPanel(blocked)),
+    settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderPrivacyFilterPanel(blocked), renderKeysmithPanel(blocked)),
     settingGroup(t("模型選單"), renderOfficialModelVisibilityPanel(blocked), renderHiddenModelsPanel(blocked)),
   ];
 }
@@ -4103,6 +4153,110 @@ function confirmQuotaMode(enabled, previousLogin = null) {
   });
 }
 
+function renderQuotaProtectionPanel(blocked) {
+  const qp = state.quotaProtection || { enabled: false, fiveHourThreshold: 95, weeklyThreshold: 98 };
+  const live = state.router?.quotaProtection;
+  const snap = live?.snapshot;
+  const fiveInput = h("input", { type: "number", min: "1", max: "99", step: "1", value: String(qp.fiveHourThreshold), disabled: blocked });
+  const weekInput = h("input", { type: "number", min: "1", max: "99", step: "1", value: String(qp.weeklyThreshold), disabled: blocked });
+  const saveThresholds = () => {
+    const fiveHourThreshold = Number(fiveInput.value.trim());
+    const weeklyThreshold = Number(weekInput.value.trim());
+    if (!Number.isInteger(fiveHourThreshold) || fiveHourThreshold < 1 || fiveHourThreshold > 99 ||
+        !Number.isInteger(weeklyThreshold) || weeklyThreshold < 1 || weeklyThreshold > 99) {
+      toast(t("額度門檻必須是 1～99 的整數。"), "error");
+      return;
+    }
+    runJob("set-quota-protection", { enabled: qp.enabled, fiveHourThreshold, weeklyThreshold }, { title: t("設定官方額度保護") });
+  };
+  const fivePct = snap?.fiveHour ? snap.fiveHour.usedPercent.toFixed(1) : "—";
+  const weekPct = snap?.weekly ? snap.weekly.usedPercent.toFixed(1) : "—";
+  return settingRow({
+    title: t("官方額度保護"),
+    description: t("在官方 5 小時或每週額度耗盡前提前暫停新的官方請求，避免 Codex 鎖死成 Luna Reserve；第三方模型仍可正常使用。"),
+  },
+    switchLine({
+      label: t("開啟官方額度保護"),
+      on: qp.enabled === true,
+      disabled: blocked,
+      onToggle: (enabled) => runJob("set-quota-protection", {
+        enabled, fiveHourThreshold: qp.fiveHourThreshold, weeklyThreshold: qp.weeklyThreshold,
+      }, { title: t("設定官方額度保護") }),
+    }),
+    h("div", { class: "inline-field" },
+      h("label", { class: "field" }, h("span", { text: t("5 小時門檻（%）") }), fiveInput),
+      h("label", { class: "field" }, h("span", { text: t("每週門檻（%）") }), weekInput),
+      h("button", { type: "button", class: "button", disabled: blocked, text: t("儲存門檻"), onclick: saveThresholds })),
+    snap ? h("div", { class: "actions" }, h("span", { class: "chip" + (live?.blocked ? " amber" : ""),
+      text: t("目前使用率：5 小時 {fiveHour}% · 每週 {weekly}%", { fiveHour: fivePct, weekly: weekPct }) })) : null,
+    paragraph(t("直接讀取官方回應自帶的額度標頭，正常路徑不額外發請求；調整後立即生效，無需重啟。"), "note"));
+}
+
+function renderSubagentSettingsPanel(blocked) {
+  const classic = state.classicSubagents === true;
+  const forcesV2 = state.forcesMultiAgentV2 === true || state.config?.forcesMultiAgentV2 === true;
+  const currentModel = state.config?.defaultSubagentModel || "";
+  const currentEffort = state.config?.defaultSubagentReasoningEffort || "";
+  const modelSelect = h("select", { disabled: blocked },
+    h("option", { value: "", selected: !currentModel, text: t("跟隨主模型") }),
+    (state.models || []).map((model) => h("option", {
+      value: model.slug, selected: model.slug === currentModel, text: `${model.displayName} (${model.slug})`,
+    })));
+  const effortSelect = h("select", { disabled: blocked },
+    h("option", { value: "", selected: !currentEffort, text: t("預設強度") }),
+    ["low", "medium", "high", "xhigh", "max"].map((effort) => h("option", { value: effort, selected: effort === currentEffort, text: effort })));
+  return settingRow({
+    title: t("跨供應商子 Agent 設定"),
+    description: t("主 Agent 與子 Agent 分屬不同供應商時，開啟經典工具讓任務以明文傳遞，避免加密任務無法解密；也可指定預設子 Agent 模型。"),
+  },
+    switchLine({
+      label: t("跨供應商子 Agent 經典工具"),
+      on: classic,
+      disabled: blocked,
+      onToggle: (enabled) => runJob("set-classic-subagents", { enabled }, { title: t("設定跨供應商子 Agent 經典工具") }),
+    }),
+    classic && forcesV2 ? banner("warn", "alert", t("偵測到 ~/.codex/config.toml 含有 [features] multi_agent_v2 = true，其優先級高於目錄設定；請移除後再重啟 {app}。", { app: desktopName() })) : null,
+    h("div", { class: "inline-field" },
+      h("label", { class: "field" }, h("span", { text: t("預設子 Agent 模型") }), modelSelect),
+      effortSelect,
+      h("button", { type: "button", class: "button", disabled: blocked, text: t("儲存"), onclick: () => {
+        runJob("set-default-subagent", {
+          model: modelSelect.value || null,
+          reasoningEffort: modelSelect.value ? (effortSelect.value || null) : null,
+        }, { title: t("設定預設子 Agent 模型") });
+      } })),
+    paragraph(t("經典工具開關需重啟 {app} 生效；預設子 Agent 模型寫入 config.toml [agents]，新開對話即生效。", { app: desktopName() }), "note"));
+}
+
+function renderPrivacyFilterPanel(blocked) {
+  const pf = state.privacyFilter || { enabled: false, scrubPii: true, scrubSecrets: true, scrubToolResults: false };
+  const redactions = Number(state.router?.privacyFilter?.redactions || 0);
+  const piiBox = h("input", { type: "checkbox", checked: pf.scrubPii !== false, disabled: blocked });
+  const secBox = h("input", { type: "checkbox", checked: pf.scrubSecrets !== false, disabled: blocked });
+  const toolBox = h("input", { type: "checkbox", checked: pf.scrubToolResults === true, disabled: blocked });
+  const save = (enabled = pf.enabled) => runJob("set-privacy-filter", {
+    enabled, scrubPii: piiBox.checked, scrubSecrets: secBox.checked, scrubToolResults: toolBox.checked,
+  }, { title: t("設定隱私脫敏過濾") });
+  return settingRow({
+    title: t("第三方請求隱私脫敏"),
+    description: t("在請求送往第三方上游前以本機正規式脫敏 PII（信箱、手機、身分證、銀行卡、公網 IP）與常見 API Key／憑證；預設關閉。"),
+  },
+    switchLine({
+      label: t("啟用隱私脫敏過濾"),
+      on: pf.enabled === true,
+      disabled: blocked,
+      onToggle: (enabled) => save(enabled),
+    }),
+    h("div", { class: "setting-body" },
+      h("label", { class: "check-row" }, piiBox, h("span", { text: t("脫敏個人資訊（PII）") })),
+      h("label", { class: "check-row" }, secBox, h("span", { text: t("脫敏 API Key 與憑證") })),
+      h("label", { class: "check-row" }, toolBox, h("span", { text: t("一併脫敏工具輸出（可能影響程式碼修改比對）") })),
+      h("div", { class: "actions" },
+        h("button", { type: "button", class: "button", disabled: blocked, text: t("儲存過濾設定"), onclick: () => save(pf.enabled) }),
+        redactions > 0 ? h("span", { class: "chip", text: t("累計脫敏 {count} 處", { count: formatNumber(redactions) }) }) : null)),
+    paragraph(t("只處理文字內容，不動 thinking、簽名、工具定義與圖片；儲存後立即生效。"), "note"));
+}
+
 function renderToolOutputBudgetPanel(blocked) {
   const entry = ensureQuery("tool-output-budget");
   const head = { title: t("工具輸出預算"), action: refreshButton("tool-output-budget", t("工具輸出預算")),
@@ -4289,6 +4443,10 @@ function jobTitle(type, fallback) {
     "apply-update": t("套用新版本"), "set-global-context": t("設定全域上下文"), "set-hidden-models": t("設定隱藏的官方模型"),
     "set-quota-mode": t("切換 API Key 模式"),
     "set-official-model-visibility": t("設定官方模型選項"),
+    "set-classic-subagents": t("設定跨供應商子 Agent 經典工具"),
+    "set-default-subagent": t("設定預設子 Agent 模型"),
+    "set-quota-protection": t("設定官方額度保護"),
+    "set-privacy-filter": t("設定隱私脫敏過濾"),
     "set-keysmith": t("Keysmith"),
     "set-background-model": t("設定背景任務模型"),
     "set-claude-desktop": t("設定 Claude Desktop 接入"),
@@ -4304,8 +4462,69 @@ function jobTitle(type, fallback) {
   return titles[type] || serverText(fallback) || type;
 }
 
-// 背景工作：開一個記錄視窗輪詢輸出，結束後依結果提示重新啟動或重新整理。
-async function runJob(type, params, { title } = {}) {
+// 輕量設定開關與偏好改在背景執行，不彈出阻斷式記錄視窗；結束後以右下角提示回饋並自動同步畫面。
+const BACKGROUND_JOB_TYPES = new Set([
+  "set-quota-protection",
+  "set-classic-subagents",
+  "set-default-subagent",
+  "set-privacy-filter",
+  "set-official-model-visibility",
+  "set-upstream-image-guard",
+  "set-background-model",
+  "set-tool-output-budget",
+  "set-global-context",
+  "set-hidden-models",
+  "set-keysmith",
+  "reorder-models",
+]);
+let backgroundJobQueue = Promise.resolve();
+let activeBackgroundJobs = 0;
+
+function createJobToast(title) {
+  const node = h("div", { class: "toast toast-job" }, h("span", { class: "spinner" }),
+    h("span", { class: "toast-text", text: t("正在執行：{title}…", { title }) }));
+  document.getElementById("toast-root").append(node);
+  return node;
+}
+
+function showJobLogModal(title, output, errorText) {
+  const body = [];
+  if (errorText) body.push(banner("error", "alert", serverText(errorText)));
+  if (locale === "en" && output) body.push(paragraph(t("操作記錄由安裝器產生，目前以中文顯示。"), "note"));
+  if (output) body.push(h("pre", { class: "log" }, logText(output)));
+  const modal = openModal({ title, wide: true, body });
+  modal.setFoot(h("span", { class: "grow" }),
+    h("button", { type: "button", class: "button primary", text: t("關閉"), onclick: () => modal.close() }));
+}
+
+// 背景工作：輕量開關在背景靜默執行並以提示條回饋；其餘操作開啟記錄視窗輪詢輸出。
+async function runJob(type, params, { title, background } = {}) {
+  const silent = background ?? BACKGROUND_JOB_TYPES.has(type);
+  const label = title || jobTitle(type);
+  if (silent) {
+    const node = createJobToast(label);
+    activeBackgroundJobs += 1;
+    const run = async () => {
+      try {
+        let job;
+        try {
+          job = await api("/api/jobs", { method: "POST", body: { type, params } });
+        } catch (error) {
+          node.className = "toast toast-job error";
+          node.replaceChildren(icon("alert"), h("span", { class: "toast-text", text: error.message }));
+          setTimeout(() => node.remove(), 8000);
+          return null;
+        }
+        return await watchJobBackground(job, label, node);
+      } finally {
+        activeBackgroundJobs = Math.max(0, activeBackgroundJobs - 1);
+      }
+    };
+    const next = backgroundJobQueue.then(run, run);
+    backgroundJobQueue = next.then(() => {}, () => {});
+    return next;
+  }
+  await backgroundJobQueue;
   let job;
   try {
     job = await api("/api/jobs", { method: "POST", body: { type, params } });
@@ -4313,7 +4532,87 @@ async function runJob(type, params, { title } = {}) {
     toast(error.message, "error");
     return null;
   }
-  return watchJob(job, title);
+  return watchJob(job, label);
+}
+
+function watchJobBackground(job, title, existingNode = null) {
+  const label = title || jobTitle(job.type, job.title);
+  const node = existingNode || createJobToast(label);
+  return new Promise((resolve) => {
+    let output = job.output || "";
+    let offset = job.offset || 0;
+    let failures = 0;
+    let polls = 0;
+    const poll = async () => {
+      let view;
+      try {
+        view = await api("/api/jobs/" + encodeURIComponent(job.id) + "?offset=" + offset);
+        failures = 0;
+      } catch (error) {
+        if (error.status === 404 || failures > 40) {
+          finish({ status: "failed", error: error.message, result: null });
+          return;
+        }
+        failures += 1;
+        setTimeout(poll, 1500);
+        return;
+      }
+      if (view.output) output += view.output;
+      offset = view.offset;
+      if (view.status === "running") {
+        polls += 1;
+        setTimeout(poll, polls < 3 ? 150 : 400);
+      } else {
+        finish(view);
+      }
+    };
+    const finish = async (view) => {
+      const ok = view.status === "succeeded";
+      const result = view.result || {};
+      if (ok && result.restartDesktop) pendingDesktopRestart = true;
+      if (ok && result.desktopRestarted) pendingDesktopRestart = false;
+      if (ok && result.managerRestart) {
+        node.remove();
+        resolve(view);
+        restartManager({ alreadyRequested: true });
+        return;
+      }
+      invalidateQueries();
+      await refreshState(true);
+      refreshVersion();
+      if (currentView === "overview") refreshErrors();
+      if (ok) {
+        const unchanged = result.changed === false;
+        const message = unchanged
+          ? t("沒有任何變更。")
+          : result.restartDesktop
+            ? t("已完成：{title}（需重新啟動 {app} 生效）", { title: label, app: desktopName() })
+            : t("已完成：{title}", { title: label });
+        node.className = "toast toast-job" + (unchanged ? "" : " success");
+        node.replaceChildren(icon("check"), h("span", { class: "toast-text", text: message }));
+        if (result.desktopError || result.managerError) {
+          toast(t("注意：{message}", { message: serverText(result.desktopError || result.managerError) }), "error");
+        }
+        setTimeout(() => node.remove(), 3500);
+      } else {
+        const reason = serverText(view.error) || t("失敗");
+        const children = [
+          icon("alert"),
+          h("span", { class: "toast-text", text: t("{title}失敗：{reason}", { title: label, reason }) }),
+        ];
+        if (output.trim()) {
+          children.push(h("button", { type: "button", class: "button small", text: t("查看記錄"),
+            onclick: () => { node.remove(); showJobLogModal(label, output, view.error); } }));
+        }
+        node.className = "toast toast-job error";
+        node.replaceChildren(...children);
+        setTimeout(() => node.remove(), 8000);
+      }
+      resolve(view);
+    };
+    if (job.status && job.status !== "running") finish(job);
+    else setTimeout(poll, 60);
+  });
 }
 
 function watchJob(job, title) {
@@ -4465,7 +4764,10 @@ function modelPicker({ onChange, allowConfigured = false, idPattern = MODEL_ID_P
         model.configured ? h("span", { class: "chip", text: allowConfigured ? t("已添加，可重新設定") : t("已添加") }) : null,
         model.note ? h("span", { class: "chip amber", text: model.note }) : null,
         model.onlyBackup ? h("span", { class: "chip amber", title: t("主 Key 的清單未列出這個模型。添加時優先用有列出它的備用 Key 探測。"), text: t("僅備用 Key") }) : null,
-        !model.configured && model.anthropic ? h("span", { class: "chip violet", text: t("Claude 轉譯") }) : null);
+        !model.configured && model.anthropic ? h("span", { class: "chip violet", text: t("Claude 轉譯") }) : null,
+        model.capabilities?.contextWindow ? h("span", { class: "chip mono", text: formatTokens(model.capabilities.contextWindow) }) : null,
+        model.capabilities?.imageInput === false ? h("span", { class: "chip", text: t("純文字") }) : null,
+        model.capabilities?.reasoning === true ? h("span", { class: "chip", text: t("推理") }) : null);
     }));
   }
   return {
@@ -4666,21 +4968,28 @@ function openAddModels(initialProviderId) {
       return;
     }
     const models = picker.selection();
+    const quickAdd = h("input", { type: "checkbox", checked: false });
+    const submitButton = h("button", { type: "button", class: "button primary", text: t("開始探測並添加") });
+    quickAdd.onchange = () => { submitButton.textContent = quickAdd.checked ? t("快速新增") : t("開始探測並添加"); };
+    submitButton.onclick = () => {
+      const result = limits.read();
+      if (result.error) { toast(result.error, "error"); return; }
+      modal.close();
+      runJob("add-models", {
+        providerId, models, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens,
+        skipProbe: quickAdd.checked,
+      }, { title: t("添加模型：{provider}", { provider: providerLabel(providerId) }) });
+    };
     modal.setBody(
       paragraph(t("將向「{provider}」探測以下 {count} 個模型：", { provider: providerLabel(providerId), count: models.length })),
       h("ul", { class: "plain-list" }, models.map((model) => h("li", { class: "mono", text: model }))),
       limits.nodes,
+      h("label", { class: "check-line" }, quickAdd, h("span", { text: t("快速新增（略過實測，依 models.dev 與預設能力直接加入）") })),
       globalContextBanner(),
       probeWarning(models.length, true));
     modal.setFoot(h("span", { class: "grow" }),
       h("button", { type: "button", class: "button", text: t("上一步"), onclick: showStepOne }),
-      h("button", { type: "button", class: "button primary", text: t("開始探測並添加"), onclick: () => {
-        const result = limits.read();
-        if (result.error) { toast(result.error, "error"); return; }
-        modal.close();
-        runJob("add-models", { providerId, models, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens },
-          { title: t("添加模型：{provider}", { provider: providerLabel(providerId) }) });
-      } }));
+      submitButton);
   }
 }
 
@@ -5006,6 +5315,25 @@ function openAddProvider({ firstInstall = false } = {}) {
     }
     const models = picker.selection();
     const providerId = needsName() ? providerName.value.trim().toLowerCase() : null;
+    const quickAdd = h("input", { type: "checkbox", checked: false });
+    const submitButton = h("button", { type: "button", class: "button primary", text: firstInstall ? t("開始探測並安裝") : t("開始探測並新增") });
+    quickAdd.onchange = () => {
+      submitButton.textContent = quickAdd.checked
+        ? (firstInstall ? t("快速安裝") : t("快速新增"))
+        : (firstInstall ? t("開始探測並安裝") : t("開始探測並新增"));
+    };
+    submitButton.onclick = () => {
+      const result = limits.read();
+      if (result.error) { toast(result.error, "error"); return; }
+      modal.close();
+      const params = {
+        draftId: draft.draftId, models, providerId, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens,
+        backupKeys: chosenBackups(), skipProbe: quickAdd.checked,
+      };
+      if (firstInstall) runJob("install", params, { title: t("首次設定") });
+      else runJob("add-provider", params, { title: t("新增供應商") });
+      backups.clear();
+    };
     modal.setBody(
       paragraph(firstInstall
         ? t("將安裝路由器，並探測以下 {count} 個模型：", { count: models.length })
@@ -5015,22 +5343,12 @@ function openAddProvider({ firstInstall = false } = {}) {
       h("ul", { class: "plain-list" }, models.map((model) => h("li", { class: "mono", text: model }))),
       chosenBackups().length ? paragraph(t("新增後會檢查並加入 {count} 把備用 API Key。", { count: chosenBackups().length }), "note") : null,
       limits.nodes,
+      h("label", { class: "check-line" }, quickAdd, h("span", { text: t("快速新增（略過實測，依 models.dev 與預設能力直接加入）") })),
       globalContextBanner(),
       probeWarning(models.length, true));
     modal.setFoot(h("span", { class: "grow" }),
       h("button", { type: "button", class: "button", text: t("上一步"), onclick: showStepTwo }),
-      h("button", { type: "button", class: "button primary", text: firstInstall ? t("開始探測並安裝") : t("開始探測並新增"), onclick: () => {
-        const result = limits.read();
-        if (result.error) { toast(result.error, "error"); return; }
-        modal.close();
-        const params = {
-          draftId: draft.draftId, models, providerId, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens,
-          backupKeys: chosenBackups(),
-        };
-        if (firstInstall) runJob("install", params, { title: t("首次設定") });
-        else runJob("add-provider", params, { title: t("新增供應商") });
-        backups.clear();
-      } }));
+      submitButton);
   }
 }
 
@@ -5295,7 +5613,10 @@ async function start() {
   refreshErrors();
   if (state && state.manager && state.manager.activeJob) {
     const active = state.manager.activeJob;
-    watchJob({ id: active.id, type: active.type, title: active.title, output: "", offset: 0 }, jobTitle(active.type, active.title));
+    const label = jobTitle(active.type, active.title);
+    const job = { id: active.id, type: active.type, title: active.title, output: "", offset: 0 };
+    if (BACKGROUND_JOB_TYPES.has(active.type)) watchJobBackground(job, label);
+    else watchJob(job, label);
   } else if (state) {
     try {
       const pending = JSON.parse(sessionStorage.getItem(JOB_KEY) || "null");
@@ -5308,7 +5629,7 @@ async function start() {
   // 定期刷新也當作心跳：分頁開著，管理程式就不會因為閒置而結束。
   setInterval(() => {
     if (restartingManager) return;
-    if (document.hidden || modalCount > 0 || dragSlug) api("/api/ping", { method: "POST" }).catch(() => {});
+    if (document.hidden || modalCount > 0 || dragSlug || activeBackgroundJobs > 0) api("/api/ping", { method: "POST" }).catch(() => {});
     else refreshState(true);
   }, 15000);
   setInterval(() => { if (!document.hidden && currentView === "overview" && modalCount === 0) refreshErrors(); }, 60000);

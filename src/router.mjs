@@ -360,6 +360,23 @@ function officialModelsHidden() {
   catch { return settings.hideOfficialModels === true; }
 }
 
+// 跨供應商子 Agent 經典工具模式：開啟後於目錄每筆模型寫入 multi_agent_version = "v1"，
+// 讓 Codex 以明文傳遞子 Agent 任務，避免主、子 Agent 分屬不同供應商時無法解密。
+export function applyClassicSubagents(catalog, enabled = false) {
+  if (!enabled || !Array.isArray(catalog?.models)) return catalog;
+  return {
+    ...catalog,
+    models: catalog.models.map((model) => (
+      model?.multi_agent_version === "v1" ? model : { ...model, multi_agent_version: "v1" }
+    )),
+  };
+}
+
+function classicSubagentsEnabled() {
+  try { return JSON.parse(readFileSync(settingsPath, "utf8")).classicSubagents === true; }
+  catch { return settings.classicSubagents === true; }
+}
+
 // 官方項目整批換新，自訂項目沿用檔案裡既有的那份——那是安裝時探測出來的結果，
 // 路由器沒有重新探測的條件，也不該重複實作 customCatalogEntry（複製一份必然漂移）。
 export function mergeCatalog(freshCatalog, currentCatalog, forceListed = []) {
@@ -1157,6 +1174,14 @@ const stats = {
   authProbeGraceUsed: 0,
   quotaModeRequests: 0,
   quotaModeOfficialBlocked: 0,
+  officialQuotaProtectionBlocked: 0,
+  lastOfficialQuotaBlock: null,
+  opaqueStateRectifications: 0,
+  unreadableAgentTasks: 0,
+  responsesStreamRepairs: 0,
+  responsesHistoryReordered: 0,
+  xaiRequestsSanitized: 0,
+  privacyRedactions: 0,
   backgroundRerouted: 0,
   backgroundReroutedByKind: {},
   comboRequests: 0,
@@ -2381,7 +2406,11 @@ export async function fetchCombo(requestHeaders, incomingUrl, body, route, signa
 
 // 重試也不會好的路由器錯誤：以 response.failed + invalid_prompt 回給 Codex，它會直接顯示訊息，
 // 不會先「重新連線 1/5…5/5」再退回 HTTPS 又重試一輪。
-const CODEX_FATAL_ROUTER_CODES = new Set(["quota_mode_official_unavailable"]);
+const CODEX_FATAL_ROUTER_CODES = new Set([
+  "quota_mode_official_unavailable",
+  "official_quota_protection",
+  "unreadable_encrypted_agent_task",
+]);
 export function codexFailureCode(code) {
   return CODEX_FATAL_ROUTER_CODES.has(code) ? "invalid_prompt" : code;
 }
@@ -3497,6 +3526,1224 @@ export function pruneSwitchedToolDefinitions(body) {
   return removed ? { body: { ...body, input: output }, removed, chars } : unchanged;
 }
 
+let hotSettingsCache = { raw: null, value: settings };
+function readHotSettings() {
+  const raw = readSettingFile(settingsPath);
+  if (raw === null) return settings;
+  if (raw !== hotSettingsCache.raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        hotSettingsCache = { raw, value: parsed };
+      }
+    } catch { /* 設定檔損壞或寫入中途時沿用上次有效值。 */ }
+  }
+  return hotSettingsCache.value;
+}
+
+// --- 官方額度耗盡前保護（防 Codex 鎖死成 Luna Reserve）---------------------------
+//
+// 新版 Codex 在官方 5 小時或週額度達 100% 時會直接鎖住發送鍵或收斂成 Luna Reserve，
+// 連同選單裡的第三方模型也無法送出。官方每次回應原本就帶 x-codex-* 標頭，
+// 正常路徑零額外請求；只有在冷啟動、逾時（5 分鐘）或視窗重置後才查一次 wham/usage。
+// 查不到時永遠 fail-open，不會誤擋正常對話。
+const QUOTA_SNAPSHOT_TTL_MS = 5 * 60 * 1000;
+const QUOTA_LOOKUP_TIMEOUT_MS = 5000;
+const QUOTA_MAX_ACCOUNTS = 256;
+const FIVE_HOUR_MINUTES = 300;
+const WEEKLY_MINUTES = 10080;
+export const DEFAULT_QUOTA_PROTECTION = Object.freeze({
+  enabled: false,
+  fiveHourThreshold: 95,
+  weeklyThreshold: 98,
+});
+
+export function normalizeQuotaProtection(raw) {
+  const clamp = (value, fallback) => {
+    const num = Number(value);
+    return Number.isInteger(num) && num >= 1 && num <= 99 ? num : fallback;
+  };
+  return {
+    enabled: raw?.enabled === true,
+    fiveHourThreshold: clamp(raw?.fiveHourThreshold, DEFAULT_QUOTA_PROTECTION.fiveHourThreshold),
+    weeklyThreshold: clamp(raw?.weeklyThreshold, DEFAULT_QUOTA_PROTECTION.weeklyThreshold),
+  };
+}
+
+function quotaProtectionSetting() {
+  const current = readHotSettings();
+  return normalizeQuotaProtection(current.quotaProtection ?? settings.quotaProtection);
+}
+
+const officialQuotaCache = new Map();
+let latestObservedOfficialQuota = null;
+
+export function resetOfficialQuotaCache() {
+  officialQuotaCache.clear();
+  latestObservedOfficialQuota = null;
+}
+
+function headerLookup(headers) {
+  if (!headers) return () => null;
+  if (typeof headers === "string") {
+    const map = new Map();
+    for (const line of headers.split(/\r?\n/).slice(1)) {
+      const colon = line.indexOf(":");
+      if (colon <= 0) continue;
+      map.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+    }
+    return (name) => map.get(name.toLowerCase()) ?? null;
+  }
+  if (typeof headers.get === "function") return (name) => headers.get(name);
+  const map = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v[0] : v]));
+  return (name) => {
+    const value = map.get(name.toLowerCase());
+    return value == null ? null : String(value);
+  };
+}
+
+export function parseOfficialQuotaHeaders(headers, nowMs = Date.now()) {
+  const get = headerLookup(headers);
+  const nowSec = Math.floor(nowMs / 1000);
+  const active = String(get("x-codex-active-limit") || "").trim();
+  const prefixes = active && active !== "codex" ? [active, "codex"] : ["codex"];
+  for (const prefix of prefixes) {
+    let reported = false;
+    const snapshot = { fiveHour: null, weekly: null, observedAt: nowMs };
+    for (const slot of ["primary", "secondary"]) {
+      const rawUsed = get(`x-${prefix}-${slot}-used-percent`);
+      if (rawUsed == null || !String(rawUsed).trim()) continue;
+      const used = Number(String(rawUsed).trim());
+      reported = true;
+      if (!Number.isFinite(used) || used < 0) continue;
+      const minutes = Number(String(get(`x-${prefix}-${slot}-window-minutes`) || "").trim());
+      const target = minutes === FIVE_HOUR_MINUTES ? "fiveHour" : minutes === WEEKLY_MINUTES ? "weekly" : null;
+      if (!target) continue;
+      const rawResetAt = get(`x-${prefix}-${slot}-reset-at`);
+      const rawResetAfter = get(`x-${prefix}-${slot}-reset-after-seconds`);
+      let resetsAt = null;
+      if (rawResetAt != null && String(rawResetAt).trim()) {
+        const parsed = Number(String(rawResetAt).trim());
+        if (Number.isFinite(parsed) && parsed > 0) resetsAt = Math.floor(parsed);
+      } else if (rawResetAfter != null && String(rawResetAfter).trim()) {
+        const after = Number(String(rawResetAfter).trim());
+        if (Number.isFinite(after) && after >= 0) resetsAt = nowSec + Math.floor(after);
+      }
+      snapshot[target] = { usedPercent: used, resetsAt };
+    }
+    if (reported) return snapshot;
+  }
+  return null;
+}
+
+export function parseOfficialQuotaPayload(payload, nowMs = Date.now()) {
+  const rateLimit = payload?.rate_limit || payload?.rateLimit || payload;
+  if (!rateLimit || typeof rateLimit !== "object") return null;
+  const nowSec = Math.floor(nowMs / 1000);
+  const snapshot = { fiveHour: null, weekly: null, observedAt: nowMs };
+  let found = false;
+  for (const win of [rateLimit.primary_window, rateLimit.secondary_window, rateLimit.primaryWindow, rateLimit.secondaryWindow]) {
+    if (!win || typeof win !== "object") continue;
+    const used = Number(win.used_percent ?? win.usedPercent);
+    if (!Number.isFinite(used) || used < 0) continue;
+    const seconds = Number(win.limit_window_seconds ?? win.limitWindowSeconds);
+    const minutes = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds / 60) : Number(win.window_minutes ?? win.windowMinutes);
+    const target = minutes === FIVE_HOUR_MINUTES ? "fiveHour" : minutes === WEEKLY_MINUTES ? "weekly" : null;
+    if (!target) continue;
+    let resetsAt = null;
+    const rawResetAt = win.reset_at ?? win.resetAt;
+    const rawResetAfter = win.reset_after_seconds ?? win.resetAfterSeconds;
+    if (Number.isFinite(Number(rawResetAt)) && Number(rawResetAt) > 0) resetsAt = Math.floor(Number(rawResetAt));
+    else if (Number.isFinite(Number(rawResetAfter)) && Number(rawResetAfter) >= 0) resetsAt = nowSec + Math.floor(Number(rawResetAfter));
+    snapshot[target] = { usedPercent: used, resetsAt };
+    found = true;
+  }
+  return found ? snapshot : null;
+}
+
+function quotaSnapshotFresh(snapshot, nowMs = Date.now()) {
+  if (!snapshot) return false;
+  if (nowMs - snapshot.observedAt >= QUOTA_SNAPSHOT_TTL_MS) return false;
+  const nowSec = Math.floor(nowMs / 1000);
+  for (const win of [snapshot.fiveHour, snapshot.weekly]) {
+    if (win?.resetsAt != null && win.resetsAt <= nowSec) return false;
+  }
+  return true;
+}
+
+function storeOfficialQuotaSnapshot(accountKey, snapshot) {
+  if (!accountKey || !snapshot) return;
+  if (officialQuotaCache.size >= QUOTA_MAX_ACCOUNTS && !officialQuotaCache.has(accountKey)) {
+    let oldestKey = null;
+    let oldestAt = Infinity;
+    for (const [key, entry] of officialQuotaCache) {
+      if (entry.observedAt < oldestAt) { oldestAt = entry.observedAt; oldestKey = key; }
+    }
+    if (oldestKey) officialQuotaCache.delete(oldestKey);
+  }
+  officialQuotaCache.set(accountKey, snapshot);
+  latestObservedOfficialQuota = snapshot;
+}
+
+export function recordOfficialQuotaHeaders(requestHeaders, responseHeaders, nowMs = Date.now()) {
+  const accountKey = authDigest(requestHeaders);
+  if (!accountKey) return null;
+  const snapshot = parseOfficialQuotaHeaders(responseHeaders, nowMs);
+  if (snapshot) storeOfficialQuotaSnapshot(accountKey, snapshot);
+  return snapshot;
+}
+
+export function evaluateOfficialQuota(snapshot, config = DEFAULT_QUOTA_PROTECTION) {
+  if (!snapshot || !config?.enabled) return { blocked: false };
+  const reasons = [];
+  for (const [label, win, threshold] of [
+    ["5 小時 (5h)", snapshot.fiveHour, config.fiveHourThreshold],
+    ["每週 (weekly)", snapshot.weekly, config.weeklyThreshold],
+  ]) {
+    if (!win || !Number.isFinite(win.usedPercent)) continue;
+    if (win.usedPercent >= threshold) {
+      const reset = win.resetsAt ? new Date(win.resetsAt * 1000).toISOString() : "未知 / unknown";
+      reasons.push(`${label}: ${win.usedPercent.toFixed(1)}% >= ${threshold}%（重置 / reset: ${reset}）`);
+    }
+  }
+  if (!reasons.length) return { blocked: false };
+  const message = `官方額度保護已暫停新的官方請求（${reasons.join("；")}），避免觸發 Codex 鎖定；第三方模型仍可正常使用。額度低於門檻或重置後會自動恢復，也可在管理頁「Codex設定 → 官方額度保護」調整門檻或關閉。`;
+  return { blocked: true, reasons, message, fiveHour: snapshot.fiveHour, weekly: snapshot.weekly };
+}
+
+async function queryOfficialQuotaUsage(requestHeaders, signal) {
+  try {
+    const origin = new URL(officialBase).origin;
+    const timeout = AbortSignal.timeout(QUOTA_LOOKUP_TIMEOUT_MS);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const response = await fetch(`${origin}/backend-api/wham/usage`, {
+      method: "GET",
+      headers: buildOfficialHeaders(requestHeaders),
+      redirect: "manual",
+      signal: combined,
+    });
+    if (!response.ok) {
+      await response.arrayBuffer().catch(() => {});
+      return null;
+    }
+    const payload = await response.json();
+    return parseOfficialQuotaPayload(payload, Date.now());
+  } catch {
+    return null;
+  }
+}
+
+async function checkOfficialQuotaProtection(requestHeaders, signal) {
+  const config = quotaProtectionSetting();
+  if (!config.enabled) return null;
+  const accountKey = authDigest(requestHeaders);
+  if (!accountKey) return null;
+  const nowMs = Date.now();
+  let snapshot = officialQuotaCache.get(accountKey);
+  if (!quotaSnapshotFresh(snapshot, nowMs)) {
+    const fetched = await queryOfficialQuotaUsage(requestHeaders, signal);
+    if (fetched) {
+      const newer = officialQuotaCache.get(accountKey);
+      snapshot = quotaSnapshotFresh(newer, Date.now()) ? newer : fetched;
+      storeOfficialQuotaSnapshot(accountKey, snapshot);
+    } else {
+      // fail-open：查不到額度時照常放行，不阻斷對話。
+      return null;
+    }
+  }
+  const verdict = evaluateOfficialQuota(snapshot, config);
+  if (!verdict.blocked) return null;
+  stats.officialQuotaProtectionBlocked += 1;
+  stats.lastOfficialQuotaBlock = {
+    at: new Date().toISOString(),
+    fiveHour: snapshot.fiveHour,
+    weekly: snapshot.weekly,
+  };
+  throw new RouterRequestError(429, "official_quota_protection", verdict.message, "routing");
+}
+
+function officialQuotaProtectionSummary() {
+  const config = quotaProtectionSetting();
+  const snap = latestObservedOfficialQuota;
+  return {
+    ...config,
+    snapshot: snap ? {
+      fiveHour: snap.fiveHour,
+      weekly: snap.weekly,
+      observedAt: new Date(snap.observedAt).toISOString(),
+      fresh: quotaSnapshotFresh(snap),
+    } : null,
+    blocked: snap && quotaSnapshotFresh(snap) ? evaluateOfficialQuota(snap, config).blocked : false,
+  };
+}
+
+// --- 原生 Responses 第三方歷史整理（平行工具輸出重排＋助手訊息順序修復）---------
+//
+// 嚴格的原生 Responses 閘道（Kimi、DeepSeek、Moonshot 等）要求同批工具呼叫與其輸出緊鄰：
+//   1. Codex Desktop 會在平行 view_image 的多個輸出之間塞入 developer 通知（如 <image_resize_notice>），
+//      導致後續工具輸出被上游丟棄並讓整條對話每輪 400。將通知延後到該批工具輸出完成之後。
+//   2. Kimi／xAI 有時在工具呼叫後緊接一條空文字或說明用助手訊息；空文字直接移除，有文字的挪到該批呼叫前。
+const NATIVE_CALL_TYPES = new Set(["function_call", "custom_tool_call", "local_shell_call", "tool_search_call"]);
+const NATIVE_OUTPUT_TYPES = new Set(["function_call_output", "custom_tool_call_output", "local_shell_call_output", "tool_search_call_output"]);
+const STRICT_CALL_TYPES = new Set(["function_call", "custom_tool_call"]);
+const STRICT_OUTPUT_TYPES = new Set(["function_call_output", "custom_tool_call_output"]);
+
+function itemCallId(item) {
+  return typeof item?.call_id === "string" && item.call_id ? item.call_id : null;
+}
+
+function messageRoleOf(item) {
+  if (!item || (item.type !== undefined && item.type !== "message")) return null;
+  return typeof item.role === "string" ? item.role : null;
+}
+
+function isEmptyTextAssistantMessage(item) {
+  if (messageRoleOf(item) !== "assistant") return false;
+  if (typeof item.content === "string") return item.content === "";
+  if (!Array.isArray(item.content) || item.content.length === 0) return false;
+  return item.content.every((part) => (
+    (part?.type === "output_text" || part?.type === "input_text" || part?.type === "text") &&
+    typeof part?.text === "string" && part.text === ""
+  ));
+}
+
+function splitIntoTurns(items) {
+  const turns = [];
+  let current = [];
+  for (const item of items) {
+    current.push(item);
+    if (messageRoleOf(item) === "user") {
+      turns.push(current);
+      current = [];
+    }
+  }
+  if (current.length) turns.push(current);
+  return turns;
+}
+
+export function normalizeNativeResponsesHistory(body, { strictAssistantOrder = true } = {}) {
+  if (!Array.isArray(body?.input) || body.input.length === 0) return body;
+  let items = body.input;
+  let changed = false;
+
+  // 第一段：把穿插在平行工具輸出批次裡的 developer／system 通知延後到該批次結束。
+  const regrouped = [];
+  for (const turn of splitIntoTurns(items)) {
+    const outputPos = new Map();
+    turn.forEach((item, idx) => {
+      if (NATIVE_OUTPUT_TYPES.has(item?.type)) {
+        const id = itemCallId(item);
+        if (id) outputPos.set(id, idx);
+      }
+    });
+    const pending = new Set();
+    const deferred = [];
+    turn.forEach((item, idx) => {
+      const kind = item?.type;
+      if (NATIVE_CALL_TYPES.has(kind)) {
+        const id = itemCallId(item);
+        if (id && outputPos.get(id) > idx) pending.add(id);
+      } else if (NATIVE_OUTPUT_TYPES.has(kind)) {
+        const id = itemCallId(item);
+        if (id) pending.delete(id);
+      } else if (pending.size > 0 && (messageRoleOf(item) === "developer" || messageRoleOf(item) === "system")) {
+        deferred.push(item);
+        return;
+      }
+      if (deferred.length) changed = true;
+      regrouped.push(item);
+      if (pending.size === 0 && deferred.length) {
+        regrouped.push(...deferred.splice(0));
+      }
+    });
+    if (deferred.length) regrouped.push(...deferred);
+  }
+  items = regrouped;
+
+  // 第二段：移除空文字助手訊息，並把夾在工具呼叫與輸出之間的助手訊息挪到該組呼叫前。
+  if (strictAssistantOrder && items.some((item) => messageRoleOf(item) === "assistant")) {
+    const repaired = [];
+    for (const turn of splitIntoTurns(items)) {
+      const outputPos = new Map();
+      turn.forEach((item, idx) => {
+        if (STRICT_OUTPUT_TYPES.has(item?.type)) {
+          const id = itemCallId(item);
+          if (id) outputPos.set(id, idx);
+        }
+      });
+      const pending = new Set();
+      let hoistAt = 0;
+      turn.forEach((item, idx) => {
+        const kind = item?.type;
+        if (messageRoleOf(item) === "assistant") {
+          if (isEmptyTextAssistantMessage(item)) {
+            changed = true;
+            return;
+          }
+          if (pending.size > 0) {
+            repaired.splice(hoistAt, 0, item);
+            hoistAt += 1;
+            changed = true;
+            return;
+          }
+        } else if (STRICT_CALL_TYPES.has(kind)) {
+          if (pending.size === 0) hoistAt = repaired.length;
+          const id = itemCallId(item);
+          if (id && outputPos.get(id) > idx) pending.add(id);
+        } else if (STRICT_OUTPUT_TYPES.has(kind)) {
+          const id = itemCallId(item);
+          if (id) pending.delete(id);
+        }
+        repaired.push(item);
+      });
+    }
+    items = repaired;
+  }
+  return changed ? { ...body, input: items } : body;
+}
+
+// --- xAI（api.x.ai）原生 Responses 相容清洗與還原 ----------------------------------
+const XAI_TOP_UNSUPPORTED = ["prompt_cache_retention", "safety_identifier"];
+const XAI_UNSUPPORTED_INCLUDE = new Set(["output.encrypted_content"]);
+const XAI_GROK_45_UNSUPPORTED = ["presence_penalty", "presencePenalty", "frequency_penalty", "frequencyPenalty", "stop"];
+const XAI_SUPPORTED_TOOL_TYPES = new Set([
+  "function", "web_search", "x_search", "image_generation", "collections_search",
+  "file_search", "code_execution", "code_interpreter", "mcp", "shell",
+]);
+
+export function isXaiResponsesHost(apiRoot) {
+  try {
+    const host = new URL(apiRoot).hostname.toLowerCase();
+    return host === "api.x.ai" || host.endsWith(".x.ai");
+  } catch {
+    return false;
+  }
+}
+
+export function flattenNamespaceToolName(namespace, name) {
+  const raw = `${namespace}__${name}`;
+  if (raw.length <= 64) return raw;
+  const suffix = createHash("sha256").update(raw).digest("hex").slice(0, 8);
+  return `${raw.slice(0, 55)}_${suffix}`;
+}
+
+function xaiToolDedupKey(tool) {
+  const type = typeof tool?.type === "string" ? tool.type.trim() : "";
+  if (type && typeof tool?.name === "string" && tool.name.trim()) return `type:${type}\0name:${tool.name.trim()}`;
+  if (type === "mcp" && typeof tool?.server_label === "string" && tool.server_label.trim()) {
+    return `type:mcp\0server_label:${tool.server_label.trim()}`;
+  }
+  return `json:${JSON.stringify(tool)}`;
+}
+
+function stripFieldRecursive(value, field) {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const res = stripFieldRecursive(item, field);
+      if (res.changed) changed = true;
+      return res.value;
+    });
+    return changed ? { value: next, changed: true } : { value, changed: false };
+  }
+  if (!value || typeof value !== "object") return { value, changed: false };
+  let changed = Object.hasOwn(value, field);
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === field) continue;
+    const res = stripFieldRecursive(child, field);
+    if (res.changed) changed = true;
+    out[key] = res.value;
+  }
+  return changed ? { value: out, changed: true } : { value, changed: false };
+}
+
+function simplifyXaiFunctionParameters(params) {
+  if (!params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length === 0) {
+    return { value: { type: "object", properties: {} }, changed: true };
+  }
+  const unionKey = Array.isArray(params.oneOf) && params.oneOf.length ? "oneOf"
+    : Array.isArray(params.anyOf) && params.anyOf.length ? "anyOf" : null;
+  const needsUnionCollapse = unionKey && params[unionKey].some((branch) => branch?.type !== "object");
+  const needsTypeFix = params.type !== "object";
+  if (!needsUnionCollapse && !needsTypeFix) return { value: params, changed: false };
+  if (unionKey) {
+    const branches = params[unionKey].filter((branch) => branch && typeof branch === "object" && branch.type === "object");
+    if (branches.length === 1) {
+      return { value: { ...branches[0], type: "object", properties: branches[0].properties || {} }, changed: true };
+    }
+    if (branches.length > 1) {
+      const properties = {};
+      let required = null;
+      for (const branch of branches) {
+        if (branch.properties && typeof branch.properties === "object") {
+          for (const [k, v] of Object.entries(branch.properties)) {
+            if (!(k in properties)) properties[k] = v;
+          }
+        }
+        const branchReq = Array.isArray(branch.required) ? branch.required.filter((x) => typeof x === "string") : [];
+        required = required === null ? branchReq : required.filter((x) => branchReq.includes(x));
+      }
+      const collapsed = { type: "object", properties };
+      if (required && required.length) collapsed.required = required;
+      return { value: collapsed, changed: true };
+    }
+  }
+  const next = { ...params, type: "object", properties: params.properties || {} };
+  delete next.oneOf;
+  delete next.anyOf;
+  return { value: next, changed: true };
+}
+
+export function sanitizeXaiResponsesRequest(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { body, restoreMap: new Map(), changed: false };
+  }
+  let next = { ...body };
+  let changed = false;
+  const restoreMap = new Map();
+  const flatByNsName = new Map();
+
+  const flattenToolList = (list) => {
+    if (!Array.isArray(list)) return list;
+    const out = [];
+    let localChanged = false;
+    for (const tool of list) {
+      if (tool?.type === "namespace" && typeof tool.name === "string" && Array.isArray(tool.tools)) {
+        localChanged = true;
+        for (const child of tool.tools) {
+          if (child?.type !== "function" || typeof child.name !== "string") continue;
+          const flat = flattenNamespaceToolName(tool.name, child.name);
+          restoreMap.set(flat, { name: child.name, namespace: tool.name });
+          flatByNsName.set(`${tool.name}\0${child.name}`, flat);
+          out.push({ ...child, name: flat });
+        }
+      } else {
+        out.push(tool);
+      }
+    }
+    if (localChanged) changed = true;
+    return localChanged ? out : list;
+  };
+
+  // 1. 攤平頂層與 additional_tools 裡的 namespace 工具，並把 additional_tools 提升至頂層 tools。
+  let tools = Array.isArray(next.tools) ? flattenToolList(next.tools) : null;
+  if (Array.isArray(next.input) && next.input.some((item) => item?.type === "additional_tools")) {
+    const merged = tools ? [...tools] : [];
+    const seen = new Set(merged.map(xaiToolDedupKey));
+    const filteredInput = [];
+    for (const item of next.input) {
+      if (item?.type === "additional_tools") {
+        changed = true;
+        for (const t of flattenToolList(item.tools || [])) {
+          const key = xaiToolDedupKey(t);
+          if (!seen.has(key)) { seen.add(key); merged.push(t); }
+        }
+        continue;
+      }
+      filteredInput.push(item);
+    }
+    next.input = filteredInput;
+    tools = merged;
+  }
+  if (tools !== null) next.tools = tools;
+
+  // 2. 重寫歷史裡帶 namespace 的 function_call、移除 reasoning 的 content:null、轉換缺少 call_id 的工具輸出。
+  if (Array.isArray(next.input)) {
+    let inputChanged = false;
+    const rewrittenInput = next.input.map((item) => {
+      if (item?.type === "function_call" && typeof item.namespace === "string" && item.namespace && typeof item.name === "string") {
+        const flat = flatByNsName.get(`${item.namespace}\0${item.name}`) || flattenNamespaceToolName(item.namespace, item.name);
+        restoreMap.set(flat, { name: item.name, namespace: item.namespace });
+        const { namespace: _ns, ...rest } = item;
+        inputChanged = true;
+        return { ...rest, name: flat };
+      }
+      if (item?.type === "reasoning" && item.content === null) {
+        const { content: _c, ...rest } = item;
+        inputChanged = true;
+        return rest;
+      }
+      if (item?.type === "function_call_output" && (!item.call_id || typeof item.call_id !== "string")) {
+        const text = typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? "");
+        inputChanged = true;
+        return { type: "message", role: "user", content: [{ type: "input_text", text }] };
+      }
+      return item;
+    });
+    if (inputChanged) { next.input = rewrittenInput; changed = true; }
+  }
+
+  // 3. 移除不支援的頂層欄位、include 標記、grok-4.5 取樣參數與深層 external_web_access。
+  for (const field of XAI_TOP_UNSUPPORTED) {
+    if (field in next) { delete next[field]; changed = true; }
+  }
+  if (Array.isArray(next.include)) {
+    const kept = next.include.filter((marker) => !XAI_UNSUPPORTED_INCLUDE.has(marker));
+    if (kept.length !== next.include.length) {
+      changed = true;
+      if (kept.length) next.include = kept; else delete next.include;
+    }
+  }
+  const tailModel = String(next.model || "").trim().split("/").at(-1).toLowerCase();
+  if (tailModel === "grok-4.5") {
+    for (const field of XAI_GROK_45_UNSUPPORTED) {
+      if (field in next) { delete next[field]; changed = true; }
+    }
+  }
+  const scrubbed = stripFieldRecursive(next, "external_web_access");
+  if (scrubbed.changed) { next = scrubbed.value; changed = true; }
+
+  // 4. 工具白名單、無效 tool_choice 清理與函式參數根層 oneOf/anyOf 攤平。
+  if (Array.isArray(next.tools)) {
+    const whitelisted = [];
+    let toolsChanged = false;
+    for (const tool of next.tools) {
+      const t = typeof tool?.type === "string" ? tool.type.trim() : "";
+      if (!XAI_SUPPORTED_TOOL_TYPES.has(t)) { toolsChanged = true; continue; }
+      if (t === "function") {
+        const simplified = simplifyXaiFunctionParameters(tool.parameters);
+        if (simplified.changed) {
+          toolsChanged = true;
+          whitelisted.push({ ...tool, parameters: simplified.value });
+          continue;
+        }
+      }
+      whitelisted.push(tool);
+    }
+    if (toolsChanged) {
+      changed = true;
+      if (whitelisted.length) next.tools = whitelisted; else delete next.tools;
+    }
+    if (next.tool_choice && typeof next.tool_choice === "object") {
+      const ct = typeof next.tool_choice.type === "string" ? next.tool_choice.type.trim() : "";
+      const dropChoice = !whitelisted.length || (ct && !XAI_SUPPORTED_TOOL_TYPES.has(ct)) || (
+        ct === "function" && typeof next.tool_choice.name === "string" && next.tool_choice.name &&
+        !whitelisted.some((tool) => tool?.type === "function" && tool?.name === next.tool_choice.name)
+      );
+      if (dropChoice) { delete next.tool_choice; changed = true; }
+    }
+  } else if (next.tool_choice && typeof next.tool_choice === "object" && next.tool_choice.type === "namespace") {
+    delete next.tool_choice;
+    changed = true;
+  }
+
+  return { body: changed ? next : body, restoreMap, changed };
+}
+
+function normalizeWholeFloatArgs(raw) {
+  if (typeof raw !== "string" || !/\d\.0+(?=\s*[,}\]])/.test(raw)) return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") return JSON.stringify(parsed);
+  } catch {}
+  return raw;
+}
+
+export function restoreXaiResponsesEvent(event, restoreMap) {
+  if (!event || typeof event !== "object") return { event, changed: false };
+  const restoreItem = (item) => {
+    if (item?.type !== "function_call") return { item, changed: false };
+    let itemChanged = false;
+    let out = item;
+    const mapped = restoreMap?.size && typeof item.name === "string" ? restoreMap.get(item.name) : null;
+    if (mapped) {
+      out = { ...out, name: mapped.name, namespace: mapped.namespace };
+      itemChanged = true;
+    }
+    if (typeof out.arguments === "string") {
+      const normalized = normalizeWholeFloatArgs(out.arguments);
+      if (normalized !== out.arguments) {
+        out = out === item ? { ...out, arguments: normalized } : Object.assign(out, { arguments: normalized });
+        itemChanged = true;
+      }
+    }
+    return { item: out, changed: itemChanged };
+  };
+  if ((event.type === "response.output_item.added" || event.type === "response.output_item.done") && event.item) {
+    const res = restoreItem(event.item);
+    return res.changed ? { event: { ...event, item: res.item }, changed: true } : { event, changed: false };
+  }
+  if (event.type === "response.function_call_arguments.done") {
+    let changed = false;
+    let out = event;
+    const mapped = restoreMap?.size && typeof event.name === "string" ? restoreMap.get(event.name) : null;
+    if (mapped) { out = { ...out, name: mapped.name }; changed = true; }
+    if (typeof out.arguments === "string") {
+      const normalized = normalizeWholeFloatArgs(out.arguments);
+      if (normalized !== out.arguments) { out = out === event ? { ...out, arguments: normalized } : Object.assign(out, { arguments: normalized }); changed = true; }
+    }
+    return { event: out, changed };
+  }
+  if (event.type === "response.completed" && Array.isArray(event.response?.output)) {
+    let outChanged = false;
+    const output = event.response.output.map((item) => {
+      const res = restoreItem(item);
+      if (res.changed) outChanged = true;
+      return res.item;
+    });
+    if (outChanged) {
+      return { event: { ...event, response: { ...event.response, output } }, changed: true };
+    }
+  }
+  return { event, changed: false };
+}
+
+// --- 原生 Responses 流式函數呼叫修復（MiniMax 遲到參數＋MiMo 空身分回填）----------
+//
+// 針對非官方原生 Responses 串流的兩類上游實測缺陷做無條件防禦：
+//   - MiniMax 長歷史先發空 arguments 的 function_call_arguments.done / output_item.done，再發完整 delta；
+//   - Xiaomi MiMo 在 output_item.done / response.completed 把 name 與 call_id 吐成空字串（僅 added 正常）。
+// 順序正常的流零改動透傳原始位元組。
+export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize = false } = {}) {
+  const argumentsById = new Map();
+  const identityById = new Map();
+  const held = [];
+
+  const parseBlock = (raw) => {
+    let eventName = null;
+    const dataLines = [];
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    let event = null;
+    if (dataLines.length) {
+      const data = dataLines.join("\n");
+      if (data && data !== "[DONE]") {
+        try { event = JSON.parse(data); } catch {}
+      }
+    }
+    return { raw, eventName, event, patched: false };
+  };
+
+  const serializeBlock = (block) => {
+    if (!block.patched || !block.event) return `${block.raw}\n\n`;
+    return `${block.eventName ? `event: ${block.eventName}\n` : ""}data: ${JSON.stringify(block.event)}\n\n`;
+  };
+
+  const backfillIdentity = (block) => {
+    const event = block.event;
+    if (!event) return;
+    const fillItem = (item) => {
+      if (item?.type !== "function_call" || typeof item.id !== "string" || !item.id) return false;
+      const rec = identityById.get(item.id);
+      if (!rec) return false;
+      let patched = false;
+      if ((!item.name || typeof item.name !== "string") && rec.name) { item.name = rec.name; patched = true; }
+      if ((!item.call_id || typeof item.call_id !== "string") && rec.call_id) { item.call_id = rec.call_id; patched = true; }
+      return patched;
+    };
+    if (event.type === "response.output_item.done" && event.item && fillItem(event.item)) block.patched = true;
+    else if (event.type === "response.function_call_arguments.done" && typeof event.item_id === "string" && event.item_id) {
+      const rec = identityById.get(event.item_id);
+      if (rec?.name && (!event.name || typeof event.name !== "string")) { event.name = rec.name; block.patched = true; }
+    } else if (event.type === "response.completed" && Array.isArray(event.response?.output)) {
+      for (const item of event.response.output) {
+        if (fillItem(item)) block.patched = true;
+      }
+    }
+  };
+
+  const emitBlock = (block) => {
+    backfillIdentity(block);
+    if (block.event && (xaiNormalize || xaiRestoreMap?.size)) {
+      const restored = restoreXaiResponsesEvent(block.event, xaiRestoreMap);
+      if (restored.changed) { block.event = restored.event; block.patched = true; }
+    }
+    if (block.patched) stats.responsesStreamRepairs += 1;
+    return serializeBlock(block);
+  };
+
+  const completedArgsFor = (completedEvent, itemId) => {
+    const items = completedEvent?.response?.output;
+    if (!Array.isArray(items)) return null;
+    const match = items.find((item) => item?.type === "function_call" && item?.id === itemId && typeof item.arguments === "string" && item.arguments);
+    return match ? match.arguments : null;
+  };
+
+  const flushHeld = (completedEvent = null) => {
+    const out = [];
+    while (held.length) {
+      const { itemId, block } = held.shift();
+      const args = argumentsById.get(itemId) || completedArgsFor(completedEvent, itemId);
+      if (args && block.event) {
+        if (block.event.type === "response.output_item.done" && block.event.item) {
+          block.event.item.arguments = args;
+          block.patched = true;
+        } else if (block.event.type === "response.function_call_arguments.done") {
+          block.event.arguments = args;
+          block.patched = true;
+        }
+      }
+      out.push(emitBlock(block));
+    }
+    return out;
+  };
+
+  return {
+    push(rawBlock) {
+      const block = parseBlock(rawBlock);
+      const event = block.event;
+      if (event?.type === "response.output_item.added" && event.item?.type === "function_call" && typeof event.item.id === "string" && event.item.id) {
+        const rec = identityById.get(event.item.id) || { name: "", call_id: "" };
+        if (!rec.name && typeof event.item.name === "string" && event.item.name) rec.name = event.item.name;
+        if (!rec.call_id && typeof event.item.call_id === "string" && event.item.call_id) rec.call_id = event.item.call_id;
+        if (rec.name || rec.call_id) identityById.set(event.item.id, rec);
+      }
+      if (event?.type === "response.function_call_arguments.delta" && typeof event.item_id === "string" && typeof event.delta === "string") {
+        argumentsById.set(event.item_id, (argumentsById.get(event.item_id) || "") + event.delta);
+        return [serializeBlock(block)];
+      }
+      const emptyEndId = event?.type === "response.function_call_arguments.done"
+        ? ((!event.arguments || event.arguments === "") && typeof event.item_id === "string" && event.item_id ? event.item_id : null)
+        : event?.type === "response.output_item.done" && event.item?.type === "function_call"
+          ? ((!event.item.arguments || event.item.arguments === "") && typeof event.item.id === "string" && event.item.id ? event.item.id : null)
+          : null;
+      if (emptyEndId) {
+        held.push({ itemId: emptyEndId, block });
+        return [];
+      }
+      const completed = event?.type === "response.completed" ? event : null;
+      return [...flushHeld(completed), emitBlock(block)];
+    },
+    finish() {
+      return flushHeld(null);
+    },
+  };
+}
+
+async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xaiNormalize = false } = {}) {
+  if (!upstream?.ok || !upstream.body) return upstream;
+  const contentType = upstream.headers.get("content-type") || "";
+  if (contentType.includes("text/event-stream")) {
+    const repair = createResponsesStreamRepair({ xaiRestoreMap, xaiNormalize });
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    const reader = upstream.body.getReader();
+    let pending = "";
+    const stream = new ReadableStream({
+      async pull(controller) {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) {
+            pending += decoder.decode();
+            if (pending.trim()) {
+              for (const piece of repair.push(pending.replace(/(?:\r?\n)+$/, ""))) {
+                controller.enqueue(encoder.encode(piece));
+              }
+            }
+            for (const piece of repair.finish()) controller.enqueue(encoder.encode(piece));
+            controller.close();
+            return;
+          }
+          pending += decoder.decode(value, { stream: true });
+          let emitted = false;
+          for (;;) {
+            const match = /\r?\n\r?\n/.exec(pending);
+            if (!match) break;
+            const rawBlock = pending.slice(0, match.index);
+            pending = pending.slice(match.index + match[0].length);
+            for (const piece of repair.push(rawBlock)) {
+              controller.enqueue(encoder.encode(piece));
+              emitted = true;
+            }
+          }
+          if (emitted) return;
+        }
+      },
+      cancel(reason) { return reader.cancel(reason); },
+    });
+    const headers = new Headers(upstream.headers);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    return new Response(stream, { status: upstream.status, statusText: upstream.statusText, headers });
+  }
+  if ((xaiNormalize || xaiRestoreMap?.size) && contentType.includes("application/json")) {
+    const text = await upstream.text();
+    try {
+      const parsed = JSON.parse(text);
+      const restored = restoreXaiResponsesEvent({ type: "response.completed", response: parsed }, xaiRestoreMap);
+      const bodyText = restored.changed ? JSON.stringify(restored.event.response) : text;
+      const headers = new Headers(upstream.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return new Response(bodyText, { status: upstream.status, statusText: upstream.statusText, headers });
+    } catch {
+      const headers = new Headers(upstream.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers });
+    }
+  }
+  return upstream;
+}
+
+// --- Responses 密文整流器（跨原生 Responses 供應商切換＋子 Agent 加密保護）----------
+const ENCRYPTED_FUNCTION_OUTPUT_REJECTION = "Encrypted function output content could not be decrypted or decoded.";
+const ENCRYPTED_PART_PLACEHOLDER = "[encrypted content omitted]";
+const FOREIGN_COMPACTION_NOTICE = "[Earlier conversation history was compacted by another provider and cannot be decrypted here.]";
+const UNREADABLE_AGENT_TASK_MESSAGE = "子 Agent 的任務由主 Agent 所在供應商加密，目前供應商無法解密（主、子 Agent 分屬不同供應商）。請到管理頁「Codex設定 → 跨供應商子 Agent 經典工具」開啟後重啟 Codex，或改讓子 Agent 使用與主 Agent 相同的供應商。(The sub-agent task was encrypted by the main agent's provider and this provider cannot read it. Enable \"Classic sub-agent tools\" in Codex Settings and restart Codex, or use the same provider for both agents.)";
+
+function isEncryptedPart(part) {
+  if (part?.type !== "encrypted_content") return false;
+  return agentPayloadText(part) == null;
+}
+
+function currentInputIndex(items) {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const kind = items[i]?.type;
+    if (kind !== "compaction_trigger" && kind !== "additional_tools") return i;
+  }
+  return -1;
+}
+
+export function carriesEncryptedAgentTask(body) {
+  if (!Array.isArray(body?.input)) return false;
+  const idx = currentInputIndex(body.input);
+  if (idx < 0) return false;
+  const item = body.input[idx];
+  return item?.type === "agent_message" && Array.isArray(item.content) && item.content.some(isEncryptedPart);
+}
+
+function isCompactionItem(item) {
+  return item?.type === "compaction" || item?.type === "context_compaction";
+}
+
+function isUnrecognizedCompactionItem(item) {
+  return isCompactionItem(item) && decodeCompaction(item.encrypted_content) == null;
+}
+
+function opaqueErrorMessages(payload) {
+  if (!payload || typeof payload !== "object") return [];
+  return [payload?.error?.message, payload?.message, typeof payload?.error === "string" ? payload.error : null, payload?.detail]
+    .filter((value) => typeof value === "string" && value.length > 0);
+}
+
+function isForeignResourceRejection(message) {
+  return message.includes("created under a different") && message.includes("resource");
+}
+
+function carriesPlaintextReasoning(body) {
+  return Array.isArray(body?.input) && body.input.some(
+    (item) => item?.type === "reasoning" && Array.isArray(item.content) && item.content.length > 0,
+  );
+}
+
+export function detectOpaqueStateRejection(status, text, body, thirdParty = false) {
+  if (typeof text !== "string") return null;
+  let payload = null;
+  try { payload = JSON.parse(text); } catch {}
+  const messages = opaqueErrorMessages(payload);
+  const isEncryptedFuncOut = text.trim() === ENCRYPTED_FUNCTION_OUTPUT_REJECTION ||
+    messages.some((m) => m.includes(ENCRYPTED_FUNCTION_OUTPUT_REJECTION));
+  const isCoded = payload?.error?.code === "invalid_encrypted_content" || (
+    payload?.code === "invalid-argument" && typeof payload?.error === "string" && (
+      payload.error.startsWith("Could not decode the compaction blob") ||
+      payload.error.startsWith("Could not decrypt the provided encrypted_content")
+    )
+  );
+  const isMsg = messages.some((m) => (
+    (m.startsWith("The encrypted content") && m.includes("could not be verified")) ||
+    (m.includes("was not issued to this caller") && (m.includes("encrypted_content") || m.includes("reasoning"))) ||
+    (m.includes("Invalid 'input[") && m.includes("Expected an ID that begins with")) ||
+    (m.includes("not found") && m.includes("Items are not persisted when")) ||
+    isForeignResourceRejection(m)
+  ));
+  const isContentArray = messages.some((m) => (
+    m.includes("Invalid 'input[") && m.includes(".content': array too long") && m.includes("maximum length 0")
+  )) && (!body || carriesPlaintextReasoning(body));
+
+  const selfIdentified = (status >= 400 && status <= 499 && (isEncryptedFuncOut || isCoded || isMsg || isContentArray)) ||
+    (status === 502 && isEncryptedFuncOut);
+  if (selfIdentified) {
+    return {
+      reasoning: true,
+      compaction: thirdParty || messages.some((m) => m.toLowerCase().includes("compaction")),
+      itemIds: messages.some(isForeignResourceRejection),
+    };
+  }
+  if (thirdParty && (status === 400 || status === 422) && Array.isArray(body?.input) && body.input.some(isUnrecognizedCompactionItem)) {
+    return { reasoning: false, compaction: true, itemIds: false };
+  }
+  return null;
+}
+
+function mismatchedItemIdPrefix(itemType, id) {
+  if (typeof id !== "string" || !id) return false;
+  const expected = itemType === "message" ? "msg_"
+    : itemType === "function_call" ? "fc_"
+    : itemType === "reasoning" ? "rs_"
+    : itemType === "compaction" ? "cmp_" : null;
+  return expected !== null && !id.startsWith(expected);
+}
+
+export function rectifyOpaqueState(body, rejection) {
+  if (!Array.isArray(body?.input)) return { body, applied: false, removedReasoning: 0, replacedCompaction: 0, replacedEncryptedParts: 0, removedForeignIds: 0 };
+  const currentIdx = currentInputIndex(body.input);
+  let removedReasoning = 0;
+  let replacedCompaction = 0;
+  let replacedEncryptedParts = 0;
+  let removedForeignIds = 0;
+  const rectified = [];
+
+  const scrubParts = (parts) => {
+    if (!Array.isArray(parts)) return parts;
+    let changed = false;
+    const next = parts.map((part) => {
+      if (!isEncryptedPart(part)) return part;
+      replacedEncryptedParts += 1;
+      changed = true;
+      return { type: "input_text", text: ENCRYPTED_PART_PLACEHOLDER };
+    });
+    return changed ? next : parts;
+  };
+
+  body.input.forEach((orig, idx) => {
+    let item = orig;
+    const kind = item?.type || (item?.role ? "message" : "");
+    // 末尾的加密 agent_message 是這一輪派給子 Agent 的任務：絕不剝除，交由外層回報明確錯誤。
+    if (kind === "agent_message" && idx === currentIdx) {
+      rectified.push(item);
+      return;
+    }
+    if (kind === "reasoning" && rejection.reasoning) {
+      removedReasoning += 1;
+      return;
+    }
+    if ((kind === "function_call_output" || kind === "custom_tool_call_output") && rejection.reasoning && Array.isArray(item.output)) {
+      const output = scrubParts(item.output);
+      if (output !== item.output) item = { ...item, output };
+    } else if (kind === "agent_message" && rejection.reasoning && Array.isArray(item.content)) {
+      const content = scrubParts(item.content);
+      if (content !== item.content) item = { ...item, content };
+    } else if (rejection.compaction && isCompactionItem(item)) {
+      replacedCompaction += 1;
+      const summary = decodeCompaction(item.encrypted_content);
+      const text = summary ? `${COMPACTION_REPLAY_PREFIX}${summary}` : FOREIGN_COMPACTION_NOTICE;
+      rectified.push({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+      return;
+    }
+    const stripId = (rejection.itemIds && kind !== "item_reference" && typeof item?.id === "string") ||
+      (rejection.reasoning && mismatchedItemIdPrefix(kind, item?.id));
+    if (stripId) {
+      const { id: _id, ...rest } = item;
+      item = rest;
+      removedForeignIds += 1;
+    }
+    rectified.push(item);
+  });
+  const applied = (removedReasoning + replacedCompaction + replacedEncryptedParts + removedForeignIds) > 0;
+  return {
+    body: applied ? { ...body, input: rectified } : body,
+    applied, removedReasoning, replacedCompaction, replacedEncryptedParts, removedForeignIds,
+  };
+}
+
+function unreadableAgentTaskResponse() {
+  stats.unreadableAgentTasks += 1;
+  return new Response(
+    JSON.stringify({
+      error: {
+        type: "invalid_request_error",
+        code: "unreadable_encrypted_agent_task",
+        message: UNREADABLE_AGENT_TASK_MESSAGE,
+      },
+    }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  );
+}
+
+// --- 選配隱私脫敏過濾器（PII 與密鑰脫敏，預設關閉）--------------------------------
+//
+// 純正規 O(n) 單遍重建：只處理使用者輸入、系統提示與開發者提示，絕不碰 thinking、
+// 簽名、工具定義、工具呼叫參數與圖片；工具結果預設不動，避免破壞 apply_patch。
+export const DEFAULT_PRIVACY_FILTER = Object.freeze({
+  enabled: false,
+  scrubPii: true,
+  scrubSecrets: true,
+  scrubToolResults: false,
+});
+
+export function normalizePrivacyFilter(raw) {
+  return {
+    enabled: raw?.enabled === true,
+    scrubPii: raw?.scrubPii !== false,
+    scrubSecrets: raw?.scrubSecrets !== false,
+    scrubToolResults: raw?.scrubToolResults === true,
+  };
+}
+
+function privacyFilterSetting() {
+  const current = readHotSettings();
+  return normalizePrivacyFilter(current.privacyFilter ?? settings.privacyFilter);
+}
+
+function privacyFilterSummary() {
+  return { ...privacyFilterSetting(), redactions: stats.privacyRedactions };
+}
+
+function validLuhn(digits) {
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let n = digits.charCodeAt(i) - 48;
+    if (alt) { n *= 2; if (n > 9) n -= 9; }
+    sum += n;
+    alt = !alt;
+  }
+  return sum % 10 === 0;
+}
+
+function validCnIdCard(id) {
+  if (!/^[1-9]\d{16}[\dXx]$/.test(id)) return false;
+  const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+  const check = "10X98765432";
+  let sum = 0;
+  for (let i = 0; i < 17; i += 1) sum += (id.charCodeAt(i) - 48) * weights[i];
+  return check[sum % 11] === id[17].toUpperCase();
+}
+
+function isPublicIpv4(ip) {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  return true;
+}
+
+const SECRET_RULES = [
+  { label: "PRIVATE_KEY", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
+  { label: "API_KEY", re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
+  { label: "API_KEY", re: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g },
+  { label: "GITHUB_TOKEN", re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/g },
+  { label: "AWS_KEY", re: /\bAKIA[0-9A-Z]{16}\b/g },
+  { label: "GOOGLE_KEY", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { label: "SLACK_TOKEN", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g },
+  { label: "JWT", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g },
+];
+const LABELED_SECRET_RE = /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\b\s*[:=]\s*["']?([^\s"'`,;]{8,128})["']?/gi;
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,16}\b/g;
+const CN_PHONE_RE = /(?<!\d)(?:\+?86[-\s]?)?(1[3-9]\d{9})(?!\d)/g;
+const CN_ID_RE = /(?<!\d)([1-9]\d{16}[\dXx])(?!\d)/g;
+const CARD_RE = /(?<!\d)((?:[3-6]\d{3}[-\s]?){3}\d{3,4}|[3-6]\d{12,18})(?!\d)/g;
+const IPV4_RE = /(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)/g;
+
+export function scrubSensitiveText(text, config = DEFAULT_PRIVACY_FILTER) {
+  if (typeof text !== "string" || !text) return { text, count: 0 };
+  const spans = [];
+  const add = (start, end, label) => { if (end > start) spans.push({ start, end, label }); };
+  if (config.scrubSecrets !== false) {
+    for (const rule of SECRET_RULES) {
+      rule.re.lastIndex = 0;
+      let match;
+      while ((match = rule.re.exec(text)) !== null) add(match.index, match.index + match[0].length, rule.label);
+    }
+    LABELED_SECRET_RE.lastIndex = 0;
+    let match;
+    while ((match = LABELED_SECRET_RE.exec(text)) !== null) {
+      const secret = match[1];
+      if (!secret || /^\[REDACTED:[A-Z_]+\]$/.test(secret)) continue;
+      const offset = match[0].lastIndexOf(secret);
+      add(match.index + offset, match.index + offset + secret.length, "SECRET");
+    }
+  }
+  if (config.scrubPii !== false) {
+    EMAIL_RE.lastIndex = 0;
+    let match;
+    while ((match = EMAIL_RE.exec(text)) !== null) add(match.index, match.index + match[0].length, "EMAIL");
+    CN_PHONE_RE.lastIndex = 0;
+    while ((match = CN_PHONE_RE.exec(text)) !== null) add(match.index, match.index + match[0].length, "PHONE");
+    CN_ID_RE.lastIndex = 0;
+    while ((match = CN_ID_RE.exec(text)) !== null) {
+      if (validCnIdCard(match[1])) add(match.index, match.index + match[0].length, "ID_CARD");
+    }
+    CARD_RE.lastIndex = 0;
+    while ((match = CARD_RE.exec(text)) !== null) {
+      const digits = match[1].replace(/[-\s]/g, "");
+      if (digits.length >= 13 && digits.length <= 19 && validLuhn(digits)) add(match.index, match.index + match[0].length, "BANK_CARD");
+    }
+    IPV4_RE.lastIndex = 0;
+    while ((match = IPV4_RE.exec(text)) !== null) {
+      if (isPublicIpv4(match[1])) add(match.index, match.index + match[0].length, "IPV4");
+    }
+  }
+  if (!spans.length) return { text, count: 0 };
+  spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const merged = [];
+  for (const span of spans) {
+    const prev = merged.at(-1);
+    if (prev && span.start < prev.end) continue;
+    merged.push(span);
+  }
+  let out = "";
+  let cursor = 0;
+  let count = 0;
+  for (const span of merged) {
+    const token = `[REDACTED:${span.label}]`;
+    out += text.slice(cursor, span.start);
+    if (text.slice(span.start, span.end) !== token) count += 1;
+    out += token;
+    cursor = span.end;
+  }
+  out += text.slice(cursor);
+  return count ? { text: out, count } : { text, count: 0 };
+}
+
+export function applyPrivacyFilter(body, config = DEFAULT_PRIVACY_FILTER) {
+  if (!config?.enabled || !body || typeof body !== "object") return { body, redactions: 0 };
+  let redactions = 0;
+  let changed = false;
+  const scrubStr = (value) => {
+    const res = scrubSensitiveText(value, config);
+    if (res.count) { redactions += res.count; changed = true; }
+    return res.text;
+  };
+  const scrubContent = (content) => {
+    if (typeof content === "string") return scrubStr(content);
+    if (!Array.isArray(content)) return content;
+    let local = false;
+    const next = content.map((part) => {
+      if (!part || typeof part !== "object") return part;
+      if ((part.type === "input_text" || part.type === "text") && typeof part.text === "string") {
+        const t = scrubStr(part.text);
+        if (t !== part.text) { local = true; return { ...part, text: t }; }
+      }
+      return part;
+    });
+    return local ? next : content;
+  };
+  let instructions = body.instructions;
+  if (typeof instructions === "string") instructions = scrubStr(instructions);
+  let input = body.input;
+  if (typeof input === "string") {
+    input = scrubStr(input);
+  } else if (Array.isArray(input)) {
+    let inputChanged = false;
+    const nextInput = input.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const role = messageRoleOf(item);
+      if (role === "user" || role === "developer" || role === "system") {
+        const nextContent = scrubContent(item.content);
+        if (nextContent !== item.content) { inputChanged = true; return { ...item, content: nextContent }; }
+      } else if (config.scrubToolResults && (item.type === "function_call_output" || item.type === "custom_tool_call_output")) {
+        const nextOut = scrubContent(item.output);
+        if (nextOut !== item.output) { inputChanged = true; return { ...item, output: nextOut }; }
+      }
+      return item;
+    });
+    if (inputChanged) input = nextInput;
+  }
+  if (!changed) return { body, redactions: 0 };
+  return {
+    body: { ...body, ...(instructions !== body.instructions ? { instructions } : {}), ...(input !== body.input ? { input } : {}) },
+    redactions,
+  };
+}
+
 export async function fetchModelUpstream(
   requestHeaders,
   incomingUrl,
@@ -3584,6 +4831,18 @@ export async function fetchModelUpstream(
 
   // 這一步對每一條路由都要做：view_image 是路由器自己合成的，沒有任何上游認得它。
   effectiveBody = normalizeToolCallIds(stripRouterImageArtifacts(effectiveBody));
+
+  // 選配隱私脫敏過濾（預設關閉）：僅對第三方上游生效，只處理文字內容，不動工具定義／密文／圖片。
+  if (isCustom) {
+    const pfConfig = privacyFilterSetting();
+    if (pfConfig.enabled) {
+      const scrubbed = applyPrivacyFilter(effectiveBody, pfConfig);
+      if (scrubbed.redactions > 0) {
+        effectiveBody = scrubbed.body;
+        stats.privacyRedactions += scrubbed.redactions;
+      }
+    }
+  }
 
   const outboundBodyObject = isCustom
     ? rewriteCustomBody(effectiveBody, route)
@@ -3720,39 +4979,83 @@ export async function fetchModelUpstream(
     };
     if (route.translate === "chat" || deepseekChat) return sendChat(route);
     if (chatFallbackRoutes.has(route.pickerSlug)) return sendChat({ ...route, translate: "chat", chatFallback: true });
-    const outboundBody = budget.buffer;
-    if (upstreamRequestTooLarge(outboundBody.length)) {
-      return oversizeResponse(outboundBody.length);
+    let nativeReq = budget.request;
+    let nativeModified = false;
+    const reordered = normalizeNativeResponsesHistory(nativeReq);
+    if (reordered !== nativeReq) {
+      nativeReq = reordered;
+      nativeModified = true;
+      stats.responsesHistoryReordered += 1;
     }
-    const upstream = await fetchCustom(
-      provider,
-      targetUrl(true, incomingUrl, provider),
-      requestHeaders,
-      outboundBody,
-      signal,
-      { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage },
-    );
+    const isXai = isXaiResponsesHost(provider?.apiRoot);
+    let xaiRestoreMap = null;
+    if (isXai) {
+      const sanitized = sanitizeXaiResponsesRequest(nativeReq);
+      if (sanitized.changed) {
+        nativeReq = sanitized.body;
+        nativeModified = true;
+        stats.xaiRequestsSanitized += 1;
+      }
+      if (sanitized.restoreMap.size > 0) xaiRestoreMap = sanitized.restoreMap;
+    }
+    const sendNativeResponses = async (reqBuf) => {
+      if (upstreamRequestTooLarge(reqBuf.length)) return oversizeResponse(reqBuf.length);
+      return fetchCustom(
+        provider,
+        targetUrl(true, incomingUrl, provider),
+        requestHeaders,
+        reqBuf,
+        signal,
+        { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage },
+      );
+    };
+    const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
+    let upstream = await sendNativeResponses(outboundBody);
     stats.lastCustomStatus = upstream.status;
-    if (upstream.status === 400 || upstream.status === 422) {
-      // 讀出錯誤內容才能判斷，也讓錯誤記錄寫出上游實際說了什麼。
+    if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
-      if (usesCodexToolShapes(budget.request) && codexShapeRejected(upstream.status, text)) {
+      if ((upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {
         chatFallbackRoutes.add(route.pickerSlug);
         stats.codexShapeChatFallbacks += 1;
         stats.lastCodexShapeChatFallback = { model: body?.model ?? null, provider: provider?.id ?? null, at: new Date().toISOString() };
         return sendChat({ ...route, translate: "chat", chatFallback: true });
       }
+      const opaque = detectOpaqueStateRejection(upstream.status, text, nativeReq, true);
+      if (opaque) {
+        const hasEncryptedTask = carriesEncryptedAgentTask(nativeReq);
+        const rectified = rectifyOpaqueState(nativeReq, opaque);
+        if (!rectified.applied && hasEncryptedTask) return unreadableAgentTaskResponse();
+        if (rectified.applied) {
+          stats.opaqueStateRectifications += 1;
+          const retried = await sendNativeResponses(Buffer.from(JSON.stringify(rectified.body)));
+          stats.lastCustomStatus = retried.status;
+          if (retried.ok) return wrapNativeResponsesUpstream(retried, { xaiRestoreMap, xaiNormalize: isXai });
+          if (hasEncryptedTask && (retried.status === 400 || retried.status === 422 || retried.status === 502)) {
+            const retryText = await retried.text();
+            if (detectOpaqueStateRejection(retried.status, retryText, rectified.body, true)) {
+              return unreadableAgentTaskResponse();
+            }
+            const retryHeaders = new Headers(retried.headers);
+            retryHeaders.delete("content-encoding");
+            retryHeaders.delete("content-length");
+            const rebuiltRetry = new Response(retryText, { status: retried.status, statusText: retried.statusText, headers: retryHeaders });
+            recordUpstreamFailure(rebuiltRetry, { transport: meta.transport, route: "custom", model: body?.model, provider });
+            return rebuiltRetry;
+          }
+          recordUpstreamFailure(retried, { transport: meta.transport, route: "custom", model: body?.model, provider });
+          return retried;
+        }
+      }
       const headers = new Headers(upstream.headers);
       headers.delete("content-encoding");
       headers.delete("content-length");
       const rebuilt = new Response(text, { status: upstream.status, statusText: upstream.statusText, headers });
-      // 不記錄上游原文（可能帶到請求內容），只寫辨識出的原因。
       recordUpstreamFailure(rebuilt, { transport: meta.transport, route: "custom", model: body?.model, provider,
         detail: codexShapeRejected(upstream.status, text) ? "上游不接受 Codex 的工具格式（additional_tools、namespace 或 custom 工具）" : null });
       return rebuilt;
     }
     recordUpstreamFailure(upstream, { transport: meta.transport, route: "custom", model: body?.model, provider });
-    return upstream;
+    return upstream.ok ? wrapNativeResponsesUpstream(upstream, { xaiRestoreMap, xaiNormalize: isXai }) : upstream;
   }
 
   if (!authDigest(requestHeaders)) {
@@ -3763,15 +5066,42 @@ export async function fetchModelUpstream(
       { status: 401, headers: { "content-type": "application/json" } },
     );
   }
+  await checkOfficialQuotaProtection(requestHeaders, signal);
   stats.official += 1;
-  const upstream = await timedModelFetch(meta.history.usage, targetUrl(false, incomingUrl), {
+  const sendOfficial = (reqBuf) => timedModelFetch(meta.history.usage, targetUrl(false, incomingUrl), {
     method: "POST",
     headers: buildOfficialHeaders(requestHeaders),
-    body: effectiveBody === body && bodyBuffer ? bodyBuffer : Buffer.from(JSON.stringify(outboundBodyObject)),
+    body: reqBuf,
     redirect: "manual",
     signal,
   });
+  let upstream = await sendOfficial(
+    effectiveBody === body && bodyBuffer ? bodyBuffer : Buffer.from(JSON.stringify(outboundBodyObject)),
+  );
   stats.lastOfficialStatus = upstream.status;
+  recordOfficialQuotaHeaders(requestHeaders, upstream.headers);
+  if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
+    const text = await upstream.text();
+    const opaque = detectOpaqueStateRejection(upstream.status, text, outboundBodyObject, false);
+    if (opaque) {
+      const hasEncryptedTask = carriesEncryptedAgentTask(outboundBodyObject);
+      const rectified = rectifyOpaqueState(outboundBodyObject, opaque);
+      if (!rectified.applied && hasEncryptedTask) return unreadableAgentTaskResponse();
+      if (rectified.applied) {
+        stats.opaqueStateRectifications += 1;
+        upstream = await sendOfficial(Buffer.from(JSON.stringify(rectified.body)));
+        stats.lastOfficialStatus = upstream.status;
+        recordOfficialQuotaHeaders(requestHeaders, upstream.headers);
+        recordUpstreamFailure(upstream, { transport: meta.transport, route: "official", model: body?.model });
+        if (upstream.status === 200) markAuthValidated(requestHeaders);
+        return upstream;
+      }
+    }
+    const headers = new Headers(upstream.headers);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    upstream = new Response(text, { status: upstream.status, statusText: upstream.statusText, headers });
+  }
   recordUpstreamFailure(upstream, { transport: meta.transport, route: "official", model: body?.model });
   if (upstream.status === 200) markAuthValidated(requestHeaders);
   return upstream;
@@ -4600,6 +5930,7 @@ function connectUpstreamWebSocket(requestHeaders, timeoutMs = 15000) {
       clearTimeout(timer);
       socket.off("data", onHandshakeData);
       socket.off("error", fail);
+      recordOfficialQuotaHeaders(requestHeaders, headerText);
       resolve(createUpstreamSession(socket, remainder));
     };
     socket.on("data", onHandshakeData);
@@ -5096,6 +6427,9 @@ export async function handleWebSocketResponseInner(
     answerPrewarmLocally(request, socket, message, connectionState, { quotaBlocked: true });
     return;
   }
+  if (!prewarm && route == null && authDigest(request.headers)) {
+    await checkOfficialQuotaProtection(request.headers, abortController.signal);
+  }
 
   // 官方路由優先走上游 WebSocket；只有它支援連線內的 previous_response_id 接續。
   // 任何一步失敗都會回退到既有的 HTTP/SSE 路徑，且此時 Codex 尚未收到本輪事件。
@@ -5455,6 +6789,9 @@ const server = http.createServer(async (request, response) => {
         providers: providerSummary,
         keyPools: keyPoolSummary(),
         upstreamImageGuard: upstreamImageGuardEnabled(),
+        classicSubagents: classicSubagentsEnabled(),
+        quotaProtection: officialQuotaProtectionSummary(),
+        privacyFilter: privacyFilterSummary(),
         stats,
       });
       return;
@@ -5466,8 +6803,9 @@ const server = http.createServer(async (request, response) => {
       stats.models += 1;
       const catalog = await refreshOfficialCatalog(request.headers, incomingUrl.searchParams);
       response.setHeader("cache-control", "no-store");
-      writeJson(response, 200, applyOfficialModelVisibility(catalog,
-        officialModelsHidden(), isQuotaModeRequest(request.headers)));
+      const visible = applyOfficialModelVisibility(catalog,
+        officialModelsHidden(), isQuotaModeRequest(request.headers));
+      writeJson(response, 200, applyClassicSubagents(visible, classicSubagentsEnabled()));
       return;
     }
     if (

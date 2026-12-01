@@ -19,7 +19,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, isIP } from "node:net";
+import { connect as netConnect, createServer, isIP } from "node:net";
 import { homedir, release as osRelease, tmpdir } from "node:os";
 import { Writable } from "node:stream";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
@@ -29,7 +29,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.48.6";
+const INSTALLER_VERSION = "1.49.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -191,15 +191,23 @@ function writeJsonAtomic(path, value, mode = 0o600) {
   });
   renameSync(temporaryPath, path);
   chmodSync(path, mode);
-  if (path === catalogPath) writeJsonAtomic(apiKeyCatalogPath, apiKeyCatalog(value), mode);
+  if (path === catalogPath) {
+    writeJsonAtomic(apiKeyCatalogPath, apiKeyCatalog(value, readSettingsIfExists().classicSubagents === true), mode);
+  }
 }
 
-export function apiKeyCatalog(catalog) {
+export function apiKeyCatalog(catalog, classicSubagents = false) {
   // 桌面版可用 includeHidden:true 讀取目錄；只標成 hide 仍會被列出。
   // API Key 模式沒有官方推理權限，專用目錄只保留自訂項目，原始目錄留作帳號模式還原。
   const custom = catalog.models.filter(model => String(model.slug).startsWith("custom/"));
   // Codex 拒絕空的 model_catalog_json；尚未添加模型時保留隱藏目錄供初始化使用。
-  return { ...catalog, models: custom.length ? custom : catalog.models.map(model => ({ ...model, visibility: "hide" })) };
+  const models = custom.length ? custom : catalog.models.map(model => ({ ...model, visibility: "hide" }));
+  return {
+    ...catalog,
+    models: classicSubagents
+      ? models.map(model => (model?.multi_agent_version === "v1" ? model : { ...model, multi_agent_version: "v1" }))
+      : models,
+  };
 }
 
 function shell(command, args, options = {}) {
@@ -1081,11 +1089,33 @@ async function refreshKeyPoolModels(providerId, apiRoot, primaryModels) {
 
 // 合併主 Key 與備用 Key 的模型清單，順便把各自的清單記進 key-pool.json 給路由器用。
 // 清單只決定探測順序，有些閘道對所有 Key 公布相同清單，實際推理時才檢查權限。
-async function discoverProviderModels(provider, primaryKey) {
+const PROVIDER_DISCOVERY_CACHE_TTL_MS = 60_000;
+const providerDiscoveryCache = new Map();
+
+function invalidateProviderDiscoveryCache(providerId = null) {
+  if (!providerId) { providerDiscoveryCache.clear(); return; }
+  for (const key of providerDiscoveryCache.keys()) {
+    if (key.startsWith(`${providerId}\0`)) providerDiscoveryCache.delete(key);
+  }
+}
+
+async function discoverProviderModels(provider, primaryKey, { useCache = false } = {}) {
+  const keyHash = createHash("sha256").update(String(primaryKey || "")).digest("hex").slice(0, 12);
+  const cacheKey = `${provider.id}\0${provider.baseUrl}\0${keyHash}`;
+  if (useCache) {
+    const cached = providerDiscoveryCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < PROVIDER_DISCOVERY_CACHE_TTL_MS) {
+      return cached.result;
+    }
+  }
   const discovery = await discoverApiRoot(provider.baseUrl, primaryKey);
   const primary = { key: primaryKey };
   const backups = backupKeysOf(readKeyPoolFile(), provider.id);
-  if (!backups.length) return { discovery, onlyBackup: new Set(), keysFor: () => [primary] };
+  if (!backups.length) {
+    const result = { discovery, onlyBackup: new Set(), keysFor: () => [primary] };
+    providerDiscoveryCache.set(cacheKey, { fetchedAt: Date.now(), result });
+    return result;
+  }
   const checked = await Promise.all(backups.map(async (item) => {
     let key;
     try { key = readApiKey(item.keychainService); } catch { return null; }
@@ -1121,7 +1151,9 @@ async function discoverProviderModels(provider, primaryKey) {
     const preferred = lists.find(({ item }) => item.id === preferredKeyId);
     return preferred ? [preferred, ...ordered.filter((entry) => entry !== preferred)] : ordered;
   };
-  return { discovery: { ...discovery, models: [...discovery.models, ...extra] }, onlyBackup: new Set(extra), keysFor };
+  const result = { discovery: { ...discovery, models: [...discovery.models, ...extra] }, onlyBackup: new Set(extra), keysFor };
+  providerDiscoveryCache.set(cacheKey, { fetchedAt: Date.now(), result });
+  return result;
 }
 
 // 供應商被移除或整個回退時呼叫：刪掉這些備用 Key 的鑰匙圈項目／密文檔與清單記錄。
@@ -1372,6 +1404,11 @@ async function printVersionSummary() {
   }
 }
 
+const KNOWN_COMPAT_SUFFIXES = [
+  "/api/claudecode", "/api/anthropic", "/apps/anthropic", "/api/coding",
+  "/claudecode", "/anthropic", "/step_plan", "/coding", "/claude",
+];
+
 export function candidateApiRoots(baseUrl) {
   const normalized = normalizeUrl(baseUrl);
   const candidates = [];
@@ -1379,6 +1416,16 @@ export function candidateApiRoots(baseUrl) {
     candidates.push(normalized);
   } else {
     candidates.push(`${normalized}/v1`, normalized);
+  }
+  const parsed = new URL(normalized);
+  const lowerPath = parsed.pathname.toLowerCase();
+  for (const suffix of KNOWN_COMPAT_SUFFIXES) {
+    if (lowerPath.endsWith(suffix)) {
+      const strippedPath = parsed.pathname.slice(0, parsed.pathname.length - suffix.length).replace(/\/+$/, "");
+      const stripped = `${parsed.origin}${strippedPath}`;
+      candidates.push(`${stripped}/v1`, stripped);
+      break;
+    }
   }
   return [...new Set(candidates)];
 }
@@ -1417,10 +1464,17 @@ export function looksAnthropic(model) {
   return /(^|[/:_-])(claude|anthropic)([/:._-]|$)/i.test(String(model || ""));
 }
 
+const NON_CHAT_ENDPOINT_TYPES = new Set(["image-generation", "openai-video", "embeddings", "jina-rerank"]);
+
+function isNonChatModelEntry(item) {
+  return Array.isArray(item?.supported_endpoint_types) && NON_CHAT_ENDPOINT_TYPES.has(item.supported_endpoint_types[0]);
+}
+
 function parseModelList(payload) {
   const values = [];
   if (Array.isArray(payload?.data)) {
     for (const item of payload.data) {
+      if (isNonChatModelEntry(item)) continue;
       if (typeof item?.id === "string" && item.id.trim()) {
         values.push(item.id.trim());
         modelOwners.set(item.id.trim(), ownerOf(item));
@@ -1429,7 +1483,10 @@ function parseModelList(payload) {
   }
   if (Array.isArray(payload?.models)) {
     for (const item of payload.models) {
-      const value = item?.id ?? item?.slug ?? item?.model;
+      let value = item?.id ?? item?.slug ?? item?.model;
+      if (!value && typeof item?.name === "string" && item.name.startsWith("models/")) {
+        value = item.name.slice("models/".length);
+      }
       if (typeof value === "string" && value.trim()) {
         values.push(value.trim());
         if (!modelOwners.has(value.trim())) modelOwners.set(value.trim(), ownerOf(item));
@@ -1440,29 +1497,156 @@ function parseModelList(payload) {
 }
 
 async function discoverApiRoot(baseUrl, apiKey) {
-  const failures = [];
-  for (const apiRoot of candidateApiRoots(baseUrl)) {
+  const candidates = candidateApiRoots(baseUrl);
+  if (candidates.length === 0) fail("無法發現可用模型。");
+  const tryOne = async (apiRoot, signal = undefined) => {
     const modelsUrl = `${apiRoot.replace(/\/$/, "")}/models`;
     try {
       const response = await fetchWithTimeout(modelsUrl, {
         headers: upstreamAuthHeaders(modelsUrl, apiKey),
-      });
+        ...(signal ? { signal } : {}),
+      }, 15000);
       const text = await response.text();
       if (!response.ok) {
-        failures.push(`${modelsUrl}: HTTP ${response.status}`);
-        continue;
+        return { ok: false, failure: `${modelsUrl}: HTTP ${response.status}` };
       }
       const models = parseModelList(JSON.parse(text));
       if (models.length === 0) {
-        failures.push(`${modelsUrl}：響應中沒有模型 ID`);
-        continue;
+        return { ok: false, failure: `${modelsUrl}：響應中沒有模型 ID` };
       }
-      return { apiRoot, models };
+      return { ok: true, apiRoot, models };
     } catch (error) {
-      failures.push(`${modelsUrl}: ${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false, failure: `${modelsUrl}: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  };
+  // 先試第一候選（多數標準 /v1 閘道一次就中，不對限流閘道多送請求）；失敗時再把其餘備援候選全部平行試完。
+  const primary = await tryOne(candidates[0]);
+  if (primary.ok) return { apiRoot: primary.apiRoot, models: primary.models };
+  const failures = [primary.failure];
+  const rest = candidates.slice(1);
+  if (rest.length > 0) {
+    const controllers = rest.map(() => new AbortController());
+    const attempts = rest.map((apiRoot, index) => tryOne(apiRoot, controllers[index].signal));
+    try {
+      for (let index = 0; index < attempts.length; index += 1) {
+        const result = await attempts[index];
+        if (result.ok) {
+          for (let other = index + 1; other < controllers.length; other += 1) controllers[other].abort();
+          return { apiRoot: result.apiRoot, models: result.models };
+        }
+        failures.push(result.failure);
+      }
+    } finally {
+      for (const controller of controllers) controller.abort();
     }
   }
   fail(`無法發現可用模型。${failures.join("；")}`);
+}
+
+// --- models.dev 模型能力自動補全與純文字模型表 -----------------------------------
+//
+// 借鏡 CC Switch：從 models.dev/api.json 快取（24 小時）查詢模型的上下文視窗、
+// 最大輸出、推理能力與圖片輸入能力，填補探測未取得的空缺並跳過冗長的 6.5MB 上傳測試。
+// 離線或測試環境永遠 fail-open，絕不阻塞模型偵測與新增。
+const MODELS_DEV_DEFAULT_URL = "https://models.dev/api.json";
+const MODELS_DEV_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const modelsDevCachePath = join(installRoot, "models-dev-cache.json");
+let modelsDevIndexMemory = null;
+let modelsDevFetchedAt = 0;
+
+const CONFIRMED_TEXT_ONLY_TAILS = new Set([
+  "ark-code-latest", "deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash-0731",
+  "glm-5.1", "glm-5.2", "glm-5.3",
+  "kat-coder", "kat-coder-pro", "kat-coder-pro-v1", "kat-coder-pro-v2",
+  "ling-2.5-1t", "ling-2.6-1t", "longcat-2.0", "longcat-flash-chat",
+  "minimax-m2.7", "minimax-m2.7-highspeed", "mimo-v2.5-pro",
+  "qwen3-coder-480b", "qwen3-coder-480b-a35b-instruct", "qwen3-coder-flash", "qwen3-coder-next", "qwen3-coder-plus",
+  "step-3.5-flash", "step-3.5-flash-2603", "us.deepseek.r1-v1",
+]);
+
+export function isConfirmedTextOnlyModel(modelId) {
+  const normalized = String(modelId || "").trim().toLowerCase();
+  if (!normalized) return false;
+  const tail = normalized.split("/").at(-1);
+  return CONFIRMED_TEXT_ONLY_TAILS.has(tail);
+}
+
+export function buildModelsDevIndex(payload) {
+  const byExact = Object.create(null);
+  const byTail = Object.create(null);
+  if (!payload || typeof payload !== "object") return { byExact, byTail };
+  for (const [providerKey, providerObj] of Object.entries(payload)) {
+    const models = providerObj?.models;
+    if (!models || typeof models !== "object") continue;
+    for (const [modelKey, info] of Object.entries(models)) {
+      if (!info || typeof info !== "object") continue;
+      const id = String(info.id || modelKey || "").trim().toLowerCase();
+      if (!id) continue;
+      const contextWindow = positiveNumber(Number(info.limit?.context));
+      const maxOutputTokens = positiveNumber(Number(info.limit?.output));
+      const reasoning = typeof info.reasoning === "boolean" ? info.reasoning : null;
+      const inputMods = Array.isArray(info.modalities?.input) ? info.modalities.input.map((m) => String(m).toLowerCase()) : null;
+      const imageInput = inputMods ? inputMods.includes("image") : null;
+      if (!contextWindow && !maxOutputTokens && reasoning === null && imageInput === null) continue;
+      const record = { contextWindow, maxOutputTokens, reasoning, imageInput, provider: String(providerKey).toLowerCase(), source: "models.dev" };
+      const fullKey = `${String(providerKey).toLowerCase()}/${id}`;
+      if (!byExact[fullKey]) byExact[fullKey] = record;
+      if (!byExact[id]) byExact[id] = record;
+      const tail = id.split("/").at(-1);
+      if (!byTail[tail]) byTail[tail] = record;
+    }
+  }
+  return { byExact, byTail };
+}
+
+export function lookupModelCapabilities(modelId, index = modelsDevIndexMemory) {
+  const raw = String(modelId || "").trim().toLowerCase();
+  if (!raw) return null;
+  const tail = raw.split("/").at(-1);
+  const hit = index?.byExact?.[raw] || index?.byExact?.[tail] || index?.byTail?.[tail] || null;
+  if (hit) {
+    const imageInput = hit.imageInput !== null ? hit.imageInput : (isConfirmedTextOnlyModel(raw) ? false : null);
+    return { ...hit, imageInput };
+  }
+  if (isConfirmedTextOnlyModel(raw)) {
+    return { contextWindow: null, maxOutputTokens: null, reasoning: null, imageInput: false, provider: null, source: "registry" };
+  }
+  return null;
+}
+
+export async function fetchModelsDevCatalog({ fetchImpl = null, force = false } = {}) {
+  const overrideUrl = env.CODEX_MODEL_ROUTER_MODELS_DEV_URL;
+  if (overrideUrl === "off") return null;
+  if (!fetchImpl && !overrideUrl && (testMode || env.CODEX_MODEL_ROUTER_TEST_API_KEY)) return null;
+  if (!force && modelsDevIndexMemory && Date.now() - modelsDevFetchedAt < MODELS_DEV_CACHE_TTL_MS) {
+    return modelsDevIndexMemory;
+  }
+  if (!force && !fetchImpl && existsSync(modelsDevCachePath)) {
+    try {
+      const cached = JSON.parse(readFileSync(modelsDevCachePath, "utf8"));
+      if (cached?.index && Number.isFinite(cached.fetchedAt) && Date.now() - cached.fetchedAt < MODELS_DEV_CACHE_TTL_MS) {
+        modelsDevIndexMemory = cached.index;
+        modelsDevFetchedAt = cached.fetchedAt;
+        return modelsDevIndexMemory;
+      }
+    } catch {}
+  }
+  const targetUrl = overrideUrl || MODELS_DEV_DEFAULT_URL;
+  try {
+    const doFetch = fetchImpl || ((url, opts) => fetchWithTimeout(url, opts, 4000));
+    const response = await doFetch(targetUrl, { headers: { accept: "application/json" } });
+    if (!response.ok) return modelsDevIndexMemory;
+    const payload = await response.json();
+    const index = buildModelsDevIndex(payload);
+    modelsDevIndexMemory = index;
+    modelsDevFetchedAt = Date.now();
+    if (!fetchImpl && existsSync(installRoot)) {
+      try { writeJsonAtomic(modelsDevCachePath, { fetchedAt: modelsDevFetchedAt, index }); } catch {}
+    }
+    return index;
+  } catch {
+    return modelsDevIndexMemory;
+  }
 }
 
 function parseSelection(value, modelCount) {
@@ -1549,7 +1733,7 @@ function bufferedProbeLog() {
 // 閘道限流較嚴時可用 CODEX_MODEL_ROUTER_PROBE_CONCURRENCY 調低（1 等於逐一探測）。
 function probeConcurrency() {
   const value = Number(env.CODEX_MODEL_ROUTER_PROBE_CONCURRENCY);
-  return Number.isInteger(value) && value >= 1 ? Math.min(value, 8) : 3;
+  return Number.isInteger(value) && value >= 1 ? Math.min(value, 10) : 5;
 }
 
 // 平行執行、依序輸出：結果與輸出都照 models 的順序，不會交錯。
@@ -1770,23 +1954,56 @@ async function probeModel(apiRoot, apiKey, model, log = consoleProbeLog) {
   const supportedEfforts = [];
   const transientEfforts = [];
   const fixedEffort = fixedReasoningEffort(model);
-  for (const effort of fixedEffort ? [] : EFFORTS) {
-    log.write(`  ${effort.padEnd(7)} `);
+  const probeOneEffort = async (effort) => {
     try {
       const result = await testResponse(apiRoot, apiKey, model, effort);
-      if (result.ok) {
-        supportedEfforts.push(effort);
-        log.line("支持");
-      } else if (isTransientProbeStatus(result.status)) {
-        transientEfforts.push(effort);
-        log.line(`暫時不可用（HTTP ${result.status}）`);
-      } else {
-        log.line(`不支持（HTTP ${result.status}）`);
-      }
+      if (result.ok) return { effort, kind: "ok", status: result.status };
+      if (isTransientProbeStatus(result.status)) return { effort, kind: "transient", status: result.status };
+      return { effort, kind: "unsupported", status: result.status };
     } catch (error) {
-      // 逾時或連線層例外同樣只代表這次問不到。
-      transientEfforts.push(effort);
-      log.line(`暫時不可用（${error instanceof Error ? error.message : String(error)}）`);
+      return { effort, kind: "transient", status: 0, message: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const logEffort = (item) => {
+    log.write(`  ${item.effort.padEnd(7)} `);
+    if (item.kind === "ok") log.line("支持");
+    else if (item.kind === "transient") log.line(`暫時不可用（${item.message || `HTTP ${item.status}`}）`);
+    else log.line(`不支持（HTTP ${item.status}）`);
+  };
+
+  if (!fixedEffort) {
+    // 先探最低檔位：若端點本身不存在（404／405／501）立即中止，免去白跑 5 輪探測才改走 Chat。
+    const first = await probeOneEffort(EFFORTS[0]);
+    logEffort(first);
+    if (first.kind === "unsupported" && (first.status === 404 || first.status === 405 || first.status === 501)) {
+      return { supported: false, efforts: [], stripReasoning: false, transientEfforts: [], transient: false };
+    }
+    if (first.kind === "ok") supportedEfforts.push(first.effort);
+    else if (first.kind === "transient") transientEfforts.push(first.effort);
+    // 若首檔被拒（如不支援 reasoning 的 400），先測預設不帶 reasoning；不通就不必浪費其餘四檔。
+    if (first.kind === "unsupported") {
+      log.write("  預設    ");
+      try {
+        const fallback = await testResponse(apiRoot, apiKey, model, null);
+        if (fallback.ok) {
+          log.line("支援，但不提供推理強度控制");
+          return { supported: true, efforts: [], stripReasoning: true, transientEfforts };
+        }
+        log.line(`不支持（HTTP ${fallback.status}）`);
+        return {
+          supported: false, efforts: [], stripReasoning: false, transientEfforts,
+          transient: isTransientProbeStatus(fallback.status),
+        };
+      } catch (error) {
+        log.line(`暫時不可用（${error instanceof Error ? error.message : String(error)}）`);
+        return { supported: false, efforts: [], stripReasoning: false, transientEfforts, transient: true };
+      }
+    }
+    const rest = await Promise.all(EFFORTS.slice(1).map(probeOneEffort));
+    for (const item of rest) {
+      logEffort(item);
+      if (item.kind === "ok") supportedEfforts.push(item.effort);
+      else if (item.kind === "transient") transientEfforts.push(item.effort);
     }
   }
 
@@ -1919,43 +2136,47 @@ export async function probeChatModel(apiRoot, apiKey, model, log = consoleProbeL
   log.line(streamOptions ? "支持" : "支持（閘道不接受 stream_options，不回報用量）");
   const base = streamOptions ? { stream_options: { include_usage: true } } : {};
 
-  // Codex 幾乎每一輪都帶工具。上游拒收 tools 參數的模型只能用文字回答。
+  // 基礎連通確認後，工具、推理強度與 Fast 探測互不相依，平行一次跑完。
+  const fixedEffort = fixedReasoningEffort(model);
+  const fastLog = bufferedProbeLog();
+  const [toolsRes, effortRes, fastProbe] = await Promise.all([
+    testChatCompletion(apiRoot, apiKey, model, { ...base, tools: [CHAT_PROBE_TOOL] })
+      .then((probe) => ({ probe })).catch((error) => ({ error })),
+    fixedEffort
+      ? Promise.resolve({ fixed: fixedEffort })
+      : testChatCompletion(apiRoot, apiKey, model, { ...base, reasoning_effort: "low" })
+        .then((probe) => ({ probe })).catch((error) => ({ error })),
+    probeServiceTier((tier) => testChatCompletion(apiRoot, apiKey, model, { ...base, service_tier: tier }), fastLog),
+  ]);
+
   log.write("  工具呼叫         ");
   let tools = true;
-  try {
-    const probe = await testChatCompletion(apiRoot, apiKey, model, { ...base, tools: [CHAT_PROBE_TOOL] });
-    if (probe.ok) log.line("支持");
-    else if (isTransientProbeStatus(probe.status)) log.line(`暫時無法確認（HTTP ${probe.status}），先當作支援`);
-    else {
-      tools = false;
-      log.line(`不支持（HTTP ${probe.status}），這個模型在 Codex 裡只能用文字回答`);
-    }
-  } catch (error) {
-    log.line(`暫時無法確認（${describe(error)}），先當作支援`);
+  if (toolsRes.error) {
+    log.line(`暫時無法確認（${describe(toolsRes.error)}），先當作支援`);
+  } else if (toolsRes.probe.ok) {
+    log.line("支持");
+  } else if (isTransientProbeStatus(toolsRes.probe.status)) {
+    log.line(`暫時無法確認（HTTP ${toolsRes.probe.status}），先當作支援`);
+  } else {
+    tools = false;
+    log.line(`不支持（HTTP ${toolsRes.probe.status}），這個模型在 Codex 裡只能用文字回答`);
   }
 
   let efforts = [];
-  const fixedEffort = fixedReasoningEffort(model);
   log.write("  推理強度控制     ");
-  if (fixedEffort) {
-    log.line(`上游模型固定為 ${fixedEffort}`);
+  if (effortRes.fixed) {
+    log.line(`上游模型固定為 ${effortRes.fixed}`);
+  } else if (effortRes.error) {
+    log.line(`暫時無法確認（${describe(effortRes.error)}），使用模型預設`);
+  } else if (effortRes.probe.ok) {
+    efforts = ["low", "medium", "high", ...knownChatExtraEfforts(model)];
+    log.line(`reasoning_effort（${efforts.join("／")}）`);
   } else {
-    try {
-      const probe = await testChatCompletion(apiRoot, apiKey, model, { ...base, reasoning_effort: "low" });
-      if (probe.ok) {
-        efforts = ["low", "medium", "high", ...knownChatExtraEfforts(model)];
-        log.line(`reasoning_effort（${efforts.join("／")}）`);
-      } else {
-        log.line(isTransientProbeStatus(probe.status)
-          ? `暫時無法確認（HTTP ${probe.status}），使用模型預設`
-          : "不支持，使用模型預設");
-      }
-    } catch (error) {
-      log.line(`暫時無法確認（${describe(error)}），使用模型預設`);
-    }
+    log.line(isTransientProbeStatus(effortRes.probe.status)
+      ? `暫時無法確認（HTTP ${effortRes.probe.status}），使用模型預設`
+      : "不支持，使用模型預設");
   }
-  const fastProbe = await probeServiceTier(
-    (tier) => testChatCompletion(apiRoot, apiKey, model, { ...base, service_tier: tier }), log);
+  log.write(fastLog.text());
   return { supported: true, transient: false, tools, streamOptions, efforts, fastProbe };
 }
 
@@ -2618,6 +2839,9 @@ export const preservedSettingKeys = [
   // 網頁管理介面拖曳排序後設為 "manual"：之後新增的模型接在最後，不再依探測清單重排。
   "customModelOrder",
   "hideOfficialModels",
+  "classicSubagents",
+  "quotaProtection",
+  "privacyFilter",
   "heartbeatIntervalMs",
   "historyTtlMs",
   "maxHistoryBytes",
@@ -2984,13 +3208,19 @@ export function normalizeNewModelDefaults({ contextWindow, maxOutputTokens } = {
 
 // 套用新增模型的上下文與輸出設定。探測到上游的實際上限時以較小者為準，不會設定超過
 // 模型能接受的範圍；探測不到（GPT、Chat 模型的上下文，或閘道不回報上限）才直接用設定值。
-export function applyNewModelDefaults(route, defaults) {
+export function applyNewModelDefaults(route, defaults, cap = null) {
   const next = { ...route };
-  const probedContext = positiveNumber(route.contextWindow);
+  const probedContext = positiveNumber(route.contextWindow) ?? positiveNumber(cap?.contextWindow);
   next.contextWindow = probedContext ? Math.min(probedContext, defaults.contextWindow) : defaults.contextWindow;
   if (routeUsesOutputSetting(route)) {
-    const cap = positiveNumber(route.maxOutputTokens);
-    next.defaultMaxOutputTokens = cap ? Math.min(cap, defaults.maxOutputTokens) : defaults.maxOutputTokens;
+    const outputCap = positiveNumber(route.maxOutputTokens) ?? positiveNumber(cap?.maxOutputTokens);
+    if (!positiveNumber(next.maxOutputTokens) && positiveNumber(cap?.maxOutputTokens)) {
+      next.maxOutputTokens = positiveNumber(cap.maxOutputTokens);
+    }
+    next.defaultMaxOutputTokens = outputCap ? Math.min(outputCap, defaults.maxOutputTokens) : defaults.maxOutputTokens;
+  }
+  if (cap?.imageInput === false && !Array.isArray(next.inputModalities)) {
+    next.inputModalities = ["text"];
   }
   return next;
 }
@@ -3182,6 +3412,8 @@ export function customCatalogEntry(officialModels, route, index) {
   if (route.transport === "antigravity-cli") {
     entry.input_modalities = ANTIGRAVITY_INPUT_MODALITIES;
     entry.supports_parallel_tool_calls = true;
+  } else if (Array.isArray(route.inputModalities) && route.inputModalities.length > 0) {
+    entry.input_modalities = route.inputModalities;
   }
   delete entry.web_search_tool_type;
   // 只有 Chat Completions 的模型改用一般函式工具，不用 Code Mode：Code Mode 要模型把整段
@@ -4286,7 +4518,75 @@ function resolveRouteWithPreviousEfforts(outcome, previous) {
 //   route            探測成功的路由，失敗為 null
 //   transient        失敗是否只是「這次問不到」（呼叫端可據此保留既有設定）
 //   transientEfforts 這次暫時問不到的推理強度
-export async function buildRouteForModel(discovery, apiKey, model, log = consoleProbeLog, providerId = DEFAULT_PROVIDER_ID) {
+const KNOWN_CHAT_ONLY_HOST_SUFFIXES = [
+  "deepseek.com", "moonshot.cn", "moonshot.ai", "bigmodel.cn",
+  "siliconflow.cn", "dashscope.aliyuncs.com", "openrouter.ai",
+];
+
+function isKnownChatOnlyHost(apiRoot) {
+  try {
+    const host = new URL(apiRoot).hostname.toLowerCase();
+    return KNOWN_CHAT_ONLY_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  } catch {
+    return false;
+  }
+}
+
+// 快速新增（略過實測）：零推理請求，直接依 /models 供應商資訊、models.dev 能力表與預設規則組出路由。
+export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_PROVIDER_ID, cap = null, { protocol = "auto" } = {}) {
+  const fixedReasoning = fixedReasoningEffort(model) !== null;
+  const owner = modelOwners.get(model) || "unknown";
+  const isAnthropic = protocol === "anthropic" || (protocol === "auto" && (owner === "anthropic" || (owner === "unknown" && looksAnthropic(model))));
+  const host = new URL(discovery.apiRoot).host;
+  const base = {
+    pickerSlug: pickerSlug(model, providerId),
+    upstreamModel: model,
+    displayName: withDefaultModelPrefix({ upstreamModel: model, providerId }).displayName || model,
+    providerHost: host,
+    ...(providerId !== DEFAULT_PROVIDER_ID ? { providerId } : {}),
+    contextWindow: positiveNumber(cap?.contextWindow) ?? null,
+    ...(cap?.imageInput === false ? { inputModalities: ["text"] } : {}),
+  };
+  if (isAnthropic) {
+    return normalizeFixedReasoningRoute({
+      ...base,
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+      stripReasoning: false,
+      translate: "anthropic",
+      maxOutputTokens: positiveNumber(cap?.maxOutputTokens) ?? null,
+      effortControl: "output_config",
+      promptCache: true,
+      reasoningSummary: true,
+    });
+  }
+  const useChat = protocol === "chat" || (protocol === "auto" && (
+    isKnownChatOnlyHost(discovery.apiRoot) ||
+    (owner !== "openai" && !/^(?:gpt-|o[134]-|codex-)/i.test(model.split("/").at(-1)))
+  ));
+  if (useChat) {
+    const efforts = fixedReasoning || cap?.reasoning === false
+      ? []
+      : ["low", "medium", "high", ...knownChatExtraEfforts(model)];
+    return {
+      ...base,
+      efforts,
+      stripReasoning: efforts.length === 0,
+      ...(fixedReasoning ? { fixedReasoning } : {}),
+      translate: "chat",
+      chatTools: true,
+      chatStreamOptions: true,
+    };
+  }
+  const efforts = fixedReasoning || cap?.reasoning === false ? [] : [...EFFORTS];
+  return {
+    ...base,
+    efforts,
+    stripReasoning: efforts.length === 0,
+    ...(fixedReasoning ? { fixedReasoning } : {}),
+  };
+}
+
+export async function buildRouteForModel(discovery, apiKey, model, log = consoleProbeLog, providerId = DEFAULT_PROVIDER_ID, { modelsDevCap = null } = {}) {
   log.line(`\n正在測試 ${model}`);
   const fixedReasoning = fixedReasoningEffort(model) !== null;
   const owner = modelOwners.get(model) || "unknown";
@@ -4304,62 +4604,46 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     const probeResult = await probeAnthropicModel(discovery.apiRoot, apiKey, model);
     if (probeResult.ok) {
       log.line("支持");
+      // 若 models.dev 已提供上下文上限，跳過 6.5MB 上傳探測；其餘參數全部平行探測一次完成。
+      const knownCtx = positiveNumber(modelsDevCap?.contextWindow);
+      const [contextWindow, maxOutRes, supportsOutputConfig, rawSupportsSummary, supportsCache] = await Promise.all([
+        knownCtx ? Promise.resolve(knownCtx) : probeAnthropicContextWindow(discovery.apiRoot, apiKey, model),
+        probeAnthropicMaxOutput(discovery.apiRoot, apiKey, model),
+        probeAnthropicParam(discovery.apiRoot, apiKey, model, { output_config: { effort: "low" } }),
+        probeAnthropicParam(discovery.apiRoot, apiKey, model, { thinking: { type: "adaptive", display: "summarized" } }),
+        probeAnthropicParam(discovery.apiRoot, apiKey, model, { cache_control: { type: "ephemeral" } }),
+      ]);
+      const { maxOutput, canonicalId } = maxOutRes;
+      const supportsSummary = supportsOutputConfig === true ? rawSupportsSummary : null;
+
       log.write("  上下文上限    ");
-      const contextWindow = await probeAnthropicContextWindow(discovery.apiRoot, apiKey, model);
-      log.line(contextWindow ? `${contextWindow.toLocaleString()} tokens` : "無法探測（將回退）");
+      log.line(contextWindow
+        ? `${contextWindow.toLocaleString()} tokens${knownCtx ? "（models.dev）" : ""}`
+        : "無法探測（將回退）");
       log.write("  最大輸出      ");
-      const { maxOutput, canonicalId } = await probeAnthropicMaxOutput(discovery.apiRoot, apiKey, model);
-      log.line(
-        maxOutput
-          ? `${maxOutput.toLocaleString()} tokens${canonicalId ? `（${canonicalId}）` : ""}`
-          : "無法探測",
-      );
-
-      // budget_tokens 在較新的模型上已被移除：官方直接 400，部分閘道靜默丟棄，
-      // 結果是 Codex 裡選 low 或 max 毫無差別，而且一律跑在高強度。
-      // 支援 output_config 的話就直接透傳五檔，低強度才真的會變快。
+      log.line(maxOutput
+        ? `${maxOutput.toLocaleString()} tokens${canonicalId ? `（${canonicalId}）` : ""}`
+        : "無法探測");
       log.write("  推理強度控制  ");
-      const supportsOutputConfig = await probeAnthropicParam(
-        discovery.apiRoot, apiKey, model, { output_config: { effort: "low" } },
-      );
-      log.line(
-        supportsOutputConfig === true
-          ? "output_config.effort（五檔直接透傳）"
-          : supportsOutputConfig === false
-            ? "thinking.budget_tokens（該模型不支援 output_config）"
-            : "無法探測，保守使用 thinking.budget_tokens",
-      );
-
-      // 這些模型預設 display=omitted：thinking 區塊照送，但文字是空的。
-      // 要 summarized 才能在 Codex 裡看到推理摘要。
-      let supportsSummary = null;
+      log.line(supportsOutputConfig === true
+        ? "output_config.effort（五檔直接透傳）"
+        : supportsOutputConfig === false
+          ? "thinking.budget_tokens（該模型不支援 output_config）"
+          : "無法探測，保守使用 thinking.budget_tokens");
       if (supportsOutputConfig === true) {
         log.write("  推理摘要      ");
-        supportsSummary = await probeAnthropicParam(
-          discovery.apiRoot, apiKey, model,
-          { thinking: { type: "adaptive", display: "summarized" } },
-        );
-        log.line(
-          supportsSummary === true
-            ? "顯示摘要"
-            : supportsSummary === false
-              ? "該模型不支援 adaptive/summarized，不顯示"
-              : "無法探測，不顯示",
-        );
+        log.line(supportsSummary === true
+          ? "顯示摘要"
+          : supportsSummary === false
+            ? "該模型不支援 adaptive/summarized，不顯示"
+            : "無法探測，不顯示");
       }
-
-      // 對話歷史每輪都會重送；沒有滾動斷點的話上游每輪都要重算整段歷史。
       log.write("  提示詞快取    ");
-      const supportsCache = await probeAnthropicParam(
-        discovery.apiRoot, apiKey, model, { cache_control: { type: "ephemeral" } },
-      );
-      log.line(
-        supportsCache === true
-          ? "支援滾動斷點"
-          : supportsCache === false
-            ? "閘道不接受頂層 cache_control，僅快取系統提示詞"
-            : "無法探測，僅快取系統提示詞",
-      );
+      log.line(supportsCache === true
+        ? "支援滾動斷點"
+        : supportsCache === false
+          ? "閘道不接受頂層 cache_control，僅快取系統提示詞"
+          : "無法探測，僅快取系統提示詞");
 
       const route = {
         pickerSlug: pickerSlug(model, providerId),
@@ -4443,8 +4727,13 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     };
   }
   const probeEffort = probe.stripReasoning ? null : (probe.efforts.includes("low") ? "low" : probe.efforts[0] ?? null);
-  const shapes = await probeCodexToolShapes(
-    (extra) => testResponse(discovery.apiRoot, apiKey, model, probeEffort, extra), log);
+  const shapeLog = bufferedProbeLog();
+  const fastLog = bufferedProbeLog();
+  const [shapes, fastProbe] = await Promise.all([
+    probeCodexToolShapes((extra) => testResponse(discovery.apiRoot, apiKey, model, probeEffort, extra), shapeLog),
+    probeServiceTier((tier) => testResponse(discovery.apiRoot, apiKey, model, probeEffort, { service_tier: tier }), fastLog),
+  ]);
+  log.write(shapeLog.text());
   if (shapes === "unsupported" || shapes === "ignored") {
     log.line(shapes === "ignored"
       ? "  Responses 端點沒有讓模型看到 Codex 的工具，改探 Chat Completions（本機轉譯）"
@@ -4453,8 +4742,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     if (chat.supported) return { route: chatRouteFor(chat), transient: false, transientEfforts: [] };
     log.line("  Chat Completions 也不可用，沿用 Responses；帶工具的對話可能會被上游拒絕。");
   }
-  const fastProbe = await probeServiceTier(
-    (tier) => testResponse(discovery.apiRoot, apiKey, model, probeEffort, { service_tier: tier }), log);
+  log.write(fastLog.text());
   const route = {
     pickerSlug: pickerSlug(model, providerId),
     upstreamModel: model,
@@ -4470,11 +4758,11 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   return { route, transient: false, transientEfforts: probe.transientEfforts || [] };
 }
 
-async function probeProviderModel({ discovery, keysFor }, model, log, providerId) {
+async function probeProviderModel({ discovery, keysFor }, model, log, providerId, { modelsDevCap = null } = {}) {
   let outcome;
   for (const { key, item } of keysFor(model)) {
     if (item) log.line(`  使用備用 Key ${maskKeyTail(item.tail)} 探測。`);
-    outcome = await buildRouteForModel(discovery, key, model, log, providerId);
+    outcome = await buildRouteForModel(discovery, key, model, log, providerId, { modelsDevCap });
     if (!outcome.route) continue;
     if (!item) return outcome;
     log.line(`  探測通過，${model} 將優先使用這把備用 Key。`);
@@ -4565,8 +4853,18 @@ async function install(preset = null) {
   const routes = [];
   const keptModels = [];
   const keptEfforts = [];
-  const outcomes = await probeModelsInParallel(selectedModels,
-    (model, log) => buildRouteForModel(discovery, apiKey, model, log, primaryId));
+  const modelsDevIndex = await fetchModelsDevCatalog();
+  const outcomes = preset?.skipProbe
+    ? selectedModels.map((model) => {
+      const cap = lookupModelCapabilities(model, modelsDevIndex);
+      const route = buildQuickRouteForModel(discovery, model, primaryId, cap);
+      console.log(`  快速新增 ${model}（${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}）`);
+      return { route, transient: false, transientEfforts: [] };
+    })
+    : await probeModelsInParallel(selectedModels,
+      (model, log) => buildRouteForModel(discovery, apiKey, model, log, primaryId, {
+        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+      }));
   for (const [index, model] of selectedModels.entries()) {
     const outcome = outcomes[index];
     const { route, kept, restored } = resolveRouteWithPrevious(
@@ -4584,7 +4882,8 @@ async function install(preset = null) {
     // 重新探測的既有模型沿用原本的顯示名稱：使用者可能手動改過名，或依前綴命名過。
     const previousName = previousRoutes.get(model)?.displayName;
     const named = withDefaultModelPrefix(previousName && kept !== "model" ? { ...route, displayName: previousName } : route);
-    routes.push(preset?.defaults ? applyNewModelDefaults(named, preset.defaults) : named);
+    const cap = lookupModelCapabilities(model, modelsDevIndex);
+    routes.push(preset?.defaults ? applyNewModelDefaults(named, preset.defaults, cap) : named);
   }
   if (routes.length === 0 && !bare) fail("選中的模型均未通過 Responses API 探測。" );
   // 新模型依主要供應商的模型前綴命名；沿用的名稱只有仍是預設規則產生的才會補上前綴。
@@ -6897,6 +7196,10 @@ async function status() {
     console.log(`官方模型路由數：${health.stats?.official ?? 0}`);
     console.log(`自訂模型路由數：${health.stats?.custom ?? 0}`);
     console.log(`失敗數：${health.stats?.failures ?? 0}`);
+    const loopback = await probeLoopbackProxy(manifest.port, { force: true });
+    if (loopback && !loopback.ok) {
+      console.log(`⚠️  本機迴環自檢異常：發往 127.0.0.1:${manifest.port} 的請求被系統代理 ${loopback.proxyUrl} 攔截（${loopback.reason}）。請將 127.0.0.1 加入代理直連規則或繞過名單。`);
+    }
   } catch (error) {
     console.log(`健康狀態：不可用（${error.message}）`);
   }
@@ -7672,6 +7975,198 @@ let managerConfigHintsAt = 0;
 
 // config.toml 裡會影響模型頁顯示的兩個值：全域預設模型與全域上下文。讀它要開一個
 // Codex app-server，因此在背景讀、快取一分鐘。
+export function codexConfigForcesMultiAgentV2(text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  let section = "";
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const header = /^\[([^\]]+)\]$/.exec(line);
+    if (header) { section = header[1].trim(); continue; }
+    if (section === "features" && /^multi_agent_v2\s*=\s*true\b/.test(line)) return true;
+    if (section === "features.multi_agent_v2" && /^enabled\s*=\s*true\b/.test(line)) return true;
+    if (section === "" && /^features\s*=\s*\{[^}]*multi_agent_v2\s*=\s*(?:true|\{[^}]*enabled\s*=\s*true)/.test(line)) return true;
+  }
+  return false;
+}
+
+function readLocalCodexMultiAgentV2Override() {
+  try {
+    const file = join(codexHome, "config.toml");
+    return existsSync(file) ? codexConfigForcesMultiAgentV2(readFileSync(file, "utf8")) : false;
+  } catch {
+    return false;
+  }
+}
+
+// --- 本地迴環系統代理自檢（偵測 Clash 等代理劫持 127.0.0.1）---------------------
+//
+// Codex 底層 reqwest 會跟隨系統代理：macOS 不讀「不使用代理的主機」，
+// Windows 不認 127.* 寫法，可能把發往 127.0.0.1 的請求送去遠端代理並回空 502。
+const LOOPBACK_PROBE_TTL_MS = 15_000;
+let loopbackProbeCache = { port: null, checkedAt: 0, result: null };
+
+function parseProxyUrlCandidate(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `http://${text}`;
+  try {
+    const parsed = new URL(candidate);
+    if (!parsed.hostname) return null;
+    const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : parsed.protocol.startsWith("socks") ? 1080 : 80));
+    return { url: `${parsed.protocol}//${parsed.hostname}:${port}`, protocol: parsed.protocol, host: parsed.hostname, port };
+  } catch {
+    return null;
+  }
+}
+
+function noProxyBypassesLoopback(noProxyRaw, platform = process.platform) {
+  const tokens = String(noProxyRaw || "").split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!tokens.length) return { bypassed: false, wildcard127: false };
+  let wildcard127 = false;
+  for (const token of tokens) {
+    if (token === "*" || token === "127.0.0.1" || token === "127.0.0.0/8" || token === "<local>") {
+      return { bypassed: true, wildcard127: false };
+    }
+    if (token === "127.*" || token === "127.0.*" || token === "127.0.0.*") wildcard127 = true;
+  }
+  // Windows 系統代理與 reqwest 常不認 127.* 寫法，只在明確列 127.0.0.1 時視為安全繞過。
+  return { bypassed: platform !== "win32" && wildcard127 ? false : false, wildcard127 };
+}
+
+export function detectSystemLoopbackProxy({ envMap = env, platform = process.platform, scutilOutput = null, winRegOutput = null } = {}) {
+  const envProxy = envMap.HTTP_PROXY || envMap.http_proxy || envMap.ALL_PROXY || envMap.all_proxy;
+  if (envProxy) {
+    const noProxy = noProxyBypassesLoopback(envMap.NO_PROXY || envMap.no_proxy, platform);
+    if (!noProxy.bypassed) {
+      const parsed = parseProxyUrlCandidate(envProxy);
+      if (parsed) {
+        return {
+          source: "env", ...parsed,
+          note: noProxy.wildcard127 ? "NO_PROXY 裡的 127.* 不被 reqwest 識別，建議明確寫 127.0.0.1" : null,
+        };
+      }
+    }
+  }
+  if (platform === "darwin") {
+    const text = scutilOutput ?? (() => {
+      try { return spawnSync("scutil", ["--proxy"], { encoding: "utf8", timeout: 1500 }).stdout || ""; } catch { return ""; }
+    })();
+    const httpEnabled = /HTTPEnable\s*:\s*1\b/.test(text);
+    const httpHost = /HTTPProxy\s*:\s*(\S+)/.exec(text)?.[1];
+    const httpPort = Number(/HTTPPort\s*:\s*(\d+)/.exec(text)?.[1]);
+    if (httpEnabled && httpHost && httpPort > 0) {
+      return {
+        source: "macos-system", protocol: "http:", host: httpHost, port: httpPort,
+        url: `http://${httpHost}:${httpPort}`,
+        note: "macOS 上的 reqwest 不讀取系統「不使用代理的主機」例外清單",
+      };
+    }
+  } else if (platform === "win32") {
+    const text = winRegOutput ?? (() => {
+      try {
+        return spawnSync("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"],
+          { encoding: "utf8", timeout: 1500, windowsHide: true }).stdout || "";
+      } catch { return ""; }
+    })();
+    if (/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(text)) {
+      const rawServer = /ProxyServer\s+REG_SZ\s+(.+)/i.exec(text)?.[1]?.trim() || "";
+      const rawOverride = /ProxyOverride\s+REG_SZ\s+(.+)/i.exec(text)?.[1]?.trim() || "";
+      const noProxy = noProxyBypassesLoopback(rawOverride, "win32");
+      if (!noProxy.bypassed && rawServer) {
+        const httpPart = rawServer.includes("=")
+          ? rawServer.split(";").find((seg) => /^http=/i.test(seg.trim()))?.split("=")[1]
+          : rawServer;
+        const parsed = parseProxyUrlCandidate(httpPart);
+        if (parsed) {
+          return {
+            source: "windows-system", ...parsed,
+            note: noProxy.wildcard127 ? "Windows 代理例外清單的 127.* 不被 reqwest 識別，請明確加入 127.0.0.1" : null,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function sendRawHttpProxyProbe(proxyHost, proxyPort, targetPort, timeoutMs = 2000) {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let response = "";
+    const socket = netConnect({ host: proxyHost, port: proxyPort });
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolvePromise(value);
+    };
+    const timer = setTimeout(() => finish({ ok: false, reason: "timeout" }), timeoutMs);
+    socket.once("error", (error) => finish({ ok: false, reason: error?.code || error?.message || "connect_error" }));
+    socket.once("connect", () => {
+      socket.write(
+        `GET http://127.0.0.1:${targetPort}/healthz HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${targetPort}\r\n` +
+        "Connection: close\r\n\r\n",
+      );
+    });
+    socket.on("data", (chunk) => {
+      response += chunk.toString("utf8");
+      if (response.length > 16384) finish({ ok: false, reason: "unexpected_response" });
+    });
+    socket.once("end", () => {
+      const sep = response.indexOf("\r\n\r\n");
+      if (sep < 0) { finish({ ok: false, reason: "empty_response" }); return; }
+      const head = response.slice(0, sep);
+      const body = response.slice(sep + 4);
+      const status = Number(/^HTTP\/1\.[01]\s+(\d+)/.exec(head)?.[1]);
+      if (status !== 200) { finish({ ok: false, status: status || null, reason: `http_${status || 0}` }); return; }
+      try {
+        const parsed = JSON.parse(body.trim());
+        if (parsed?.status === "ok" && parsed?.claudeDesktopGateway === true) {
+          finish({ ok: true, status: 200 });
+          return;
+        }
+      } catch {}
+      finish({ ok: false, status: 200, reason: "not_router" });
+    });
+  });
+}
+
+export async function probeLoopbackProxy(port, { force = false, detected = undefined, probeFn = null } = {}) {
+  if (!Number.isInteger(port) || port <= 0) return { ok: true, proxyUrl: null };
+  if (!force && detected === undefined && !probeFn && loopbackProbeCache.port === port &&
+      Date.now() - loopbackProbeCache.checkedAt < LOOPBACK_PROBE_TTL_MS && loopbackProbeCache.result) {
+    return loopbackProbeCache.result;
+  }
+  const proxy = detected !== undefined ? detected : detectSystemLoopbackProxy();
+  if (!proxy) {
+    const okResult = { ok: true, proxyUrl: null, source: null };
+    if (detected === undefined && !probeFn) loopbackProbeCache = { port, checkedAt: Date.now(), result: okResult };
+    return okResult;
+  }
+  if (proxy.protocol !== "http:") {
+    return {
+      ok: true, proxyUrl: proxy.url, source: proxy.source, note: proxy.note || null,
+    };
+  }
+  const runProbe = probeFn || sendRawHttpProxyProbe;
+  const checked = await runProbe(proxy.host, proxy.port, port, 2000);
+  const result = checked.ok
+    ? { ok: true, proxyUrl: proxy.url, source: proxy.source }
+    : {
+      ok: false,
+      proxyUrl: proxy.url,
+      source: proxy.source,
+      status: checked.status ?? null,
+      reason: checked.reason || "intercepted",
+      note: proxy.note || null,
+    };
+  if (detected === undefined && !probeFn) loopbackProbeCache = { port, checkedAt: Date.now(), result };
+  return result;
+}
+
 function managerConfigHints(force = false) {
   if (!codexIntegrationEnabled() || !codexBin) return Promise.resolve(null);
   if (!managerConfigHintsPromise || force || Date.now() - managerConfigHintsAt > 60000) {
@@ -7681,6 +8176,9 @@ function managerConfigHints(force = false) {
       return {
         model: typeof config.model === "string" ? config.model : null,
         modelContextWindow: config.model_context_window != null && Number.isFinite(contextWindow) ? contextWindow : null,
+        defaultSubagentModel: typeof config?.agents?.default_subagent_model === "string" ? config.agents.default_subagent_model : null,
+        defaultSubagentReasoningEffort: typeof config?.agents?.default_subagent_reasoning_effort === "string" ? config.agents.default_subagent_reasoning_effort : null,
+        forcesMultiAgentV2: readLocalCodexMultiAgentV2Override(),
       };
     }).catch(() => null);
   }
@@ -7698,6 +8196,9 @@ async function routerHealth(port) {
       claudeDesktopGateway: health.claudeDesktopGateway === true,
       uptimeSeconds: health.uptimeSeconds ?? null, stats: health.stats || {},
       keyPools: health.keyPools && typeof health.keyPools === "object" ? health.keyPools : {},
+      classicSubagents: health.classicSubagents === true,
+      quotaProtection: health.quotaProtection && typeof health.quotaProtection === "object" ? health.quotaProtection : null,
+      privacyFilter: health.privacyFilter && typeof health.privacyFilter === "object" ? health.privacyFilter : null,
     };
   } catch (error) {
     return { ok: false, error: error?.name === "AbortError" ? "逾時" : (error?.cause?.code || error?.message || "無法連線") };
@@ -7761,9 +8262,10 @@ async function managerState() {
   const position = new Map(catalogModels.map((model, index) => [model.slug, index]));
   const entries = new Map(catalogModels.map((model) => [model.slug, model]));
   const port = Number(settings.port ?? manifest.port);
-  const [health, hints] = await Promise.all([
+  const [health, hints, loopbackProxy] = await Promise.all([
     routerHealth(port),
     Promise.race([managerConfigHints(), delay(2500).then(() => undefined)]),
+    !testMode && Number.isInteger(port) && port > 0 ? probeLoopbackProxy(port).catch(() => null) : Promise.resolve(null),
   ]);
   let keyPool = { providers: {} };
   try { keyPool = readKeyPoolFile(); } catch { /* 清單損壞時照常顯示其他資料。 */ }
@@ -7845,6 +8347,11 @@ async function managerState() {
     customModelOrder: settings.customModelOrder === "manual" ? "manual" : "auto",
     quotaMode: codexIntegrationEnabled() ? quotaModeStatus() : null,
     hideOfficialModels: settings.hideOfficialModels === true,
+    classicSubagents: settings.classicSubagents === true,
+    forcesMultiAgentV2: readLocalCodexMultiAgentV2Override(),
+    quotaProtection: normalizeQuotaProtectionSetting(settings.quotaProtection),
+    privacyFilter: normalizePrivacyFilterSetting(settings.privacyFilter),
+    loopbackProxy: health.ok ? loopbackProxy : null,
     account: codexIntegrationEnabled() ? safeAccountPlan() : null,
     keysmith: codexIntegrationEnabled() && codexBin ? await keysmithStatus() : null,
     backgroundModels: readBackgroundModels(),
@@ -8203,17 +8710,25 @@ async function exportDiagnostics() {
   return target;
 }
 
-function describeDiscoveredModel(id, configured = new Set()) {
-  return describeDiscoveredModelWith(id, configured, new Set());
+function describeDiscoveredModel(id, configured = new Set(), modelsDevIndex = null) {
+  return describeDiscoveredModelWith(id, configured, new Set(), modelsDevIndex);
 }
 
-function describeDiscoveredModelWith(id, configured, onlyBackup) {
+function describeDiscoveredModelWith(id, configured, onlyBackup, modelsDevIndex = null) {
   const owner = modelOwners.get(id) || null;
+  const cap = lookupModelCapabilities(id, modelsDevIndex);
   return {
     id,
     configured: configured.has(id),
     anthropic: owner === "anthropic" || ((!owner || owner === "unknown") && looksAnthropic(id)),
     ...(onlyBackup.has(id) ? { onlyBackup: true } : {}),
+    ...(cap ? { capabilities: {
+      contextWindow: cap.contextWindow,
+      maxOutputTokens: cap.maxOutputTokens,
+      reasoning: cap.reasoning,
+      imageInput: cap.imageInput,
+      source: cap.source,
+    } } : {}),
   };
 }
 
@@ -8227,12 +8742,15 @@ function configuredUpstreams(settings, providerId) {
 async function managerDiscover({ providerId } = {}) {
   const { settings, providers } = requireInstallation();
   const provider = managerProvider(providers, String(providerId || ""));
-  const { discovery, onlyBackup } = await discoverProviderModels(provider, readApiKey(provider.keychainService));
+  const [{ discovery, onlyBackup }, modelsDevIndex] = await Promise.all([
+    discoverProviderModels(provider, readApiKey(provider.keychainService), { useCache: false }),
+    fetchModelsDevCatalog(),
+  ]);
   const configured = configuredUpstreams(settings, provider.id);
   return {
     providerId: provider.id,
     apiRoot: discovery.apiRoot,
-    models: discovery.models.map((model) => describeDiscoveredModelWith(model, configured, onlyBackup)),
+    models: discovery.models.map((model) => describeDiscoveredModelWith(model, configured, onlyBackup, modelsDevIndex)),
   };
 }
 
@@ -8248,7 +8766,10 @@ async function managerProviderDraft({ baseUrl, apiKey } = {}) {
   if (!key) fail("請填寫 API Key。");
   const clash = providers.find((provider) => provider.baseUrl === normalized);
   if (clash) fail(`這個 Base URL 已經是供應商「${providerName(clash)}」；要添加它的模型請到「模型」頁新增。`);
-  const discovery = await discoverApiRoot(normalized, key);
+  const [discovery, modelsDevIndex] = await Promise.all([
+    discoverApiRoot(normalized, key),
+    fetchModelsDevCatalog(),
+  ]);
   const now = Date.now();
   for (const [id, draft] of managerDrafts) {
     if (now - draft.createdAt > MANAGER_DRAFT_TTL_MS) managerDrafts.delete(id);
@@ -8260,7 +8781,7 @@ async function managerProviderDraft({ baseUrl, apiKey } = {}) {
     baseUrl: normalized,
     apiRoot: discovery.apiRoot,
     suggestedId: suggestProviderId(normalized, providers.map((provider) => provider.id)),
-    models: discovery.models.map((model) => describeDiscoveredModel(model)),
+    models: discovery.models.map((model) => describeDiscoveredModel(model, new Set(), modelsDevIndex)),
   };
 }
 
@@ -8278,7 +8799,7 @@ function managerModelSelection(models, configured = new Set()) {
   return selected;
 }
 
-async function managerAddModels({ providerId, models, contextWindow, maxOutputTokens } = {}) {
+async function managerAddModels({ providerId, models, contextWindow, maxOutputTokens, skipProbe = false } = {}) {
   assertManagerWritable();
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -8287,15 +8808,30 @@ async function managerAddModels({ providerId, models, contextWindow, maxOutputTo
   const selected = managerModelSelection(models, configuredUpstreams(settings, provider.id));
   const apiKey = readApiKey(provider.keychainService);
   console.log(`供應商：${providerName(provider)}（${provider.baseUrl}）`);
-  console.log("正在查詢模型清單…");
-  const discovered = await discoverProviderModels(provider, apiKey);
-  console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
-  const outcomes = await probeModelsInParallel(selected,
-    (model, log) => probeProviderModel(discovered, model, log, provider.id));
-  const newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
-    .map((route) => applyNewModelDefaults(route, defaults));
+  const [discovered, modelsDevIndex] = await Promise.all([
+    discoverProviderModels(provider, apiKey, { useCache: true }),
+    fetchModelsDevCatalog(),
+  ]);
+  let newRoutes;
+  if (skipProbe) {
+    console.log(`快速新增 ${selected.length} 個模型（略過實測，依 models.dev 與預設能力補全）…`);
+    newRoutes = selected.map((model) => {
+      const cap = lookupModelCapabilities(model, modelsDevIndex);
+      const route = buildQuickRouteForModel(discovered.discovery, model, provider.id, cap);
+      console.log(`  - ${model}：${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}`);
+      return applyNewModelDefaults(route, defaults, cap);
+    });
+  } else {
+    console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
+    const outcomes = await probeModelsInParallel(selected,
+      (model, log) => probeProviderModel(discovered, model, log, provider.id, {
+        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+      }));
+    newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
+      .map((route) => applyNewModelDefaults(route, defaults, lookupModelCapabilities(route.upstreamModel, modelsDevIndex)));
+  }
   if (newRoutes.length === 0) fail("選中的模型均未通過探測，配置未改動。");
-  console.log("\n探測完成，正在寫入設定並重新啟動路由器…");
+  console.log(skipProbe ? "\n正在寫入設定並重新啟動路由器…" : "\n探測完成，正在寫入設定並重新啟動路由器…");
   const { plan, backupDir } = await commitAddedModels(provider, newRoutes, discovered.discovery.models);
   printAddedLimits(plan.added, defaults);
   console.log(`備份：${backupDir}`);
@@ -8550,6 +9086,7 @@ async function managerEditProvider({ providerId, ...fields } = {}) {
         : "路由器最晚 5 分鐘內改用新 Key；上游拒絕舊 Key 時會立即改用。");
     }
     if (backupDir) console.log(`已儲存。備份：${backupDir}`);
+    if (baseUrlChanged || keyChanged) invalidateProviderDiscoveryCache(provider.id);
     return {
       changed: true,
       renamed: plan.renames.length,
@@ -8570,7 +9107,7 @@ async function managerEditProvider({ providerId, ...fields } = {}) {
   }
 }
 
-async function managerAddProvider({ draftId, models, providerId, contextWindow, maxOutputTokens, backupKeys } = {}) {
+async function managerAddProvider({ draftId, models, providerId, contextWindow, maxOutputTokens, backupKeys, skipProbe = false } = {}) {
   assertManagerWritable();
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -8589,11 +9126,25 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
   const problem = providerIdError(id, takenIds);
   if (problem) fail(problem);
   if (prefixed) console.log(`所選模型已有前綴，保留模型原名；供應商 ID 自動設為「${id}」。`);
-  console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
-  const outcomes = await probeModelsInParallel(selected,
-    (model, log) => buildRouteForModel(draft.discovery, draft.apiKey, model, log, id));
-  const newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
-    .map((route) => applyNewModelDefaults(route, defaults));
+  const modelsDevIndex = await fetchModelsDevCatalog();
+  let newRoutes;
+  if (skipProbe) {
+    console.log(`快速新增 ${selected.length} 個模型（略過實測，依 models.dev 與預設能力補全）…`);
+    newRoutes = selected.map((model) => {
+      const cap = lookupModelCapabilities(model, modelsDevIndex);
+      const route = buildQuickRouteForModel(draft.discovery, model, id, cap);
+      console.log(`  - ${model}：${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}`);
+      return applyNewModelDefaults(route, defaults, cap);
+    });
+  } else {
+    console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
+    const outcomes = await probeModelsInParallel(selected,
+      (model, log) => buildRouteForModel(draft.discovery, draft.apiKey, model, log, id, {
+        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+      }));
+    newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
+      .map((route) => applyNewModelDefaults(route, defaults, lookupModelCapabilities(route.upstreamModel, modelsDevIndex)));
+  }
   if (newRoutes.length === 0) fail("選中的模型均未通過探測，配置未改動。");
 
   const keychainService = keychainServiceFor(draft.baseUrl);
@@ -8637,7 +9188,7 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
 }
 
 // 網頁首次設定：沿用「新增供應商」查到的模型清單，跑與終端安裝相同的流程。
-async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTokens, backupKeys } = {}) {
+async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTokens, backupKeys, skipProbe = false } = {}) {
   if (readManifest()) fail("路由器已經安裝，請重新整理管理頁。");
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -8654,7 +9205,7 @@ async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTo
   }
   try {
     const result = await install({ baseUrl: draft.baseUrl, apiKey: draft.apiKey, discovery: draft.discovery,
-      models: selected, defaults, backupKeys: backups });
+      models: selected, defaults, backupKeys: backups, skipProbe });
     managerDrafts.delete(draftKey);
     managerConfigHints(true);
     return result;
@@ -8691,6 +9242,7 @@ async function managerRemoveProvider({ providerId, deleteKey = true } = {}) {
   if (backupKeysRemoved) console.log(`已一併移除 ${backupKeysRemoved} 把備用 Key。`);
   if (defaultModel) console.log("已清除指向已刪模型的全域預設模型設定。");
   console.log(`已移除供應商「${providerName(provider)}」與 ${plan.removedRoutes.length} 個模型。備份：${backupDir}`);
+  invalidateProviderDiscoveryCache(provider.id);
   managerConfigHints(true);
   return {
     removed: plan.removedRoutes.map(summarizeRoute), defaultCleared: Boolean(defaultModel),
@@ -8710,6 +9262,7 @@ async function managerReplaceKey({ providerId, apiKey } = {}) {
   if (status === 401 || status === 403) fail(`上游拒絕這把 Key（HTTP ${status}），沒有更換。`);
   storeApiKeyValue(provider.keychainService, provider.baseUrl, key);
   rememberPrimaryModels(provider.id, keyModels);
+  invalidateProviderDiscoveryCache(provider.id);
   const verified = status != null && status >= 200 && status < 300;
   console.log(verified
     ? "已更換，新 Key 可以正常查詢模型清單。"
@@ -8809,6 +9362,7 @@ async function managerAddBackupKey({ providerId, apiKeys, apiKey } = {}) {
   const provider = managerProvider(providers, String(providerId || ""));
   const result = await addBackupKeys(provider, apiKeys ?? apiKey);
   if (result.added.length === 0) fail("沒有新增任何備用 Key，請檢查上面的訊息。");
+  invalidateProviderDiscoveryCache(provider.id);
   return result;
 }
 
@@ -8873,6 +9427,7 @@ async function managerRemoveBackupKey({ providerId, keyId } = {}) {
     catch (error) { console.error(`備用 Key 已停用，但${secretStoreLabel}項目未能刪除：${error.message}`); }
   }
   console.log(`已移除備用 Key ${maskKeyTail(target.tail)}。`);
+  invalidateProviderDiscoveryCache(provider.id);
   return { removed: target.id, remaining: existing.length - 1 };
 }
 
@@ -9620,6 +10175,145 @@ async function managerSetOfficialModelsVisibility({ hidden } = {}) {
   return { changed: true, hidden, backupDir, restartDesktop: true };
 }
 
+export function normalizeQuotaProtectionSetting(raw) {
+  const clamp = (value, fallback) => {
+    const num = Number(value);
+    return Number.isInteger(num) && num >= 1 && num <= 99 ? num : fallback;
+  };
+  return {
+    enabled: raw?.enabled === true,
+    fiveHourThreshold: clamp(raw?.fiveHourThreshold, 95),
+    weeklyThreshold: clamp(raw?.weeklyThreshold, 98),
+  };
+}
+
+export function normalizePrivacyFilterSetting(raw) {
+  return {
+    enabled: raw?.enabled === true,
+    scrubPii: raw?.scrubPii !== false,
+    scrubSecrets: raw?.scrubSecrets !== false,
+    scrubToolResults: raw?.scrubToolResults === true,
+  };
+}
+
+async function managerSetClassicSubagents({ enabled } = {}) {
+  requireCodexIntegration();
+  assertManagerWritable();
+  if (typeof enabled !== "boolean") fail("請指定是否開啟跨供應商子 Agent 經典工具。");
+  const { settings, catalog } = requireInstallation();
+  if ((settings.classicSubagents === true) === enabled) {
+    return { changed: false, enabled, forcesMultiAgentV2: readLocalCodexMultiAgentV2Override() };
+  }
+  const backupDir = join(backupsRoot, `classic-subagents-${timestamp()}`);
+  ensureDirectory(backupDir);
+  if (!copyIfExists(settingsPath, join(backupDir, "settings.json"))) fail("無法備份 settings.json，已取消。");
+  writeJsonAtomic(settingsPath, { ...settings, classicSubagents: enabled });
+  if (catalog && Array.isArray(catalog.models)) {
+    writeJsonAtomic(apiKeyCatalogPath, apiKeyCatalog(catalog, enabled));
+  }
+  invalidatePickerCache(codexHome, backupDir);
+  const forcesMultiAgentV2 = readLocalCodexMultiAgentV2Override();
+  console.log(enabled ? "已開啟跨供應商子 Agent 經典工具（重啟 Codex 後生效）。" : "已關閉跨供應商子 Agent 經典工具（重啟 Codex 後生效）。");
+  if (enabled && forcesMultiAgentV2) {
+    console.log("注意：~/.codex/config.toml 的 [features] multi_agent_v2 = true 優先級較高，請移除該設定再重啟 Codex。");
+  }
+  console.log(`備份：${backupDir}`);
+  return { changed: true, enabled, forcesMultiAgentV2, backupDir, restartDesktop: true };
+}
+
+async function managerSetDefaultSubagent({ model = null, reasoningEffort = null } = {}) {
+  requireCodexIntegration();
+  if (!codexBin) fail("未找到 Codex CLI。");
+  const targetModel = typeof model === "string" && model.trim() ? model.trim() : null;
+  const targetEffort = targetModel && typeof reasoningEffort === "string" && EFFORTS.includes(reasoningEffort.trim())
+    ? reasoningEffort.trim() : null;
+  const userConfig = await readUserConfig();
+  const prevModel = deepGet(userConfig.config, "agents.default_subagent_model");
+  const prevEffort = deepGet(userConfig.config, "agents.default_subagent_reasoning_effort");
+  const prevModelVal = prevModel.present ? prevModel.value : null;
+  const prevEffortVal = prevEffort.present ? prevEffort.value : null;
+  if (prevModelVal === targetModel && prevEffortVal === targetEffort) {
+    return { changed: false, model: targetModel, reasoningEffort: targetEffort };
+  }
+  const backupDir = join(backupsRoot, `default-subagent-${timestamp()}`);
+  ensureDirectory(backupDir);
+  copyIfExists(userConfig.filePath, join(backupDir, "config.toml"));
+  try {
+    await writeConfigEdits([
+      { keyPath: "agents.default_subagent_model", value: targetModel },
+      { keyPath: "agents.default_subagent_reasoning_effort", value: targetEffort },
+    ]);
+    const verified = await readUserConfig();
+    const checkModel = deepGet(verified.config, "agents.default_subagent_model");
+    const checkEffort = deepGet(verified.config, "agents.default_subagent_reasoning_effort");
+    if ((targetModel == null ? checkModel.present : checkModel.value !== targetModel) ||
+        (targetEffort == null ? checkEffort.present : checkEffort.value !== targetEffort)) {
+      fail("預設子 Agent 模型配置驗證失敗。");
+    }
+  } catch (error) {
+    try {
+      await writeConfigEdits([
+        { keyPath: "agents.default_subagent_model", value: prevModelVal },
+        { keyPath: "agents.default_subagent_reasoning_effort", value: prevEffortVal },
+      ]);
+    } catch {}
+    throw error;
+  }
+  managerConfigHints(true);
+  console.log(targetModel
+    ? `已設定預設子 Agent 模型為 ${targetModel}${targetEffort ? `（${targetEffort}）` : ""}（新開對話即生效）。`
+    : "已清除預設子 Agent 模型，改回跟隨主模型。");
+  console.log(`備份：${backupDir}`);
+  return { changed: true, model: targetModel, reasoningEffort: targetEffort, backupDir };
+}
+
+async function managerSetQuotaProtection({ enabled, fiveHourThreshold, weeklyThreshold } = {}) {
+  assertManagerWritable();
+  const { settings } = requireInstallation();
+  const current = normalizeQuotaProtectionSetting(settings.quotaProtection);
+  const nextEnabled = typeof enabled === "boolean" ? enabled : current.enabled;
+  const parseThreshold = (value, fallback, label) => {
+    if (value === undefined || value === null || value === "") return fallback;
+    const num = Number(value);
+    if (!Number.isInteger(num) || num < 1 || num > 99) fail(`${label}必須是 1 到 99 的整數。`);
+    return num;
+  };
+  const next = {
+    enabled: nextEnabled,
+    fiveHourThreshold: parseThreshold(fiveHourThreshold, current.fiveHourThreshold, "5 小時額度門檻"),
+    weeklyThreshold: parseThreshold(weeklyThreshold, current.weeklyThreshold, "每週額度門檻"),
+  };
+  if (JSON.stringify(current) === JSON.stringify(next)) return { changed: false, quotaProtection: next };
+  const backupDir = join(backupsRoot, `quota-protection-${timestamp()}`);
+  ensureDirectory(backupDir);
+  if (!copyIfExists(settingsPath, join(backupDir, "settings.json"))) fail("無法備份 settings.json，已取消。");
+  writeJsonAtomic(settingsPath, { ...settings, quotaProtection: next });
+  console.log(next.enabled
+    ? `已開啟官方額度保護（5 小時 ${next.fiveHourThreshold}%／每週 ${next.weeklyThreshold}%，立即生效）。`
+    : "已關閉官方額度保護（立即生效）。");
+  console.log(`備份：${backupDir}`);
+  return { changed: true, quotaProtection: next, backupDir };
+}
+
+async function managerSetPrivacyFilter({ enabled, scrubPii, scrubSecrets, scrubToolResults } = {}) {
+  assertManagerWritable();
+  const { settings } = requireInstallation();
+  const current = normalizePrivacyFilterSetting(settings.privacyFilter);
+  const next = {
+    enabled: typeof enabled === "boolean" ? enabled : current.enabled,
+    scrubPii: typeof scrubPii === "boolean" ? scrubPii : current.scrubPii,
+    scrubSecrets: typeof scrubSecrets === "boolean" ? scrubSecrets : current.scrubSecrets,
+    scrubToolResults: typeof scrubToolResults === "boolean" ? scrubToolResults : current.scrubToolResults,
+  };
+  if (JSON.stringify(current) === JSON.stringify(next)) return { changed: false, privacyFilter: next };
+  const backupDir = join(backupsRoot, `privacy-filter-${timestamp()}`);
+  ensureDirectory(backupDir);
+  if (!copyIfExists(settingsPath, join(backupDir, "settings.json"))) fail("無法備份 settings.json，已取消。");
+  writeJsonAtomic(settingsPath, { ...settings, privacyFilter: next });
+  console.log(next.enabled ? "已開啟第三方請求隱私脫敏過濾（立即生效）。" : "已關閉第三方請求隱私脫敏過濾（立即生效）。");
+  console.log(`備份：${backupDir}`);
+  return { changed: true, privacyFilter: next, backupDir };
+}
 // 以 Codex 官方的 codex login 登入 ChatGPT：開啟瀏覽器授權，成功後由 Codex 自己寫入 auth.json。
 async function loginCodexWithChatgpt() {
   if (!codexBin) fail(`未找到 Codex CLI，請先安裝 ${desktopAppName} 或 Codex CLI。`);
@@ -10384,6 +11078,10 @@ function managerOperations() {
       "set-hidden-models": job("設定隱藏的官方模型", managerSetHiddenModels),
       "set-quota-mode": job("切換 API Key 模式", managerSetQuotaMode),
       "set-official-model-visibility": job("設定官方模型選項", managerSetOfficialModelsVisibility),
+      "set-classic-subagents": job("設定跨供應商子 Agent 經典工具", managerSetClassicSubagents),
+      "set-default-subagent": job("設定預設子 Agent 模型", managerSetDefaultSubagent),
+      "set-quota-protection": job("設定官方額度保護", managerSetQuotaProtection),
+      "set-privacy-filter": job("設定隱私脫敏過濾", managerSetPrivacyFilter),
       "set-keysmith": job("Keysmith", managerSetKeysmith),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
       "chatgpt-login": job("登入 ChatGPT 帳號", managerChatgptLogin),
