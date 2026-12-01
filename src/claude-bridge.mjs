@@ -1164,9 +1164,59 @@ function mapUsage(anthropicUsage) {
   };
 }
 
+// Reads the upstream body without the async-iterator protocol. Leaving a for-await loop
+// cancels the stream, and Node's built-in fetch then closes the connection instead of
+// returning it to the pool, so the next turn pays a new TCP+TLS handshake.
+function upstreamBodyReader(body) {
+  if (typeof body?.getReader === "function") {
+    const reader = body.getReader();
+    return { read: () => reader.read(), cancel: () => { reader.cancel().catch(() => {}); } };
+  }
+  const iterator = typeof body?.[Symbol.asyncIterator] === "function"
+    ? body[Symbol.asyncIterator]() : body[Symbol.iterator]();
+  return {
+    read: async () => iterator.next(),
+    cancel: () => { Promise.resolve().then(() => iterator.return?.()).catch(() => {}); },
+  };
+}
+
+// After message_stop the server normally ends the response within milliseconds. Read the
+// rest in the background so the connection goes back to the pool; Codex already has the
+// terminal event and does not wait for this. A server that keeps the stream open, or keeps
+// sending, is cut off after a short grace period as before.
+const UPSTREAM_RELEASE_GRACE_MS = 2000;
+const UPSTREAM_RELEASE_MAX_BYTES = 1024 * 1024;
+function releaseUpstreamBody(reader, ctx) {
+  const graceMs = Number.isSafeInteger(ctx.upstreamReleaseGraceMs) && ctx.upstreamReleaseGraceMs >= 0
+    ? ctx.upstreamReleaseGraceMs : UPSTREAM_RELEASE_GRACE_MS;
+  let stopped = false;
+  let timer = null;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(timer);
+    reader.cancel();
+    ctx.abortClaudeUpstream();
+  };
+  timer = setTimeout(stop, graceMs);
+  timer.unref?.();
+  void (async () => {
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || stopped) break;
+        bytes += value?.byteLength ?? value?.length ?? 0;
+        if (bytes > UPSTREAM_RELEASE_MAX_BYTES) { stop(); break; }
+      }
+    } catch { /* aborted or the connection failed: nothing left to release */ }
+    clearTimeout(timer);
+  })();
+}
+
 /**
  * 讀取 Anthropic 的 SSE 串流，逐一產生 Codex Responses 事件。
- * @param {AsyncIterable<Uint8Array>} upstreamBody
+ * @param {ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>} upstreamBody
  * @param {(event: object) => void} emit
  * @param {{model: string, requestBody: object, freeform: Set<string>, toolTargets?: Map<string, {name: string, namespace?: string}>, compaction?: boolean}} ctx
  */
@@ -1638,8 +1688,12 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
     }
   };
   resetIdleTimer();
+  const reader = upstreamBodyReader(upstreamBody);
+  let ended = false;
   try {
-    for await (const chunk of upstreamBody) {
+    for (;;) {
+      const { value: chunk, done } = await reader.read();
+      if (done) { ended = true; break; }
       pending += decoder.decode(chunk, { stream: true });
       drain();
       if (failed || completed) break;
@@ -1654,6 +1708,14 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
   } finally {
     clearTimeout(idleTimer);
     idleTimer = null;
+    // A completed network response is read to the end so its connection can be reused.
+    // Failures, overflow, exceptions and local CLI streams (no abortClaudeUpstream) still
+    // cancel the upstream at once, as the for-await loop did; for the CLI that also ends
+    // its process right away.
+    if (!ended) {
+      if (completed && !failed && typeof ctx.abortClaudeUpstream === "function") releaseUpstreamBody(reader, ctx);
+      else reader.cancel();
+    }
   }
   if (failed || completed) return;
   if (idleTimedOut) {

@@ -1169,6 +1169,7 @@ const stats = {
   websockets: 0,
   websocketResponses: 0,
   websocketEvents: 0,
+  upstreamConnectionRetries: 0,
   heartbeats: 0,
   authProbeFailures: 0,
   authProbeGraceUsed: 0,
@@ -1382,6 +1383,58 @@ const usageNumber = (value) => (Number.isFinite(Number(value)) && Number(value) 
 // 這時量不到生成速度，記成 null，不拿送達時間硬算。
 const usageMinGenerationMs = 500;
 
+// Node's built-in fetch closes an idle upstream connection after 4 s unless the server
+// sends a Keep-Alive hint, so the turn after a slow tool call or the user's next message
+// pays a new TCP+TLS handshake (about 0.7 s to some relays). Keep idle connections for
+// 30 s instead; a Keep-Alive hint from the server still takes precedence. Only the running
+// service enables this; modules imported by tests keep the default behaviour.
+const UPSTREAM_KEEP_ALIVE_MS = 30_000;
+let upstreamDispatcherReady = null;
+export function enableUpstreamKeepAlive() {
+  upstreamDispatcherReady ??= (async () => {
+    const key = Symbol.for("undici.globalDispatcher.1");
+    // fetch() loads the bundled undici and installs its default Agent on first use; a data:
+    // URL does that without touching the network.
+    if (!globalThis[key]) await fetch("data:,").then((response) => response.arrayBuffer()).catch(() => {});
+    const Agent = globalThis[key]?.constructor;
+    // Replace only the plain Agent. A proxy dispatcher (NODE_USE_ENV_PROXY) or any other
+    // global dispatcher stays in charge.
+    if (typeof Agent !== "function" || Agent.name !== "Agent") return null;
+    return new Agent({ keepAliveTimeout: UPSTREAM_KEEP_ALIVE_MS });
+  })().catch(() => null);
+  return upstreamDispatcherReady;
+}
+
+// A pooled connection that the server closed at the same moment fails as soon as the
+// request is written, before the server could process it. Retry that once on a new
+// connection. Later failures and streamed bodies are never replayed, so a request the
+// server may already be working on is not sent (and billed) twice.
+const STALE_CONNECTION_CODES = new Set(["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
+const STALE_CONNECTION_RETRY_MS = 2000;
+function staleConnectionFailure(error) {
+  for (let item = error, depth = 0; item && depth < 5; item = item.cause, depth++) {
+    if (STALE_CONNECTION_CODES.has(item.code)) return true;
+  }
+  return false;
+}
+const replayableBody = (body) => body == null || typeof body === "string" ||
+  body instanceof Uint8Array || body instanceof ArrayBuffer;
+
+export async function upstreamFetch(target, init = {}) {
+  const dispatcher = upstreamDispatcherReady && init.dispatcher === undefined ? await upstreamDispatcherReady : null;
+  if (!dispatcher) return fetch(target, init);
+  const options = { ...init, dispatcher };
+  const startedAt = Date.now();
+  try {
+    return await fetch(target, options);
+  } catch (error) {
+    if (init.signal?.aborted || Date.now() - startedAt > STALE_CONNECTION_RETRY_MS ||
+        !replayableBody(init.body) || !staleConnectionFailure(error)) throw error;
+    stats.upstreamConnectionRetries += 1;
+    return fetch(target, options);
+  }
+}
+
 // Built-in fetch (undici): associate the low-level bodySent event with its own
 // attempt, not with the socket or "latest" request. Never inspect headers/body.
 const fetchAttempt = new AsyncLocalStorage();
@@ -1399,7 +1452,7 @@ const onBodySent = ({ request }) => {
 };
 let timedFetches = 0;
 async function timedModelFetch(usage, target, init) {
-  if (!usage || settings.usageLog === false) return fetch(target, init);
+  if (!usage || settings.usageLog === false) return upstreamFetch(target, init);
   const at = Date.now();
   const timing = usage.httpAttempts ??= { firstAt: at, count: 0 };
   timing.count++;
@@ -1409,7 +1462,7 @@ async function timedModelFetch(usage, target, init) {
     sentChannel.subscribe(onBodySent);
   }
   try {
-    const response = await fetchAttempt.run(attempt, () => fetch(target, init));
+    const response = await fetchAttempt.run(attempt, () => upstreamFetch(target, init));
     attempt.headersAt = Date.now();
     return response;
   } finally {
@@ -6894,6 +6947,7 @@ if (!process.env.CODEX_MODEL_ROUTER_IMPORT_ONLY) {
   const historyTimer = setInterval(historyCacheInfo, Math.min(historyTtlMs, 60000));
   historyTimer.unref();
 
+  void enableUpstreamKeepAlive();
   server.listen(listenPort, listenHost, () => {
     process.stderr.write(`model-router-ready:${listenHost}:${listenPort}\n`);
   });

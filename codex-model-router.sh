@@ -107,7 +107,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.49.0";
+const INSTALLER_VERSION = "1.49.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -12917,6 +12917,7 @@ const stats = {
   websockets: 0,
   websocketResponses: 0,
   websocketEvents: 0,
+  upstreamConnectionRetries: 0,
   heartbeats: 0,
   authProbeFailures: 0,
   authProbeGraceUsed: 0,
@@ -13130,6 +13131,58 @@ const usageNumber = (value) => (Number.isFinite(Number(value)) && Number(value) 
 // 這時量不到生成速度，記成 null，不拿送達時間硬算。
 const usageMinGenerationMs = 500;
 
+// Node's built-in fetch closes an idle upstream connection after 4 s unless the server
+// sends a Keep-Alive hint, so the turn after a slow tool call or the user's next message
+// pays a new TCP+TLS handshake (about 0.7 s to some relays). Keep idle connections for
+// 30 s instead; a Keep-Alive hint from the server still takes precedence. Only the running
+// service enables this; modules imported by tests keep the default behaviour.
+const UPSTREAM_KEEP_ALIVE_MS = 30_000;
+let upstreamDispatcherReady = null;
+export function enableUpstreamKeepAlive() {
+  upstreamDispatcherReady ??= (async () => {
+    const key = Symbol.for("undici.globalDispatcher.1");
+    // fetch() loads the bundled undici and installs its default Agent on first use; a data:
+    // URL does that without touching the network.
+    if (!globalThis[key]) await fetch("data:,").then((response) => response.arrayBuffer()).catch(() => {});
+    const Agent = globalThis[key]?.constructor;
+    // Replace only the plain Agent. A proxy dispatcher (NODE_USE_ENV_PROXY) or any other
+    // global dispatcher stays in charge.
+    if (typeof Agent !== "function" || Agent.name !== "Agent") return null;
+    return new Agent({ keepAliveTimeout: UPSTREAM_KEEP_ALIVE_MS });
+  })().catch(() => null);
+  return upstreamDispatcherReady;
+}
+
+// A pooled connection that the server closed at the same moment fails as soon as the
+// request is written, before the server could process it. Retry that once on a new
+// connection. Later failures and streamed bodies are never replayed, so a request the
+// server may already be working on is not sent (and billed) twice.
+const STALE_CONNECTION_CODES = new Set(["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
+const STALE_CONNECTION_RETRY_MS = 2000;
+function staleConnectionFailure(error) {
+  for (let item = error, depth = 0; item && depth < 5; item = item.cause, depth++) {
+    if (STALE_CONNECTION_CODES.has(item.code)) return true;
+  }
+  return false;
+}
+const replayableBody = (body) => body == null || typeof body === "string" ||
+  body instanceof Uint8Array || body instanceof ArrayBuffer;
+
+export async function upstreamFetch(target, init = {}) {
+  const dispatcher = upstreamDispatcherReady && init.dispatcher === undefined ? await upstreamDispatcherReady : null;
+  if (!dispatcher) return fetch(target, init);
+  const options = { ...init, dispatcher };
+  const startedAt = Date.now();
+  try {
+    return await fetch(target, options);
+  } catch (error) {
+    if (init.signal?.aborted || Date.now() - startedAt > STALE_CONNECTION_RETRY_MS ||
+        !replayableBody(init.body) || !staleConnectionFailure(error)) throw error;
+    stats.upstreamConnectionRetries += 1;
+    return fetch(target, options);
+  }
+}
+
 // Built-in fetch (undici): associate the low-level bodySent event with its own
 // attempt, not with the socket or "latest" request. Never inspect headers/body.
 const fetchAttempt = new AsyncLocalStorage();
@@ -13147,7 +13200,7 @@ const onBodySent = ({ request }) => {
 };
 let timedFetches = 0;
 async function timedModelFetch(usage, target, init) {
-  if (!usage || settings.usageLog === false) return fetch(target, init);
+  if (!usage || settings.usageLog === false) return upstreamFetch(target, init);
   const at = Date.now();
   const timing = usage.httpAttempts ??= { firstAt: at, count: 0 };
   timing.count++;
@@ -13157,7 +13210,7 @@ async function timedModelFetch(usage, target, init) {
     sentChannel.subscribe(onBodySent);
   }
   try {
-    const response = await fetchAttempt.run(attempt, () => fetch(target, init));
+    const response = await fetchAttempt.run(attempt, () => upstreamFetch(target, init));
     attempt.headersAt = Date.now();
     return response;
   } finally {
@@ -18642,6 +18695,7 @@ if (!process.env.CODEX_MODEL_ROUTER_IMPORT_ONLY) {
   const historyTimer = setInterval(historyCacheInfo, Math.min(historyTtlMs, 60000));
   historyTimer.unref();
 
+  void enableUpstreamKeepAlive();
   server.listen(listenPort, listenHost, () => {
     process.stderr.write(`model-router-ready:${listenHost}:${listenPort}\n`);
   });
@@ -19817,9 +19871,59 @@ function mapUsage(anthropicUsage) {
   };
 }
 
+// Reads the upstream body without the async-iterator protocol. Leaving a for-await loop
+// cancels the stream, and Node's built-in fetch then closes the connection instead of
+// returning it to the pool, so the next turn pays a new TCP+TLS handshake.
+function upstreamBodyReader(body) {
+  if (typeof body?.getReader === "function") {
+    const reader = body.getReader();
+    return { read: () => reader.read(), cancel: () => { reader.cancel().catch(() => {}); } };
+  }
+  const iterator = typeof body?.[Symbol.asyncIterator] === "function"
+    ? body[Symbol.asyncIterator]() : body[Symbol.iterator]();
+  return {
+    read: async () => iterator.next(),
+    cancel: () => { Promise.resolve().then(() => iterator.return?.()).catch(() => {}); },
+  };
+}
+
+// After message_stop the server normally ends the response within milliseconds. Read the
+// rest in the background so the connection goes back to the pool; Codex already has the
+// terminal event and does not wait for this. A server that keeps the stream open, or keeps
+// sending, is cut off after a short grace period as before.
+const UPSTREAM_RELEASE_GRACE_MS = 2000;
+const UPSTREAM_RELEASE_MAX_BYTES = 1024 * 1024;
+function releaseUpstreamBody(reader, ctx) {
+  const graceMs = Number.isSafeInteger(ctx.upstreamReleaseGraceMs) && ctx.upstreamReleaseGraceMs >= 0
+    ? ctx.upstreamReleaseGraceMs : UPSTREAM_RELEASE_GRACE_MS;
+  let stopped = false;
+  let timer = null;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(timer);
+    reader.cancel();
+    ctx.abortClaudeUpstream();
+  };
+  timer = setTimeout(stop, graceMs);
+  timer.unref?.();
+  void (async () => {
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || stopped) break;
+        bytes += value?.byteLength ?? value?.length ?? 0;
+        if (bytes > UPSTREAM_RELEASE_MAX_BYTES) { stop(); break; }
+      }
+    } catch { /* aborted or the connection failed: nothing left to release */ }
+    clearTimeout(timer);
+  })();
+}
+
 /**
  * 讀取 Anthropic 的 SSE 串流，逐一產生 Codex Responses 事件。
- * @param {AsyncIterable<Uint8Array>} upstreamBody
+ * @param {ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>} upstreamBody
  * @param {(event: object) => void} emit
  * @param {{model: string, requestBody: object, freeform: Set<string>, toolTargets?: Map<string, {name: string, namespace?: string}>, compaction?: boolean}} ctx
  */
@@ -20291,8 +20395,12 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
     }
   };
   resetIdleTimer();
+  const reader = upstreamBodyReader(upstreamBody);
+  let ended = false;
   try {
-    for await (const chunk of upstreamBody) {
+    for (;;) {
+      const { value: chunk, done } = await reader.read();
+      if (done) { ended = true; break; }
       pending += decoder.decode(chunk, { stream: true });
       drain();
       if (failed || completed) break;
@@ -20307,6 +20415,14 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
   } finally {
     clearTimeout(idleTimer);
     idleTimer = null;
+    // A completed network response is read to the end so its connection can be reused.
+    // Failures, overflow, exceptions and local CLI streams (no abortClaudeUpstream) still
+    // cancel the upstream at once, as the for-await loop did; for the CLI that also ends
+    // its process right away.
+    if (!ended) {
+      if (completed && !failed && typeof ctx.abortClaudeUpstream === "function") releaseUpstreamBody(reader, ctx);
+      else reader.cancel();
+    }
   }
   if (failed || completed) return;
   if (idleTimedOut) {
