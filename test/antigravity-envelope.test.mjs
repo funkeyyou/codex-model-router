@@ -223,7 +223,8 @@ const send = event => process.stdout.write(JSON.stringify({jsonrpc: "2.0", ...ev
 require("node:readline").createInterface({input: process.stdin}).on("line", line => {
   const {id, method, params} = JSON.parse(line);
   const result = value => send({id, result: value});
-  if (method === "initialize") return result({agentCapabilities: {_meta: {antigravity: {systemPrompt: {append: true}}}}});
+  if (method === "initialize") return result({agentInfo: {version: "1.5.20"},
+    agentCapabilities: {_meta: {antigravity: {systemPrompt: {append: true}}}}});
   if (method === "session/new") {
     system = params._meta.antigravity.systemPrompt.append;
     return result({sessionId: "fixture"});
@@ -262,9 +263,12 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
 });
 `);
   const slug = "custom/agy-fixture";
+  const neonSlug = "custom/agy-neon-fixture";
   const { dir, router } = await loadRouterInDir({ antigravityCli: { binary: process.execPath }, upstreamWebSocket: false,
-    routes: [{ pickerSlug: slug, upstreamModel: "fixture", providerId: "antigravity-cli", providerHost: "Antigravity CLI",
-      translate: "chat", transport: "antigravity-cli", efforts: [], defaultCliModel: "fixture" }] });
+    routes: [[slug, "fixture"], [neonSlug, "gemini-4-neon-xhigh"]].map(([pickerSlug, model]) => ({
+      pickerSlug, upstreamModel: model, providerId: "antigravity-cli", providerHost: "Antigravity CLI",
+      translate: "chat", transport: "antigravity-cli", efforts: [], defaultCliModel: model,
+    })) });
   agy = await import(pathToFileURL(join(dir, "antigravity-cli.mjs")).href);
   const { installer } = await loadPayloads();
   const stderr = [], write = process.stderr.write.bind(process.stderr);
@@ -448,6 +452,29 @@ plugins = false
     assert.equal(rejected.response.error.code, "context_length_exceeded");
     assert.equal(stderr.slice(retryFrom).join("").match(/model-router-antigravity:context-retry /g)?.length, 1);
     assert.match(resumed[2].output, /LONG_CONTEXT_MIDDLE/, "original tool history is intact");
+  });
+
+  await t.test("agy 1.5.20 replays long Neon history within the pinned prompt budget on its first attempt", async () => {
+    const original = [
+      message("user", "Preserve this earlier user request"),
+      call("call_old", "preserve-old-argument"),
+      output("call_old", "LONG_CONTEXT_BEGIN😀" + "測".repeat(240000) + "LONG_CONTEXT_MIDDLE" +
+        "測".repeat(240000) + "😀LONG_CONTEXT_END"),
+      call("call_open", "continue this call"),
+      output("call_open", "FIXTURE_LONG_REPLAY CURRENT_TOOL_RESULT"),
+    ];
+    const from = stderr.length;
+    const events = await ask(original, { model: neonSlug });
+    assert.equal(events.at(-1).type, "response.completed");
+    assert.equal(textOf(events), "Recovered fixture");
+    const log = stderr.slice(from).join("");
+    const starts = [...log.matchAll(/model-router-antigravity:new (\{[^\n]+\})/g)];
+    assert.equal(starts.length, 1);
+    assert.doesNotMatch(log, /context-retry/);
+    const { systemBytes, shortenedToolOutputs, omittedBytes } = JSON.parse(starts[0][1]);
+    assert.equal(shortenedToolOutputs, 1);
+    assert.ok(systemBytes <= 1344000);
+    assert.ok(omittedBytes > 96000 && omittedBytes < 120000, "the cut leaves as much history as the budget allows");
   });
 
   await t.test("WebSocket reconnect reuses ACP only for the same account, task and history", async () => {

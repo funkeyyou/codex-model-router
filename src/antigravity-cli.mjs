@@ -67,6 +67,9 @@ const callLimit = request => request.parallel_tool_calls === false
 // agy truncates large individual user messages. The system prompt can carry more, but it
 // also consumes the CLI's context budget. A failed replay can shorten earlier tool output.
 const promptByteLimit = 150000;
+// agy 1.5.20 advertises a 1M Neon window, while its serializer budgets 512K
+// at roughly three bytes per token. Leave room for the live turn and CLI overhead.
+const neonReplaySystemByteLimit = (512_000 - 64_000) * 3;
 const isStanding = message => ["system", "developer"].includes(message.role);
 // The CLI's own system prompt outweighs appended text, so every user prompt restates the reply
 // format; tool definitions and handled history stay in the system context.
@@ -111,7 +114,7 @@ export function antigravityPrompt(request, images = null) {
     prompt: protocol(request) + "Respond to the new chat messages at the end of the system context." };
 }
 
-function shorterHistoryReplay(request) {
+function shorterHistoryReplay(request, remainingBytes = Infinity) {
   // Everything after the last assistant message is still awaiting a reply. Keep those
   // results, tool arguments, instructions and user messages intact.
   const latestAssistant = request.messages.findLastIndex(message => message.role === "assistant");
@@ -119,21 +122,27 @@ function shorterHistoryReplay(request) {
     .filter(message => message.role === "tool" && typeof message.content === "string").length;
   if (!oldToolCount) return null;
   const excerptBytes = Math.min(8192, Math.max(1024, Math.floor(600000 / oldToolCount)));
+  const notice = "\n[Middle of earlier tool output omitted by the router to fit the context. Check missing details with read-only tools or ask the user.]\n";
+  const noticeBytes = Buffer.byteLength(JSON.stringify(notice)) - 2;
   let shortened = 0, omittedBytes = 0;
   const messages = request.messages.map((message, index) => {
-    if (index >= latestAssistant || message.role !== "tool" || typeof message.content !== "string" ||
+    if (remainingBytes <= 0 || index >= latestAssistant || message.role !== "tool" || typeof message.content !== "string" ||
         Buffer.byteLength(message.content) <= excerptBytes) return message;
     const data = Buffer.from(message.content);
-    let firstEnd = Math.floor(excerptBytes / 2);
+    const bytesToKeep = Math.max(excerptBytes, data.length - remainingBytes - noticeBytes);
+    let firstEnd = Math.floor(bytesToKeep / 2);
     let lastStart = data.length - firstEnd;
     while ((data[firstEnd] & 0xc0) === 0x80) firstEnd--;
     while ((data[lastStart] & 0xc0) === 0x80) lastStart++;
     const omitted = lastStart - firstEnd;
-    const notice = "\n[Middle of earlier tool output omitted by the router to fit the context. Check missing details with read-only tools or ask the user.]\n";
-    if (omitted <= Buffer.byteLength(notice)) return message;
+    if (omitted <= noticeBytes) return message;
+    const content = data.toString("utf8", 0, firstEnd) + notice + data.toString("utf8", lastStart);
+    if (Number.isFinite(remainingBytes)) {
+      remainingBytes -= Buffer.byteLength(JSON.stringify(message.content)) - Buffer.byteLength(JSON.stringify(content));
+    }
     shortened++;
     omittedBytes += omitted;
-    return { ...message, content: data.toString("utf8", 0, firstEnd) + notice + data.toString("utf8", lastStart) };
+    return { ...message, content };
   });
   if (!shortened) return null;
   const images = [];
@@ -673,7 +682,7 @@ async function openSession(binary, record, freshSystem) {
         ...meta(record.system) }).catch(() => null);
     }
     const resumed = Boolean(result) && (!result.sessionId || result.sessionId === record.sessionId);
-    const system = resumed ? record.system : freshSystem();
+    const system = resumed ? record.system : freshSystem(init?.agentInfo?.version);
     if (!resumed) {
       stage = "new";
       result = await client.call("session/new", { cwd: directory, mcpServers: [], ...meta(system) });
@@ -731,14 +740,22 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
     logSession("rebuild", session.closed ? { reason: "closed" } : divergence(session.history, incoming));
     closeSession(key, session); session = null;
   }
-  const replay = () => { const images = []; return { ...antigravityPrompt(request, images), images }; };
+  const replay = version => {
+    const images = [];
+    const full = { ...antigravityPrompt(request, images), images };
+    if (version === "1.5.20" && /^gemini-4-neon(?:-(?:low|medium|high|xhigh))?$/.test(model)) {
+      const excess = Buffer.byteLength(full.system) - neonReplaySystemByteLimit;
+      if (excess > 0) return shorterHistoryReplay(request, excess) ?? full;
+    }
+    return full;
+  };
   const open = async resume => {
     if (sessions.size >= 16) throw Error("Too many active Antigravity conversations. Retry after an idle session expires.");
     let fresh = null;
     initializing.add(key);
     try {
-      session = await openSession(binary, resume, () => {
-        fresh = recoveryPlan ?? replay();
+      session = await openSession(binary, resume, version => {
+        fresh = recoveryPlan ?? replay(version);
         return fresh.system;
       });
     }
@@ -756,6 +773,7 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
       plan = await open(resume);
       logSession(session.resumed ? "resume" : "new", { messages: incoming.length, keyed: Boolean(sessionKey),
         ...(plan ? { systemBytes: Buffer.byteLength(plan.system), shortenedToolOutputs: plan.shortened ?? 0 } : {}),
+        ...(plan?.shortened ? { omittedBytes: plan.omittedBytes } : {}),
         ...(resume && !session.resumed ? { reason: "resume-failed" } : {}) });
     }
     if (!plan) {
@@ -894,7 +912,7 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
         closeSession(key, session);
         if (kind === "context_length_exceeded" && !recoveryPlan && !abortReason && !formatRetries && !sent && !reasoningChunks) {
           const shorter = shorterHistoryReplay(request);
-          if (shorter) {
+          if (shorter && (shorter.system !== plan.system || shorter.prompt !== plan.prompt)) {
             logSession("context-retry", { shortenedToolOutputs: shorter.shortened, omittedBytes: shorter.omittedBytes,
               systemBytes: Buffer.byteLength(shorter.system) });
             recoveryAbort = new AbortController();
