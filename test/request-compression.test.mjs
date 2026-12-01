@@ -170,4 +170,3 @@ test("偵測遇到限流等無法判斷的回應時不啟用壓縮", async (t) =
   await send(longInput);
   assert.equal(modelRequests(upstream).at(-1).encoding, null);
 });
-
