@@ -29,7 +29,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.49.1";
+const INSTALLER_VERSION = "1.49.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2832,6 +2832,8 @@ export const preservedSettingKeys = [
   "antigravityCli",
   // false 時路由器不寫 usage.jsonl（使用記錄）。
   "usageLog",
+  // false 時不壓縮送往第三方閘道的請求；預設由路由器自動偵測閘道是否接受 zstd。
+  "requestCompression",
   "authProbeGraceMs",
   "captureDir",
   "catalogRefresh",

@@ -1095,6 +1095,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "回應標頭到首次輸出": "Response headers to first output",
 "HTTP 嘗試次數": "HTTP attempts",
 "最後一次請求大小": "Last request size",
+"zstd 壓縮後實際傳送": "Sent after zstd compression",
 "送出完成指本機傳輸層送完，不代表上游已讀完。連線、上傳與等標頭顯示最後一次嘗試；無法量測的階段顯示 —。": "Upload completion is measured by the local transport, not by the server. Connection, upload, and header timings are for the last attempt. Unavailable measurements show —.",
 "總耗時": "Total duration",
 "輸出 TPS": "Output TPS",
@@ -2692,6 +2693,7 @@ function firstOutputCell(entry) {
       [t("回應標頭到首次輸出"), formatRequestDuration(timing.headersToFirstOutputMs)],
       [t("HTTP 嘗試次數"), formatNumber(timing.attempts)],
       [t("最後一次請求大小"), Number.isFinite(timing.requestBytes) ? formatNumber(timing.requestBytes) + " B" : "—"],
+      ...(Number.isFinite(timing.wireBytes) ? [[t("zstd 壓縮後實際傳送"), formatNumber(timing.wireBytes) + " B"]] : []),
     ];
     openModal({ title, body: [
       h("dl", { class: "kv" }, rows.map(([label, text]) => [h("dt", { text: label }), h("dd", { class: "mono", text })])),

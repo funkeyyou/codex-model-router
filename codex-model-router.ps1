@@ -176,7 +176,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.49.1";
+const INSTALLER_VERSION = "1.49.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2979,6 +2979,8 @@ export const preservedSettingKeys = [
   "antigravityCli",
   // false 時路由器不寫 usage.jsonl（使用記錄）。
   "usageLog",
+  // false 時不壓縮送往第三方閘道的請求；預設由路由器自動偵測閘道是否接受 zstd。
+  "requestCompression",
   "authProbeGraceMs",
   "captureDir",
   "catalogRefresh",
@@ -11828,7 +11830,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { zstdDecompressSync } from "node:zlib";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
   toAnthropicRequest,
   bridgeAnthropicStream,
@@ -12987,6 +12989,10 @@ const stats = {
   websocketResponses: 0,
   websocketEvents: 0,
   upstreamConnectionRetries: 0,
+  requestCompressionProbes: 0,
+  requestCompressionRequests: 0,
+  requestCompressionSavedBytes: 0,
+  requestCompressionFallbacks: 0,
   heartbeats: 0,
   authProbeFailures: 0,
   authProbeGraceUsed: 0,
@@ -13252,6 +13258,139 @@ export async function upstreamFetch(target, init = {}) {
   }
 }
 
+// Third-party upstreams are stateless, so every turn uploads the whole conversation again. A
+// long Codex conversation is 1–2 MB per request, which takes several seconds on a typical home
+// uplink. Gateways that decode Content-Encoding: zstd receive about a third of that (a real
+// 1.5 MB conversation compressed to 0.5 MB in about 2 ms); what the model sees, billing and
+// prompt caching are unchanged because the gateway decodes before forwarding. Support is
+// detected per endpoint the first time it is used, with requests a gateway rejects before any
+// model runs (no tokens):
+//   valid JSON with an empty model -> the gateway's validation error
+//   the same body compressed       -> must return that same error (the body was decoded)
+//   malformed JSON                 -> must return a different error (the body is really read)
+// Results are rechecked after 12 hours. A compressed request rejected with 400/413/415/422 is
+// resent uncompressed once (413 covers a limit on the decoded size); if that goes through, the
+// gateway no longer decodes it and compression is turned off for the endpoint. Bodies under
+// 64 KB are sent as is. Only the running service enables this;
+// "requestCompression": false in settings.json turns it off without a restart.
+const REQUEST_COMPRESSION_MIN_BYTES = 64 * 1024;
+const REQUEST_COMPRESSION_RECHECK_MS = 12 * 60 * 60 * 1000;
+const REQUEST_COMPRESSION_RETRY_MS = 10 * 60 * 1000;
+const REQUEST_COMPRESSION_PROBE = Buffer.from(JSON.stringify({ model: "", input: [], messages: [], max_tokens: 1 }));
+const compressionEndpoints = new Map();
+let requestCompressionActive = false;
+
+export function enableRequestCompression() {
+  requestCompressionActive = true;
+}
+
+function requestCompressionEnabled() {
+  return requestCompressionActive && readHotSettings().requestCompression !== false;
+}
+
+export function requestCompressionSummary() {
+  return {
+    enabled: requestCompressionEnabled(),
+    endpoints: [...compressionEndpoints].map(([endpoint, entry]) => ({
+      endpoint, state: entry.state, probing: entry.probing === true,
+      checkedAt: entry.checkedAt ? new Date(entry.checkedAt).toISOString() : null,
+      ...(entry.reason ? { reason: entry.reason } : {}),
+    })),
+  };
+}
+
+function settleCompression(endpoint, state, reason = null, retrySoon = false) {
+  const now = Date.now();
+  compressionEndpoints.set(endpoint, {
+    state, checkedAt: now, ...(reason ? { reason } : {}),
+    nextCheckAt: now + (retrySoon ? REQUEST_COMPRESSION_RETRY_MS : REQUEST_COMPRESSION_RECHECK_MS),
+  });
+}
+
+// Request IDs, timestamps and byte offsets differ between otherwise identical errors.
+function probeOutcome(status, text) {
+  let message = text;
+  try {
+    const parsed = JSON.parse(text);
+    const error = parsed?.error ?? parsed;
+    message = typeof error === "string" ? error : error?.message ?? error?.detail ?? JSON.stringify(error);
+  } catch { /* plain-text error */ }
+  return status + " " + String(message).toLowerCase()
+    .replace(/[a-z0-9_-]{16,}|[0-9a-f-]{8,}|\d+/g, "#").slice(0, 300);
+}
+
+async function probeRequestCompression(endpoint, target, headers) {
+  stats.requestCompressionProbes += 1;
+  const send = async (body, encoding = null) => {
+    const probeHeaders = new Headers(headers);
+    probeHeaders.set("content-type", "application/json");
+    probeHeaders.set("accept", "application/json");
+    if (encoding) probeHeaders.set("content-encoding", encoding);
+    else probeHeaders.delete("content-encoding");
+    const response = await upstreamFetch(target, {
+      method: "POST", headers: probeHeaders, body, redirect: "manual", signal: AbortSignal.timeout(20_000),
+    });
+    return { status: response.status, outcome: probeOutcome(response.status, (await response.text()).slice(0, 4096)) };
+  };
+  try {
+    const plain = await send(REQUEST_COMPRESSION_PROBE);
+    // Authentication, rate limits and server errors are decided before the body is read.
+    if (plain.status < 400 || plain.status >= 500 || [401, 403, 407, 408, 413, 429].includes(plain.status)) {
+      settleCompression(endpoint, "none", `probe status ${plain.status}`);
+      return;
+    }
+    const [compressed, malformed] = await Promise.all([
+      send(zstdCompressSync(REQUEST_COMPRESSION_PROBE), "zstd"),
+      send(Buffer.from("{")),
+    ]);
+    if (malformed.outcome === plain.outcome) settleCompression(endpoint, "none", "body not inspected");
+    else settleCompression(endpoint, compressed.outcome === plain.outcome ? "zstd" : "none");
+  } catch (error) {
+    // Network trouble says nothing about the gateway: keep what was known and try again soon.
+    const previous = compressionEndpoints.get(endpoint)?.state;
+    settleCompression(endpoint, previous === "zstd" || previous === "none" ? previous : "unknown",
+      error?.cause?.code || error?.name || "probe failed", true);
+  }
+}
+
+// Returns the endpoint when this body should go out compressed; starts a check when one is due.
+function compressedEndpointFor(target, headers, body) {
+  if (!requestCompressionEnabled() || !(body instanceof Uint8Array)) return null;
+  const url = new URL(target);
+  const endpoint = url.host + url.pathname;
+  let entry = compressionEndpoints.get(endpoint);
+  if (!entry?.probing && (!entry || Date.now() >= entry.nextCheckAt)) {
+    entry = { state: "unknown", ...entry, probing: true };
+    compressionEndpoints.set(endpoint, entry);
+    void probeRequestCompression(endpoint, target, headers);
+  }
+  return entry.state === "zstd" && body.length >= REQUEST_COMPRESSION_MIN_BYTES ? endpoint : null;
+}
+
+async function sendCustomRequest(usage, target, headers, body, signal) {
+  const plain = () => timedModelFetch(usage, target, { method: "POST", headers, body, redirect: "manual", signal });
+  const endpoint = compressedEndpointFor(target, headers, body);
+  if (!endpoint) return plain();
+  const encoded = zstdCompressSync(body);
+  const encodedHeaders = new Headers(headers);
+  encodedHeaders.set("content-encoding", "zstd");
+  stats.requestCompressionRequests += 1;
+  stats.requestCompressionSavedBytes += Math.max(0, body.length - encoded.length);
+  const response = await timedModelFetch(usage, target, {
+    method: "POST", headers: encodedHeaders, body: encoded, redirect: "manual", signal, originalBytes: body.length,
+  });
+  if (![400, 413, 415, 422].includes(response.status)) return response;
+  // These statuses reject a request before any model runs, so resending it uncompressed is safe.
+  // When the plain request goes through, the gateway no longer decodes compressed bodies.
+  await response.arrayBuffer().catch(() => {});
+  const retried = await plain();
+  if (retried.status < 400) {
+    settleCompression(endpoint, "none", `compressed request rejected (${response.status})`);
+    stats.requestCompressionFallbacks += 1;
+  }
+  return retried;
+}
+
 // Built-in fetch (undici): associate the low-level bodySent event with its own
 // attempt, not with the socket or "latest" request. Never inspect headers/body.
 const fetchAttempt = new AsyncLocalStorage();
@@ -13269,17 +13408,20 @@ const onBodySent = ({ request }) => {
 };
 let timedFetches = 0;
 async function timedModelFetch(usage, target, init) {
-  if (!usage || settings.usageLog === false) return upstreamFetch(target, init);
+  // originalBytes marks a compressed body: usage keeps the conversation size and the bytes sent.
+  const { originalBytes = null, ...fetchInit } = init;
+  if (!usage || settings.usageLog === false) return upstreamFetch(target, fetchInit);
   const at = Date.now();
   const timing = usage.httpAttempts ??= { firstAt: at, count: 0 };
   timing.count++;
-  const attempt = timing.last = { at, bytes: init.body?.byteLength ?? null };
+  const sentBytes = fetchInit.body?.byteLength ?? null;
+  const attempt = timing.last = { at, bytes: originalBytes ?? sentBytes, wireBytes: originalBytes == null ? null : sentBytes };
   if (++timedFetches === 1) {
     createdChannel.subscribe(onRequestCreated);
     sentChannel.subscribe(onBodySent);
   }
   try {
-    const response = await fetchAttempt.run(attempt, () => upstreamFetch(target, init));
+    const response = await fetchAttempt.run(attempt, () => upstreamFetch(target, fetchInit));
     attempt.headersAt = Date.now();
     return response;
   } finally {
@@ -13293,7 +13435,7 @@ async function timedModelFetch(usage, target, init) {
 function httpTiming(context, firstOutputAt) {
   const timing = context.httpAttempts;
   if (!timing) return {};
-  const { at, sentAt, headersAt, bytes } = timing.last;
+  const { at, sentAt, headersAt, bytes, wireBytes } = timing.last;
   const span = (start, end) => Number.isFinite(start) && Number.isFinite(end) && end >= start ? end - start : null;
   // If an upstream returns early, or the runtime didn't emit bodySent, don't invent
   // an upload duration. dispatchToHeadersMs is still useful in that case.
@@ -13303,6 +13445,7 @@ function httpTiming(context, firstOutputAt) {
     previousAttemptsMs: span(timing.firstAt, at), sendMs: span(at, uploadEnd),
     waitHeadersMs: span(uploadEnd, headersAt), dispatchToHeadersMs: span(at, headersAt),
     headersToFirstOutputMs: span(headersAt, firstOutputAt),
+    ...(Number.isFinite(wireBytes) ? { wireBytes } : {}),
   } };
 }
 
@@ -15136,13 +15279,7 @@ export async function streamUpstream(upstream, response, history = null, respons
 // 單把 Key 的一次請求。上游回 401／403 時重讀這把 Key（可能剛在管理頁換過）；
 // 只有內容真的變了才重送，Key 本身無效時不會白白多打一次。
 async function fetchWithKeySlot(provider, slot, target, headers, body, signal, headerBuilder, usage) {
-  const send = (apiKey, builder = headerBuilder) => timedModelFetch(usage, target, {
-    method: "POST",
-    headers: builder(headers, apiKey, target),
-    body,
-    redirect: "manual",
-    signal,
-  });
+  const send = (apiKey, builder = headerBuilder) => sendCustomRequest(usage, target, builder(headers, apiKey, target), body, signal);
   let apiKey;
   try {
     apiKey = await getApiKey(provider, false, slot);
@@ -18662,6 +18799,7 @@ const server = http.createServer(async (request, response) => {
         classicSubagents: classicSubagentsEnabled(),
         quotaProtection: officialQuotaProtectionSummary(),
         privacyFilter: privacyFilterSummary(),
+        requestCompression: requestCompressionSummary(),
         stats,
       });
       return;
@@ -18765,6 +18903,7 @@ if (!process.env.CODEX_MODEL_ROUTER_IMPORT_ONLY) {
   historyTimer.unref();
 
   void enableUpstreamKeepAlive();
+  enableRequestCompression();
   server.listen(listenPort, listenHost, () => {
     process.stderr.write(`model-router-ready:${listenHost}:${listenPort}\n`);
   });
@@ -25783,6 +25922,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "回應標頭到首次輸出": "Response headers to first output",
 "HTTP 嘗試次數": "HTTP attempts",
 "最後一次請求大小": "Last request size",
+"zstd 壓縮後實際傳送": "Sent after zstd compression",
 "送出完成指本機傳輸層送完，不代表上游已讀完。連線、上傳與等標頭顯示最後一次嘗試；無法量測的階段顯示 —。": "Upload completion is measured by the local transport, not by the server. Connection, upload, and header timings are for the last attempt. Unavailable measurements show —.",
 "總耗時": "Total duration",
 "輸出 TPS": "Output TPS",
@@ -27380,6 +27520,7 @@ function firstOutputCell(entry) {
       [t("回應標頭到首次輸出"), formatRequestDuration(timing.headersToFirstOutputMs)],
       [t("HTTP 嘗試次數"), formatNumber(timing.attempts)],
       [t("最後一次請求大小"), Number.isFinite(timing.requestBytes) ? formatNumber(timing.requestBytes) + " B" : "—"],
+      ...(Number.isFinite(timing.wireBytes) ? [[t("zstd 壓縮後實際傳送"), formatNumber(timing.wireBytes) + " B"]] : []),
     ];
     openModal({ title, body: [
       h("dl", { class: "kv" }, rows.map(([label, text]) => [h("dt", { text: label }), h("dd", { class: "mono", text })])),
