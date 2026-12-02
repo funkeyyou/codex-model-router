@@ -176,7 +176,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.49.3";
+const INSTALLER_VERSION = "1.49.4";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -12829,31 +12829,42 @@ function stripBridgeArtifacts(body, { keepChatReasoning = false } = {}) {
   return result;
 }
 
-// HTTP 不接受 WS 的無 call_id 接續格式。跨任務訊息並非工具結果，
-// 保留成普通訊息；真正的工具結果只能以明確識別配對，不按順序猜 ID。
-function isDelegationBootstrap(item) {
-  if (item.type !== "function_call_output" ||
-      !["create_thread", "send_message_to_thread"].includes(item.name) ||
-      !["codex_app", "codex_tui"].includes(item.namespace) ||
-      typeof item.output !== "string") return false;
+// 這些項目是 Codex 宿主注入的上下文，使用 function_call_output 當作信封。
+function isDelegationBootstrap(item, text) {
+  if (!["create_thread", "send_message_to_thread"].includes(item.name) ||
+      !["codex_app", "codex_tui"].includes(item.namespace)) return false;
   // 僅辨識已知信封格式，input 是原始提示文字，不改寫或執行其中的標記。
   // 錨定整段並拒絕重複信封/欄位，不能靠包含某個字串就當成委派。
-  const envelope = /^\s*<codex_delegation>\s*<source_thread_id>([^<>]+)<\/source_thread_id>\s*<input>([\s\S]*)<\/input>\s*<\/codex_delegation>\s*$/.exec(item.output);
+  const envelope = /^\s*<codex_delegation>\s*<source_thread_id>([^<>]+)<\/source_thread_id>\s*<input>([\s\S]*)<\/input>\s*<\/codex_delegation>\s*$/.exec(text);
   return Boolean(envelope && envelope[1].trim() && envelope[2].trim() &&
     !/<\/?(?:codex_delegation|source_thread_id|input)(?:\s|>)/.test(envelope[2]));
 }
 
-// Codex 在使用者送出訊息時，會附上「旁邊開著哪個 Page」的快照，格式借用
-// function_call_output 但沒有對應的工具呼叫，也沒有 call_id。它是宿主附上的
-// 上下文，與工具配對無關；只認這組固定名稱與命名空間，轉成一般訊息。
+function isAutomationBootstrap(item, text) {
+  if (item.namespace !== "codex_app" || item.name !== "automation_update") return false;
+  return /^Automation:[^\S\r\n]*\S/.test(text) ||
+    /^<heartbeat>\s*<automation_id>[^<>\s]+<\/automation_id>\s*<instructions>[\s\S]+<\/instructions>\s*<\/heartbeat>$/.test(text);
+}
+
 const HOST_CONTEXT_SNAPSHOT_NAME = /^codex_apps_(?:open_page|selected_page_part_[1-9]\d{0,3}_of_[1-9]\d{0,3})$/;
 
-function isHostContextSnapshot(item) {
-  return item.type === "function_call_output" && item.namespace === "agent" &&
-    typeof item.name === "string" && (HOST_CONTEXT_SNAPSHOT_NAME.test(item.name) ||
-      (item.name === "browser_tabs" && typeof item.output === "string" &&
-        /^\s*<in-app-browser-context source="ambient-ui-state">[\s\S]*<\/in-app-browser-context>\s*$/.test(item.output))) &&
-    item.call_id == null && typeof item.output === "string" && item.output.trim().length > 0;
+function codexStandaloneOutputText(item, allowBootstrap) {
+  if (item.type !== "function_call_output" || (item.call_id != null && typeof item.call_id !== "string")) return null;
+  let text = item.output;
+  if (Array.isArray(text) && text.every((part) => part?.type === "input_text" && typeof part.text === "string")) {
+    text = text.map((part) => part.text).join("\n");
+  }
+  if (typeof text !== "string") return null;
+  const stripped = text.trim();
+  if (!stripped) return null;
+  if (item.namespace === "agent" && typeof item.name === "string" &&
+      (HOST_CONTEXT_SNAPSHOT_NAME.test(item.name) || (item.name === "browser_tabs" &&
+        /^<in-app-browser-context source="ambient-ui-state">[\s\S]*<\/in-app-browser-context>$/.test(stripped)))) {
+    return `[${item.name}]\n${text}`;
+  }
+  if (allowBootstrap && isDelegationBootstrap(item, text)) return text;
+  if (allowBootstrap && isAutomationBootstrap(item, stripped)) return `[${item.name}]\n${text}`;
+  return null;
 }
 
 // Names that come from plug-ins can contain arbitrary text. Preserve protocol
@@ -12862,7 +12873,7 @@ function diagnosticToolLabel(value) {
   if (typeof value !== "string" || !value.length) return null;
   if (HOST_CONTEXT_SNAPSHOT_NAME.test(value) ||
       ["agent", "functions", "codex_app", "codex_tui", "browser_tabs", "create_thread",
-        "send_message_to_thread", "exec_command", "apply_patch", "write_stdin"].includes(value)) return value;
+        "send_message_to_thread", "automation_update", "exec_command", "apply_patch", "write_stdin"].includes(value)) return value;
   return "hash:" + createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
 
@@ -12879,20 +12890,17 @@ export function normalizeHttpToolOutputs(body, historyRebuilt = false) {
   let changed = false;
   const input = body.input.map((item, index) => {
     if (!item || typeof item !== "object") return item;
-    if (["function_call", "custom_tool_call"].includes(item.type) && item.call_id) {
+    const hasCallId = typeof item.call_id === "string" && item.call_id.trim().length > 0;
+    if (STRICT_CALL_TYPES.has(item.type) && hasCallId) {
       pending.set(item.call_id, item);
       return item;
     }
-    if (!["function_call_output", "custom_tool_call_output"].includes(item.type)) return item;
-    if (typeof item.call_id === "string" && item.call_id.trim()) {
+    if (!STRICT_OUTPUT_TYPES.has(item.type)) return item;
+    if (hasCallId) {
       pending.delete(item.call_id);
       return item;
     }
     changed = true;
-    // 宿主快照不是工具結果，不參與配對；增量接續與重建的歷史都會帶到它。
-    if (isHostContextSnapshot(item)) {
-      return { type: "message", role: "user", content: [{ type: "input_text", text: `[${item.name}]\n${item.output}` }] };
-    }
     let matchCount = 0;
     if (pending.size) {
       const callType = item.type === "function_call_output" ? "function_call" : "custom_tool_call";
@@ -12906,21 +12914,21 @@ export function normalizeHttpToolOutputs(body, historyRebuilt = false) {
         return { ...output, call_id: matches[0].call_id };
       }
     }
-    // 有未完成工具、無法辨識的輸出或直接送來的增量接續均不能降格為 user。
-    // 已重建的歷史可以包含先前的委派信封，仍須保留以便重播與壓縮。
-    if (pending.size || body.previous_response_id ||
-        (item.call_id != null && typeof item.call_id !== "string") || !isDelegationBootstrap(item)) {
-      const error = new RouterRequestError(422, "tool_output_call_id_missing",
-        "工具結果缺少 call_id，且無法從歷史唯一確認對應的呼叫。請重新連線並重送完整對話；若仍失敗，請在新任務提供工作摘要。路由器未猜測配對或重新執行工具。",
-        "request");
-      error.toolOutput = {
-        index, type: item.type, namespace: diagnosticToolLabel(item.namespace), name: diagnosticToolLabel(item.name),
-        idState: diagnosticIdState(item.id), callIdState: diagnosticIdState(item.call_id),
-        pendingCount: pending.size, matchCount, historyRebuilt,
-      };
-      throw error;
+    // 先依項目 ID 配對，再將可辨識的宿主上下文轉成一般訊息。
+    const allowBootstrap = pending.size === 0 && !body.previous_response_id;
+    const text = matchCount === 0 ? codexStandaloneOutputText(item, allowBootstrap) : null;
+    if (text !== null) {
+      return { type: "message", role: "user", content: [{ type: "input_text", text }] };
     }
-    return { type: "message", role: "user", content: [{ type: "input_text", text: item.output }] };
+    const error = new RouterRequestError(422, "tool_output_call_id_missing",
+      "對話歷史中的工具結果缺少可確認的 call_id。請重新開啟原對話並重送。若仍失敗，可在新任務貼上工作摘要接續。",
+      "request");
+    error.toolOutput = {
+      index, type: item.type, namespace: diagnosticToolLabel(item.namespace), name: diagnosticToolLabel(item.name),
+      idState: diagnosticIdState(item.id), callIdState: diagnosticIdState(item.call_id),
+      pendingCount: pending.size, matchCount, historyRebuilt,
+    };
+    throw error;
   });
   return changed ? { ...body, input } : body;
 }
@@ -14423,6 +14431,7 @@ const CODEX_FATAL_ROUTER_CODES = new Set([
   "quota_mode_official_unavailable",
   "official_quota_protection",
   "unreadable_encrypted_agent_task",
+  "tool_output_call_id_missing",
 ]);
 export function codexFailureCode(code) {
   return CODEX_FATAL_ROUTER_CODES.has(code) ? "invalid_prompt" : code;
@@ -17304,6 +17313,7 @@ async function handleResponses(request, response, incomingUrl) {
   request.routerContext.model = body?.model;
   request.routerContext.route = typeof body?.model === "string" && body.model.startsWith("custom/")
     ? "custom" : "official";
+  request.routerContext.responsesStream = body.stream === true && /\/responses\/?$/.test(incomingUrl.pathname);
 
   const abortController = new AbortController();
   let finished = false;
@@ -18645,8 +18655,8 @@ function handleWebSocketUpgrade(request, socket, head) {
             route: typeof message?.model === "string" && message.model.startsWith("custom/") ? "custom" : "official",
           });
           const messageText = `${detail.message}（診斷 ID：${detail.requestId}）`;
-          const fatal = codexFailureCode(detail.code) !== detail.code;
-          if (!fatal) {
+          const clientCode = codexFailureCode(detail.code);
+          if (clientCode === detail.code) {
             sendWebSocketJson(socket, {
               type: "error",
               error: {
@@ -18658,7 +18668,7 @@ function handleWebSocketUpgrade(request, socket, head) {
           }
           // 網路層例外（fetch failed / terminated）同樣要送終止事件，
           // 否則 Codex 會停在「思考中」直到 idle timeout 才重試。
-          sendResponseFailed(socket, codexFailureCode(detail.code), messageText);
+          sendResponseFailed(socket, clientCode, messageText);
           if (detail.code === "router_history_unavailable") {
             stats.statefulFallbacks += 1;
             closeWebSocket(socket, 1011, "history unavailable");
@@ -18847,9 +18857,12 @@ const server = http.createServer(async (request, response) => {
       return;
     }
     const detail = recordRouterError(error, request.routerContext);
-    if (!response.headersSent && codexFailureCode(detail.code) !== detail.code &&
+    const clientCode = codexFailureCode(detail.code);
+    // Codex 串流會辨識這個終止事件；非串流 Responses 與 compact 仍使用 HTTP 錯誤。
+    const terminalResponse = detail.code !== "tool_output_call_id_missing" || request.routerContext.responsesStream;
+    if (!response.headersSent && terminalResponse && clientCode !== detail.code &&
         /\/responses(?:$|[/?])/.test(request.url || "")) {
-      const event = responseFailedEvent(codexFailureCode(detail.code), `${detail.message}（診斷 ID：${detail.requestId}）`);
+      const event = responseFailedEvent(clientCode, `${detail.message}（診斷 ID：${detail.requestId}）`);
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
       response.end("event: response.failed\ndata: " + JSON.stringify(event) + "\n\n");
     } else if (!response.headersSent) {

@@ -54,6 +54,29 @@ test("WebSocket 未配置的 custom 模型也送出 response.failed，不嘗試�
   await once(ws, "close");
 });
 
+test("WebSocket 無法配對工具結果時只送終止事件，診斷保留原始錯誤代碼", { timeout: 5000 }, async (t) => {
+  const model = "custom/gpt-test";
+  const { origin } = await serve(t, { routes: [{ pickerSlug: model, upstreamModel: "ark/gpt-test", efforts: [] }] });
+  const fetch = t.mock.method(globalThis, "fetch", () => assert.fail("無法配對的結果不能送往上游"));
+  const ws = new WebSocket(origin.replace("http:", "ws:") + "/v1/responses");
+  await once(ws, "open");
+  const next = once(ws, "message");
+  ws.send(JSON.stringify({ type: "response.create", model, input: [
+    { type: "function_call_output", output: "private-result" },
+  ] }));
+  const [message] = await next;
+  const event = JSON.parse(message.data);
+  const { stats } = await (await originalFetch(`${origin}/healthz`)).json();
+  assert.equal(event.type, "response.failed");
+  assert.equal(event.response.error.code, "invalid_prompt");
+  assert.equal(stats.lastError.code, "tool_output_call_id_missing");
+  assert.ok(event.response.error.message.includes(stats.lastError.requestId));
+  assert.doesNotMatch(JSON.stringify(event), /private-result/);
+  assert.equal(fetch.mock.callCount(), 0);
+  ws.close();
+  await once(ws, "close");
+});
+
 for (const [causeCode, status, expected] of [
   ["ENOTFOUND", 502, "upstream_dns_error"],
   ["EAI_AGAIN", 502, "upstream_dns_error"],

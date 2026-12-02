@@ -8,12 +8,16 @@ const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixtur
 const call = { type: "function_call", id: "fc_lookup", call_id: "call_lookup", name: "lookup", arguments: "{}" };
 const output = (extra = {}) => ({ type: "function_call_output", output: "result", ...extra });
 const route = { pickerSlug: "custom/gpt-test", upstreamModel: "ark/gpt-test", efforts: ["high"] };
+const alternateRoute = { pickerSlug: "custom/gpt-alternate", upstreamModel: "ark/gpt-alternate", efforts: ["high"] };
 const delegation = (text = "task update", extra = {}) => output({ name: "create_thread", namespace: "codex_app",
   output: `<codex_delegation>\n<source_thread_id>source-fixture</source_thread_id>\n<input>${text}</input>\n</codex_delegation>`, ...extra });
 const openPage = (extra = {}) => output({ id: "fco_open", name: "codex_apps_open_page", namespace: "agent",
   output: '{"page_id":null}', ...extra });
 const selectedPage = (extra = {}) => output({ id: "fco_selected", name: "codex_apps_selected_page_part_1_of_1",
   namespace: "agent", output: 'Companion Page snapshot part 1 of 1:\n{"page_id":null,"document_view":null}', ...extra });
+const automation = (extra = {}) => output({ name: "automation_update", namespace: "codex_app",
+  output: "Automation: Daily review\nAutomation ID: fixture", ...extra });
+const heartbeat = "<heartbeat>\n  <automation_id>fixture</automation_id>\n  <instructions>Review the results</instructions>\n</heartbeat>\n";
 
 test("Codex Page snapshots become context messages, including incremental continuation and pending tools", () => {
   const after = { role: "user", content: "hi" };
@@ -63,6 +67,41 @@ test("look-alike Page snapshots are still rejected", () => {
   }
   const paired = { input: [{ ...call, call_id: "call_page" }, openPage({ call_id: "call_page" })] };
   assert.strictEqual(router.normalizeHttpToolOutputs(paired), paired);
+});
+
+test("known standalone outputs accept missing, null and blank call IDs and structured text", () => {
+  const browser = output({ name: "browser_tabs", namespace: "agent",
+    output: '<in-app-browser-context source="ambient-ui-state">Fixture</in-app-browser-context>' });
+  const delegated = delegation();
+  const items = [openPage(), selectedPage(), browser, delegated, automation(), automation({ output: heartbeat })];
+  for (const callId of [undefined, null, "", " \t"]) {
+    for (const item of items) {
+      const text = item === delegated ? item.output : `[${item.name}]\n${item.output}`;
+      const structured = item.output.split("\n").map((line) => ({ type: "input_text", text: line }));
+      for (const outputValue of [item.output, structured]) {
+        const variant = { ...item, call_id: callId, output: outputValue };
+        const body = { input: [variant] };
+        const normalized = router.normalizeHttpToolOutputs(body);
+        assert.deepEqual(normalized.input, [{ type: "message", role: "user", content: [{ type: "input_text", text }] }]);
+        assert.strictEqual(router.normalizeHttpToolOutputs(normalized), normalized);
+        assert.strictEqual(body.input[0], variant);
+      }
+    }
+  }
+});
+
+test("automation bootstrap rejects look-alikes and does not consume active tools", () => {
+  for (const item of [automation({ namespace: "other" }), automation({ output: "ordinary tool result" }),
+    automation({ output: "<heartbeat>unstructured</heartbeat>" }), automation({ call_id: 123 }),
+    automation({ type: "custom_tool_call_output" }), automation({ output: [{ type: "input_image", image_url: "fixture" }] })]) {
+    assert.throws(() => router.normalizeHttpToolOutputs({ input: [item] }), { code: "tool_output_call_id_missing" });
+  }
+  assert.throws(() => router.normalizeHttpToolOutputs({ input: [call, automation()] }), {
+    code: "tool_output_call_id_missing",
+  });
+  const paired = { input: [call, automation({ call_id: call.call_id })] };
+  assert.strictEqual(router.normalizeHttpToolOutputs(paired), paired);
+  assert.equal(router.normalizeHttpToolOutputs({ input: [call, openPage({ id: call.id })] }).input[1].call_id, call.call_id);
 });
 
 test("recognized delegation preserves the entire envelope, input order and caller data", () => {
@@ -145,8 +184,8 @@ test("ambiguous tool results report only matching metadata", () => {
 });
 
 for (const model of ["official-test", route.pickerSlug]) {
-  test(`${model}: WebSocket to HTTP continuation, retries and compaction preserve the repaired history`, async (t) => {
-    const instance = await loadRouterWith({ routes: [route], upstreamWebSocket: false });
+  test(`${model}: continuation, model switches and compaction preserve the repaired history`, async (t) => {
+    const instance = await loadRouterWith({ routes: [route, alternateRoute], upstreamWebSocket: false });
     instance.markAuthValidated(headers);
     const previousKey = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
     process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture-key";
@@ -184,16 +223,22 @@ for (const model of ["official-test", route.pickerSlug]) {
     };
     await turn({ model, input: [{ role: "user", content: "lookup" }] });
     const next = { model, previous_response_id: "resp_1", input: [
-      output({ id: call.id }), delegation(), openPage(), selectedPage(),
+      output({ id: call.id }), delegation(), openPage({ call_id: "" }), selectedPage(), automation(),
     ] };
     await turn(next);
     await turn(next);
     assert.deepEqual(sent[1].input, sent[2].input);
+    if (model === route.pickerSlug) {
+      await turn({ ...next, model: alternateRoute.pickerSlug });
+      assert.equal(sent[3].model, alternateRoute.upstreamModel);
+      assert.deepEqual(sent[3].input, sent[1].input);
+    }
     assert.equal(sent[1].previous_response_id, undefined);
     assert.equal(sent[1].input[2].call_id, call.call_id);
     assert.equal(sent[1].input[3].content[0].text, delegation().output);
     assert.match(sent[1].input[4].content[0].text, /^\[codex_apps_open_page\]\n/);
     assert.match(sent[1].input[5].content[0].text, /^\[codex_apps_selected_page_part_1_of_1\]\n/);
+    assert.equal(sent[1].input[6].content[0].text, `[automation_update]\n${automation().output}`);
     const response = await originalFetch(`http://127.0.0.1:${port}/v1/responses/compact`, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ model, input: [delegation("summary")] }),
@@ -217,6 +262,29 @@ for (const model of ["official-test", route.pickerSlug]) {
     assert.deepEqual(entry.toolOutput, { index: 0, type: "function_call_output", name: "create_thread",
       namespace: null, idState: "missing", callIdState: "missing", pendingCount: 0, matchCount: 0, historyRebuilt: false });
     assert.doesNotMatch(JSON.stringify(record), /private-invalid-content/);
+    const unpaired = [output({ output: "private-invalid-content" })];
+    const streamed = await originalFetch(`http://127.0.0.1:${port}/v1/responses`, {
+      method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ model, stream: true, input: unpaired }),
+    });
+    assert.equal(streamed.status, 200);
+    assert.match(streamed.headers.get("content-type"), /^text\/event-stream/);
+    const sse = await streamed.text();
+    const failed = JSON.parse(sse.split("\n").find((line) => line.startsWith("data: ")).slice(6));
+    assert.equal(failed.type, "response.failed");
+    assert.equal(failed.response.error.code, "invalid_prompt");
+    const [latest] = installer.parseRouterLog("model-router-error:" + JSON.stringify(
+      (await (await originalFetch(`http://127.0.0.1:${port}/healthz`)).json()).stats.lastError,
+    ));
+    assert.equal(latest.code, "tool_output_call_id_missing");
+    assert.ok(failed.response.error.message.includes(latest.requestId));
+    assert.doesNotMatch(sse, /private-invalid-content/);
+    const failedCompact = await originalFetch(`http://127.0.0.1:${port}/v1/responses/compact`, {
+      method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ model, stream: true, input: unpaired }),
+    });
+    assert.equal(failedCompact.status, 422);
+    assert.equal((await failedCompact.json()).error.code, "tool_output_call_id_missing");
     assert.equal(sent.length, count);
   });
 }
