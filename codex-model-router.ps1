@@ -176,7 +176,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.49.4";
+const INSTALLER_VERSION = "1.49.5";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -23579,6 +23579,7 @@ class CliExecutionError extends Error {
 const contextBudgetError = message => /^(?:generating and executing: )?serializing trajectory: (?:no messages fit within the context token budget|maxMessageTokens must be positive, got -?\d+)$/.test(message);
 
 function providerFailureKind(message) {
+  if (/\bLOCATION_NOT_ELIGIBLE\b|\bUser location is not supported for the API use\b|\bYour location is not eligible for this service at this time\b/i.test(message)) return "location_not_supported";
   if (/\bRESOURCE_EXHAUSTED\b|\b(?:HTTP|code)\s+429\b|\b(?:quota|rate limit)\b[^\r\n]{0,40}\b(?:reached|exhausted|exceeded)\b|\b(?:reached|exhausted|exceeded)\b[^\r\n]{0,40}\b(?:quota|rate limit)\b/i.test(message)) return "rate_limited";
   if (/\bUNAUTHENTICATED\b|\b(?:HTTP|code)\s+401\b/i.test(message)) return "auth_required";
   if (/\bPERMISSION_DENIED\b|\b(?:HTTP|code)\s+403\b/i.test(message)) return "permission_denied";
@@ -23927,6 +23928,7 @@ export function antigravityFailureKind(error, { stage, abortReason, closeReason 
 
 const turnFailureMessages = {
   context_length_exceeded: "Antigravity CLI could not fit this conversation, tools and images within the model's context token budget. Compact or shorten the conversation, or start a new task with a brief summary. Retrying the same request will not help.",
+  location_not_supported: "Google Antigravity rejected the request for the detected location. If you are using a VPN or proxy, turn it off and try again. If the error persists, check your Google Account region.",
   cli_execution_error: "Antigravity CLI reported an executor failure before a valid reply. No tool calls from this turn were forwarded.",
   turn_timeout: "Antigravity CLI did not finish within 5 minutes. Try a shorter request or a lower reasoning effort.",
   local_tool_attempt: "Antigravity CLI tried to use its own tools, so the turn was stopped. Retry; if it repeats, start a new task.",
@@ -24322,8 +24324,10 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
           elapsedMs: Date.now() - startedAt, responseChars: raw.length, emittedChars: sent.length, reasoningChunks, formatRetries });
         if (!signal?.aborted) {
           const code = kind === "rate_limited" ? "rate_limit_exceeded" : kind;
+          // Use Codex's terminal request-error type for a location rejection.
+          const type = kind === "location_not_supported" ? "invalid_prompt" : undefined;
           const message = turnFailureMessages[kind] || "Antigravity CLI turn failed. Check the router log for its failure stage.";
-          try { send({ error: { code, message } }); controller.close(); } catch { /* canceled */ }
+          try { send({ error: { code, type, message } }); controller.close(); } catch { /* canceled */ }
         } else { try { controller.error(Error("Request aborted")); } catch { /* canceled */ } }
       }).finally(() => {
         clearTimeout(timeout);

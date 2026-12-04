@@ -22,6 +22,7 @@ const contextFailure = "\n⚠ agent executor error: generating and executing: se
 const zeroBudgetFailure = "\n⚠ agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0\n";
 const executorFailure = "\n⚠ agent executor error: unknown failure PRIVATE_FIXTURE\n";
 const quotaFailure = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h15m28s.\n";
+const locationFailure = "\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n";
 const progress = "[P]\n先檢查相關檔案，再依結果繼續。\n\n";
 const prefacedTool = progress + validTool;
 // Observed on Windows: PowerShell paths and regular expressions with single backslashes.
@@ -161,13 +162,14 @@ test("format corrections name the defect without echoing the rejected reply", ()
   assert.match(formatCorrection("extra_response_content", null, repeated, {}), /more content after the JSON object/);
 });
 
-test("Antigravity CLI executor error banners distinguish context budget failures from JSON", () => {
+test("Antigravity CLI warnings distinguish provider failures from JSON", () => {
   assert.equal(contextFailure.length, 123, "matches the observed failed turn length");
   assert.equal(zeroBudgetFailure.length, 116, "matches the isolated real CLI capacity probe");
   for (const [raw, code] of [
     [contextFailure, "context_length_exceeded"], [zeroBudgetFailure, "context_length_exceeded"],
     [contextFailure.replace("⚠", "⚠️"), "context_length_exceeded"],
     [executorFailure, "cli_execution_error"],
+    [locationFailure, "location_not_supported"],
   ]) {
     assert.equal(envelopeText(raw), "", "CLI errors are not answer text");
     assert.throws(() => parseAntigravityEnvelope(raw), error => {
@@ -181,6 +183,9 @@ test("Antigravity CLI executor error banners distinguish context budget failures
   rejectsAs(valid.slice(0, -1), "invalid_response_json");
   rejectsAs(contextFailure + validTool, "invalid_response_json");
   rejectsAs("Quoted warning: " + contextFailure, "invalid_response_json");
+  rejectsAs("\n⚠ FAILED_PRECONDITION (code 400): Unrelated failure.\n", "invalid_response_json");
+  const quotedWarning = { text: locationFailure, calls: [] };
+  assert.deepEqual(parseAntigravityEnvelope(JSON.stringify(quotedWarning)), { reply: quotedWarning, recovered: false });
 });
 
 // Run the *embedded* router and a fixture ACP process, including on Windows (no shebang or
@@ -212,6 +217,7 @@ test("Antigravity ACP recovery and error codes reach Codex Responses events, log
     calls_first_repeated: JSON.stringify({ calls: [], text: "done" }) + validTool,
     quota: quotaFailure, quota_progress: progress + quotaFailure,
     quota_executor: "\n⚠ agent executor error: RESOURCE_EXHAUSTED (code 429): PRIVATE_FIXTURE\n",
+    location: locationFailure,
     escape: escapeTool, escape_fixed: escapeFixed, prose: proseOnly, prose_fixed: proseFixed, extra_brace: extraBrace };
   await writeFile(join(workspace, "acp"), `
 const replies = ${JSON.stringify(replies)};
@@ -354,6 +360,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     ["FIXTURE_REPLY_executor", "cli_execution_error"],
     ["FIXTURE_REPLY_quota", "rate_limit_exceeded"], ["FIXTURE_REPLY_quota_progress", "rate_limit_exceeded"],
     ["FIXTURE_REPLY_quota_executor", "rate_limit_exceeded"],
+    ["FIXTURE_REPLY_location", "invalid_prompt"],
     ["FIXTURE_REPLY_prefaced_bad", "invalid_response_json"], ["FIXTURE_REPLY_prefaced_foreign", "invalid_response_format"],
     ["FIXTURE_REPLY_prefaced", "invalid_response_format", { tool_choice: "none" }],
     ["FIXTURE_REPLY_calls_first_repeated", "extra_response_content"],
@@ -375,13 +382,14 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   assert.equal(diagnostic.match(/format-retry /g).length, 2 + rejected.filter(([, code]) => correctable.has(code)).length);
   assert.match(diagnostic, /turn-failed [^\n]*"kind":"invalid_tool_call_json"[^\n]*"formatRetries":1/);
   assert.match(diagnostic, /turn-failed [^\n]*"kind":"rate_limited"[^\n]*"formatRetries":0/);
+  assert.match(diagnostic, /turn-failed [^\n]*"kind":"location_not_supported"[^\n]*"formatRetries":0/);
   const expected = rejected.map(([, code]) => code);
   const recentErrors = installer.parseRouterLog(diagnostic).filter(row => row.kind === "error");
   assert.deepEqual(recentErrors.map(row => row.code).sort(), expected.toSorted());
   const usage = (await readFile(join(dir, "usage.jsonl"), "utf8")).trim().split(/\r?\n/).map(JSON.parse);
   assert.deepEqual(usage.filter(row => row.status === "failed").map(row => row.error), expected);
 
-  await t.test("real Codex stops after an Antigravity context budget error instead of retrying", { skip: !codexBin }, async () => {
+  await t.test("real Codex stops after an Antigravity context or location rejection", { skip: !codexBin }, async () => {
     speedUpTurnTimeout = false;
     const home = join(root, "codex-home");
     await mkdir(home);
@@ -403,21 +411,24 @@ plugins = false
       "https://api.openai.com/auth": { chatgpt_account_id: "fixture", chatgpt_plan_type: "plus", chatgpt_user_id: "fixture" } })).toString("base64url") + ".fake";
     await writeFile(join(home, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", last_refresh: new Date().toISOString(),
       tokens: { access_token: jwt, id_token: jwt, refresh_token: "fake", account_id: "fixture" } }));
-    const child = spawn(codexBin, ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "FIXTURE_REPLY_context"],
-      { cwd: home, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"], signal: AbortSignal.timeout(25000) });
-    let output = "", spawnError = null;
-    child.on("error", error => { spawnError = error; });
-    child.stdout.setEncoding("utf8").on("data", data => { output += data; });
-    const exit = await new Promise(resolve => child.once("close", resolve));
-    assert.equal(spawnError, null);
-    assert.equal(exit, 1);
-    const events = output.split(/\r?\n/).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
-    assert.ok(events.some(event => event.type === "turn.failed"));
-    assert.doesNotMatch(output, /Reconnecting|invalid JSON reply/);
+    for (const fixture of ["FIXTURE_REPLY_context", "FIXTURE_REPLY_location"]) {
+      const child = spawn(codexBin, ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", fixture],
+        { cwd: home, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"], signal: AbortSignal.timeout(25000) });
+      let output = "", spawnError = null;
+      child.on("error", error => { spawnError = error; });
+      child.stdout.setEncoding("utf8").on("data", data => { output += data; });
+      const exit = await new Promise(resolve => child.once("close", resolve));
+      assert.equal(spawnError, null);
+      assert.equal(exit, 1);
+      const events = output.split(/\r?\n/).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+      assert.ok(events.some(event => event.type === "turn.failed"));
+      assert.doesNotMatch(output, /Reconnecting|invalid JSON reply|stream disconnected/);
+      if (fixture === "FIXTURE_REPLY_location") assert.match(output, /If you are using a VPN or proxy, turn it off and try again/);
+    }
     const current = (await readFile(join(dir, "usage.jsonl"), "utf8")).trim().split(/\r?\n/).map(JSON.parse);
     const additional = current.slice(usage.length);
-    assert.equal(additional.length, 1, "no identical or generic-error retries");
-    assert.equal(additional[0].error, "context_length_exceeded");
+    assert.deepEqual(additional.map(row => row.error), ["context_length_exceeded", "invalid_prompt"],
+      "each request reaches the router exactly once");
   });
 
   const message = (role, text) => ({ type: "message", role,

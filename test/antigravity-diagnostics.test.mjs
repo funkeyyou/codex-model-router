@@ -13,6 +13,7 @@ test("Antigravity failure classifications distinguish timeout, process exit, ACP
     [Error("RESOURCE_EXHAUSTED (code 429)"), { stage: "prompt" }, "rate_limited"],
     [Error("UNAUTHENTICATED (code 401)"), { stage: "prompt" }, "auth_required"],
     [Error("PERMISSION_DENIED (code 403)"), { stage: "prompt" }, "permission_denied"],
+    [Error("PERMISSION_DENIED (code 403): LOCATION_NOT_ELIGIBLE"), { stage: "prompt" }, "location_not_supported"],
     [Error("blocked by policy"), { stage: "prompt" }, "policy_rejected"],
     [Error("generating and executing: serializing trajectory: no messages fit within the context token budget"), { stage: "prompt" }, "context_length_exceeded"],
     [Error("generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"), { stage: "prompt" }, "context_length_exceeded"],

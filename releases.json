@@ -1,6 +1,13 @@
 {
-  "latest": "1.49.4",
+  "latest": "1.49.5",
   "releases": [
+    {
+      "version": "1.49.5",
+      "date": "2026-12-04",
+      "changes": [
+        "修正 Antigravity CLI 將地區限制誤報為 JSON 錯誤的問題。Google 拒絕偵測到的地區時，提示會建議先關閉 VPN 或代理再試。若問題持續，可核對 Google 帳戶地區。Codex 收到地區拒絕後會結束該輪，避免反覆重連。"
+      ]
+    },
     {
       "version": "1.49.4",
       "date": "2026-12-03",
