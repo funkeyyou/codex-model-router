@@ -1,6 +1,13 @@
 {
-  "latest": "1.49.7",
+  "latest": "1.49.8",
   "releases": [
+    {
+      "version": "1.49.8",
+      "date": "2026-12-05",
+      "changes": [
+        "修正 1.49.7 開啟「跨供應商子 Agent 設定」後，開啟前建立的舊對話中 GPT 主 Agent 的請求被上游以 HTTP 400 拒絕（Function collaboration.followup_task is reserved for use by this model and must match the configured schema）。OpenAI 要求這組保留的多代理工具定義必須完全一致，1.49.7 移除其中的加密標註因此被拒；現在改回原樣轉送。舊對話派給其他供應商子 Agent 的任務仍會被加密，請改在開啟設定後新開的對話中使用。"
+      ]
+    },
     {
       "version": "1.49.7",
       "date": "2026-12-05",

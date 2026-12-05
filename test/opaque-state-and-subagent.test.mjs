@@ -145,42 +145,9 @@ test("經典子 Agent 標記寫入 /models 與 apiKeyCatalog，並正確偵測 c
   assert.equal(installer.codexConfigForcesMultiAgentV2("[features]\nmulti_agent = true\n"), false);
 });
 
-// Codex 新版多代理工具的格式：message 參數帶 "encrypted": true，OpenAI 依此加密主 Agent 寫的任務。
-const ENCRYPTED_MESSAGE = /"description":"Initial plain-text task for the new agent\.","encrypted":true/;
-const spawnTool = () => ({
-  type: "function", name: "spawn_agent", strict: false,
-  parameters: { type: "object", additionalProperties: false, required: ["task_name", "message"], properties: {
-    task_name: { type: "string" },
-    message: { type: "string", description: "Initial plain-text task for the new agent.", encrypted: true },
-    options: { type: "object", default: { encrypted: true }, properties: { encrypted: { type: "boolean" } } },
-  } },
-});
-
-test("經典工具模式移除多代理工具的加密標註（頂層、additional_tools 與 namespace），其餘工具定義不動", () => {
-  const shell = { type: "function", name: "exec_command", parameters: { type: "object", properties: { cmd: { type: "string" } } } };
-  const body = { model: "custom/relay-gpt", tools: [spawnTool(), shell], input: [
-    { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
-    { type: "additional_tools", tools: [{ type: "namespace", name: "agents", tools: [spawnTool()] }] },
-  ] };
-  const before = structuredClone(body);
-  const next = router.plaintextAgentTaskTools(body);
-  assert.match(JSON.stringify(body), ENCRYPTED_MESSAGE);
-  assert.doesNotMatch(JSON.stringify(next), ENCRYPTED_MESSAGE);
-  const message = next.tools[0].parameters.properties.message;
-  assert.deepEqual(message, { type: "string", description: "Initial plain-text task for the new agent." });
-  assert.deepEqual(next.input[1].tools[0].tools[0].parameters.properties.message, message);
-  // 名為 encrypted 的屬性與預設值是資料，不是標註。
-  const options = before.tools[0].parameters.properties.options;
-  next.tools[0].parameters.properties.options.default.encrypted = true;
-  assert.deepEqual(next.tools[0].parameters.properties.options, options);
-  assert.equal(next.tools[1], body.tools[1]);
-  assert.equal(next.input[0], body.input[0]);
-  assert.deepEqual(body, before, "不就地改動請求");
-  const plain = { tools: [shell], input: [{ type: "additional_tools", tools: [shell] }] };
-  assert.equal(router.plaintextAgentTaskTools(plain), plain);
-});
-
-test("端到端：開啟經典工具時，送往第三方 Responses 的派工工具不再要求加密；關閉時原樣轉送", async (t) => {
+// OpenAI 保留 collaboration 多代理工具：定義必須與設定的 schema 完全一致，移除 "encrypted": true
+// 會被拒（Function collaboration.followup_task is reserved ... must match the configured schema）。
+test("端到端：開啟經典工具時，保留的多代理工具定義仍原樣送往第三方 Responses", async (t) => {
   const previousKey = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
   process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture-key";
   t.after(() => {
@@ -191,6 +158,16 @@ test("端到端：開啟經典工具時，送往第三方 Responses 的派工工
     pickerSlug: "custom/relay-gpt", upstreamModel: "gpt-relay", displayName: "relay/gpt-relay",
     providerHost: "gateway.example", efforts: ["low", "high"], stripReasoning: false, contextWindow: null,
   };
+  const collaboration = { type: "namespace", name: "collaboration", tools: [{
+    type: "function", name: "followup_task", strict: false,
+    parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: {
+      target: { type: "string" }, message: { type: "string", description: "Task for the agent.", encrypted: true },
+    } },
+  }] };
+  const instance = await loadRouterWith({ upstreamWebSocket: false, classicSubagents: true, routes: [route] });
+  instance.routerServer.listen(0, "127.0.0.1");
+  await once(instance.routerServer, "listening");
+  t.after(() => new Promise((resolve) => instance.routerServer.close(resolve)));
   const originalFetch = globalThis.fetch;
   const bodies = [];
   t.mock.method(globalThis, "fetch", async (url, options = {}) => {
@@ -200,23 +177,15 @@ test("端到端：開啟經典工具時，送往第三方 Responses 的派工工
       status: 200, headers: { "content-type": "text/event-stream" },
     });
   });
-  for (const classicSubagents of [true, false]) {
-    const instance = await loadRouterWith({ upstreamWebSocket: false, classicSubagents, routes: [route] });
-    instance.routerServer.listen(0, "127.0.0.1");
-    await once(instance.routerServer, "listening");
-    t.after(() => new Promise((resolve) => instance.routerServer.close(resolve)));
-    const res = await originalFetch(`http://127.0.0.1:${instance.routerServer.address().port}/v1/responses`, {
-      method: "POST",
-      headers: { authorization: "Bearer fixture", "chatgpt-account-id": "acc", "content-type": "application/json" },
-      body: JSON.stringify({ model: route.pickerSlug, stream: true, input: [
-        { type: "additional_tools", tools: [{ type: "namespace", name: "agents", tools: [spawnTool()] }] },
-        { type: "message", role: "user", content: [{ type: "input_text", text: "delegate" }] },
-      ] }),
-    });
-    assert.equal(res.status, 200);
-    await res.text();
-    const forwarded = JSON.stringify(bodies.at(-1));
-    assert.match(forwarded, /Initial plain-text task for the new agent/);
-    assert.equal(ENCRYPTED_MESSAGE.test(forwarded), !classicSubagents);
-  }
+  const res = await originalFetch(`http://127.0.0.1:${instance.routerServer.address().port}/v1/responses`, {
+    method: "POST",
+    headers: { authorization: "Bearer fixture", "chatgpt-account-id": "acc", "content-type": "application/json" },
+    body: JSON.stringify({ model: route.pickerSlug, stream: true, input: [
+      { type: "additional_tools", tools: [collaboration] },
+      { type: "message", role: "user", content: [{ type: "input_text", text: "delegate" }] },
+    ] }),
+  });
+  assert.equal(res.status, 200);
+  await res.text();
+  assert.match(JSON.stringify(bodies.at(-1)), /"description":"Task for the agent\.","encrypted":true/);
 });
