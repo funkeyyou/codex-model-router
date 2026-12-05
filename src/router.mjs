@@ -1210,6 +1210,7 @@ const stats = {
   comboNativeSubagents: 0,
   comboSpawnRewrites: 0,
   agentPlaintextPayloads: 0,
+  agentTaskToolsUnencrypted: 0,
   customInstructionSyncs: 0,
   customToolSearchSyncs: 0,
   switchToolDefinitionsPruned: 0,
@@ -3581,6 +3582,53 @@ export function plaintextAgentPayloads(body) {
   return changed ? { ...body, input } : body;
 }
 
+// Codex 在對話建立時就固定多代理工具版本。開啟經典工具前建立的對話仍用新版工具，
+// spawn_agent 等工具的 message 參數帶 "encrypted": true，OpenAI 因此把主 Agent 寫的任務加密，
+// 其他供應商的子 Agent 讀不到。開啟經典工具時移除這個標註，主 Agent 改以明文派工；
+// Codex 把明文放進加密欄位後，再由 plaintextAgentPayloads 與各轉譯層轉回文字。
+const SCHEMA_NAME_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions"]);
+const SCHEMA_DATA_KEYS = new Set(["enum", "const", "default", "examples"]);
+
+function withoutEncryptedMarks(schema) {
+  if (Array.isArray(schema)) return schema.map(withoutEncryptedMarks);
+  if (!schema || typeof schema !== "object") return schema;
+  const out = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "encrypted" && value === true) continue;
+    if (SCHEMA_DATA_KEYS.has(key)) out[key] = value;
+    else if (SCHEMA_NAME_MAPS.has(key) && value && typeof value === "object" && !Array.isArray(value)) {
+      out[key] = Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, withoutEncryptedMarks(sub)]));
+    } else out[key] = withoutEncryptedMarks(value);
+  }
+  return out;
+}
+
+const hasEncryptedMarks = (tools) => Array.isArray(tools) && JSON.stringify(tools).includes('"encrypted":true');
+
+function toolsWithoutEncryptedMarks(tools) {
+  return tools.map((tool) => {
+    if (!hasEncryptedMarks([tool])) return tool;
+    if (tool.type === "namespace" && Array.isArray(tool.tools)) return { ...tool, tools: toolsWithoutEncryptedMarks(tool.tools) };
+    return tool.parameters ? { ...tool, parameters: withoutEncryptedMarks(tool.parameters) } : tool;
+  });
+}
+
+export function plaintextAgentTaskTools(body) {
+  const input = Array.isArray(body?.input) ? body.input : [];
+  const topMarked = hasEncryptedMarks(body?.tools);
+  const inputMarked = input.some((item) => item?.type === "additional_tools" && hasEncryptedMarks(item.tools));
+  if (!topMarked && !inputMarked) return body;
+  stats.agentTaskToolsUnencrypted += 1;
+  const next = { ...body };
+  if (topMarked) next.tools = toolsWithoutEncryptedMarks(body.tools);
+  if (inputMarked) {
+    next.input = input.map((item) => (item?.type === "additional_tools" && hasEncryptedMarks(item.tools)
+      ? { ...item, tools: toolsWithoutEncryptedMarks(item.tools) }
+      : item));
+  }
+  return next;
+}
+
 // --- 換模型時清掉舊工具定義 -------------------------------------------------------
 //
 // Codex 換模型時會把工具清單（additional_tools）整份再送一次，並用開發者訊息宣告哪些舊工具
@@ -4980,6 +5028,7 @@ export async function fetchModelUpstream(
     }
   }
   effectiveBody = plaintextAgentPayloads(effectiveBody);
+  if (classicSubagentsEnabled()) effectiveBody = plaintextAgentTaskTools(effectiveBody);
   if (route?.transport === "combo") {
     meta.history = prepareHistory(historyKey, effectiveBody.input, body?.previous_response_id) || { disabled: true };
     meta.history.recoveryIds = historyRecoveryCandidates(body, requestHeaders);
@@ -6502,6 +6551,8 @@ async function tryUpstreamWebSocketTurn(
     }
     const sanitized = normalizeToolCallIds(stripRouterImageArtifacts(stripBridgeArtifacts({ input: outgoing.input })));
     outgoing.input = sanitized.input;
+    outgoing = plaintextAgentPayloads(outgoing);
+    if (classicSubagentsEnabled()) outgoing = plaintextAgentTaskTools(outgoing);
     outgoing.type = "response.create";
     return outgoing;
   };
