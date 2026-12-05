@@ -253,6 +253,23 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     return result({stopReason: "end_turn", usage: {outputTokens: 5}});
   }
   if (input.includes("FIXTURE_LOCAL")) return update({sessionUpdate: "tool_call"});
+  const timing = /FIXTURE_TIMING_(active|deadline|stall)/.exec(input)?.[1];
+  if (timing) {
+    const timer = setInterval(() => {
+      const step = ++ticks;
+      if (step <= 5 || timing === "deadline") {
+        update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "checking fixture"}});
+      } else {
+        chunk(step === 6 ? '{"text":"Long reply' : step < 10 ? "." : '","calls":[]}');
+      }
+      if (timing === "stall" || (timing === "active" && step === 10)) {
+        clearInterval(timer);
+        if (timing === "active") result({stopReason: "end_turn"});
+      }
+    }, 100);
+    let ticks = 0;
+    return;
+  }
   if (input.includes("FIXTURE_TIMEOUT")) return;
   if (input.includes("FIXTURE_RATE")) return send({id, error: {code: -32603, message: "HTTP 429 PRIVATE_FIXTURE"}});
   // A format correction answers the previous fixture: with its "_fixed" reply when one exists (the
@@ -288,8 +305,12 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     return new Response("missing client_version", { status: 400 });
   });
   const timer = globalThis.setTimeout;
-  let speedUpTurnTimeout = false;
-  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => timer(fn, speedUpTurnTimeout && ms === 300000 ? 100 : ms, ...args));
+  let turnTiming;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (turnTiming && ms === 600_000) ms = turnTiming.idle;
+    if (turnTiming && ms === 1_800_000) ms = turnTiming.deadline;
+    return timer(fn, ms, ...args);
+  });
   server = router.routerServer;
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -367,13 +388,14 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     ["FIXTURE_TIMEOUT", "turn_timeout"],
   ];
   for (const [input, code, extra] of rejected) {
-    speedUpTurnTimeout = code === "turn_timeout";
+    turnTiming = code === "turn_timeout" ? { idle: 150, deadline: 2000 } : undefined;
     const events = await ask(input, extra);
     assert.equal(events.at(-1).type, "response.failed");
     assert.equal(events.at(-1).response.error.code, code);
     assert.doesNotMatch(JSON.stringify(events.at(-1)), /PRIVATE_FIXTURE/);
     assert.ok(events.every(event => !event.type.includes("function_call") && event.item?.type !== "function_call"));
   }
+  turnTiming = undefined;
   const diagnostic = stderr.join("");
   assert.doesNotMatch(diagnostic, /PRIVATE_FIXTURE|範例：|checking fixture|先檢查相關檔案|先檢查設定|\.codex/);
   assert.match(diagnostic, /"kind":"rate_limited"[^\n]*"responseShape":"warning_line"/);
@@ -390,7 +412,6 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   assert.deepEqual(usage.filter(row => row.status === "failed").map(row => row.error), expected);
 
   await t.test("real Codex stops after an Antigravity context or location rejection", { skip: !codexBin }, async () => {
-    speedUpTurnTimeout = false;
     const home = join(root, "codex-home");
     await mkdir(home);
     const env = { ...process.env, CODEX_HOME: home };
@@ -429,6 +450,27 @@ plugins = false
     const additional = current.slice(usage.length);
     assert.deepEqual(additional.map(row => row.error), ["context_length_exceeded", "invalid_prompt"],
       "each request reaches the router exactly once");
+  });
+
+  await t.test("ACP text and reasoning extend the idle timeout within the turn deadline", async () => {
+    try {
+      turnTiming = { idle: 400, deadline: 2000 };
+      const active = await ask("FIXTURE_TIMING_active");
+      assert.equal(active.at(-1).type, "response.completed");
+      assert.ok(active.some(event => event.type === "response.reasoning_summary_text.delta"));
+      const stalled = await ask("FIXTURE_TIMING_stall");
+      assert.ok(stalled.some(event => event.type === "response.reasoning_summary_text.delta"));
+      assert.equal(stalled.at(-1).response.error.code, "turn_timeout");
+      assert.match(stalled.at(-1).response.error.message, /no reasoning or response text for 10 minutes/);
+      turnTiming = { idle: 400, deadline: 800 };
+      const deadline = await ask("FIXTURE_TIMING_deadline");
+      assert.ok(deadline.some(event => event.type === "response.reasoning_summary_text.delta"));
+      assert.equal(deadline.at(-1).response.error.code, "turn_timeout");
+      assert.match(deadline.at(-1).response.error.message, /30-minute turn limit/);
+      assert.match(stderr.join(""), /"kind":"turn_timeout"[^\n]*"timeout":"deadline"/);
+    } finally {
+      turnTiming = undefined;
+    }
   });
 
   const message = (role, text) => ({ type: "message", role,

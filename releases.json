@@ -1,6 +1,13 @@
 {
-  "latest": "1.49.5",
+  "latest": "1.49.6",
   "releases": [
+    {
+      "version": "1.49.6",
+      "date": "2026-12-05",
+      "changes": [
+        "修正 Antigravity CLI（例如 Gemini 4 Neon）長回合在 5 分鐘被切斷、出現「stream disconnected before completion」的問題。原本不論模型是否仍在輸出，從請求開始滿 5 分鐘就會中止；現在只要持續送出思考或回覆內容就會重新計時，連續 10 分鐘沒有任何輸出才判定逾時，單次回合最長 30 分鐘。逾時訊息會分別說明是閒置逾時或達到總時限。"
+      ]
+    },
     {
       "version": "1.49.5",
       "date": "2026-12-04",

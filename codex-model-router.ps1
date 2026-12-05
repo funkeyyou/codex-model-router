@@ -176,7 +176,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.49.5";
+const INSTALLER_VERSION = "1.49.6";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -23902,7 +23902,7 @@ function responseShape(raw) {
 // Only fixed categories reach router.err.log. ACP errors can echo request content, so never
 // record an exception message, response text, tool arguments, or a raw stop reason here.
 export function antigravityFailureKind(error, { stage, abortReason, closeReason } = {}) {
-  if (abortReason === "timeout") return "turn_timeout";
+  if (abortReason === "timeout" || abortReason === "deadline") return "turn_timeout";
   if (abortReason === "local_tool") return "local_tool_attempt";
   if (abortReason === "cancelled") return "request_cancelled";
   if (abortReason === "response_limit") return "response_too_large";
@@ -23930,7 +23930,7 @@ const turnFailureMessages = {
   context_length_exceeded: "Antigravity CLI could not fit this conversation, tools and images within the model's context token budget. Compact or shorten the conversation, or start a new task with a brief summary. Retrying the same request will not help.",
   location_not_supported: "Google Antigravity rejected the request for the detected location. If you are using a VPN or proxy, turn it off and try again. If the error persists, check your Google Account region.",
   cli_execution_error: "Antigravity CLI reported an executor failure before a valid reply. No tool calls from this turn were forwarded.",
-  turn_timeout: "Antigravity CLI did not finish within 5 minutes. Try a shorter request or a lower reasoning effort.",
+  turn_timeout: "Antigravity CLI sent no reasoning or response text for 10 minutes.",
   local_tool_attempt: "Antigravity CLI tried to use its own tools, so the turn was stopped. Retry; if it repeats, start a new task.",
   invalid_response_json: "Antigravity CLI returned an invalid JSON reply. No tool calls from this turn were forwarded.",
   invalid_tool_call_json: "Antigravity CLI returned malformed host tool call JSON. No tool calls from this turn were forwarded.",
@@ -24030,6 +24030,8 @@ const sessions = new Map();
 const resumable = new Map();
 const initializing = new Set();
 const idleMs = 10 * 60 * 1000;
+const turnIdleMs = 10 * 60 * 1000;
+const turnDeadlineMs = 30 * 60 * 1000;
 const resumableMs = 12 * 60 * 60 * 1000;
 const maxResumable = 64;
 
@@ -24217,20 +24219,28 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
       let stage = session.model === model ? "prompt" : "set_model";
       let reasoningChunks = 0, stopReason = null, formatRetries = 0;
       const startedAt = Date.now();
-      const timeout = setTimeout(() => abort("timeout"), 300000);
+      const idleTimeout = setTimeout(() => abort("timeout"), turnIdleMs);
+      const deadline = setTimeout(() => abort("deadline"), turnDeadlineMs);
+      const clearTurnTimers = () => {
+        clearTimeout(idleTimeout);
+        clearTimeout(deadline);
+      };
       signal?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) onAbort();
       client.onViolation = method => { violation ||= method; abort("local_tool"); };
       client.onUpdate = update => {
+        if (abortReason) return;
         if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") {
           violation ||= "tool"; abort("local_tool"); return;
         }
         const delta = typeof update?.content?.text === "string" ? update.content.text : "";
         if (!delta) return;
         if (update.sessionUpdate === "agent_thought_chunk") {
+          idleTimeout.refresh();
           reasoningChunks += 1;
           send({ choices: [{ index: 0, delta: { reasoning_content: delta } }] });
         } else if (update.sessionUpdate === "agent_message_chunk") {
+          idleTimeout.refresh();
           raw += delta;
           if (raw.length > 16 * 1024 * 1024) { abort("response_limit"); return; }
           const text = envelopeText(raw);
@@ -24248,6 +24258,7 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
           session.model = model;
         }
         stage = "prompt";
+        idleTimeout.refresh();
         let result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: blocks });
         let usage = result?.usage || null;
         for (;;) {
@@ -24267,6 +24278,7 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
             const correction = formatCorrection(kind, error, raw, request);
             raw = "";
             stage = "prompt";
+            idleTimeout.refresh();
             result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: correction }] });
             usage = addUsage(usage, result?.usage);
           }
@@ -24297,6 +24309,8 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
         completed = true;
         controller.close();
       }).catch(async error => {
+        // A recovery session has its own timers and inherits caller cancellation.
+        clearTurnTimers();
         const kind = antigravityFailureKind(error, { stage, abortReason, closeReason: client.closeReason });
         closeSession(key, session);
         if (kind === "context_length_exceeded" && !recoveryPlan && !abortReason && !formatRetries && !sent && !reasoningChunks) {
@@ -24320,17 +24334,19 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
           }
         }
         logSession("turn-failed", { at: new Date().toISOString(), stage, kind, stopReason, responseShape: responseShape(raw),
+          ...(kind === "turn_timeout" ? { timeout: abortReason === "deadline" ? "deadline" : "idle" } : {}),
           acpCode: error?.acpCode ?? null, exitCode: client.exitCode,
           elapsedMs: Date.now() - startedAt, responseChars: raw.length, emittedChars: sent.length, reasoningChunks, formatRetries });
         if (!signal?.aborted) {
           const code = kind === "rate_limited" ? "rate_limit_exceeded" : kind;
           // Use Codex's terminal request-error type for a location rejection.
           const type = kind === "location_not_supported" ? "invalid_prompt" : undefined;
-          const message = turnFailureMessages[kind] || "Antigravity CLI turn failed. Check the router log for its failure stage.";
+          const message = abortReason === "deadline" ? "Antigravity CLI reached the 30-minute turn limit."
+            : turnFailureMessages[kind] || "Antigravity CLI turn failed. Check the router log for its failure stage.";
           try { send({ error: { code, type, message } }); controller.close(); } catch { /* canceled */ }
         } else { try { controller.error(Error("Request aborted")); } catch { /* canceled */ } }
       }).finally(() => {
-        clearTimeout(timeout);
+        clearTurnTimers();
         signal?.removeEventListener("abort", onAbort);
         client.onUpdate = null;
         client.onViolation = null;
