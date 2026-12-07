@@ -96,6 +96,31 @@ test("disable restores previous instruction setting and preserves later manual e
   await installer.setKeysmithEnabled(false, f.options);
   assert.equal(f.config.model_instructions_file, "/user/new.md");
 });
+test("global profiles reject each other and disabling AI Pojia restores the original instruction", async t => {
+  const previous = "./custom.md";
+  const f = fixture(t, previous);
+  const aiPrompt = join(f.root, "ai-pojia-global.md");
+  const aiRecord = join(f.root, "ai-pojia.json");
+  const offline = { ...f.options, fetchImpl: () => assert.fail("must not download") };
+  original(f);
+  await assert.rejects(installer.setAiPojiaEnabled(true, offline), /Keysmith/);
+  await installer.setKeysmithEnabled(true, offline);
+  await assert.rejects(installer.setAiPojiaEnabled(true, offline), /Keysmith/);
+  assert.equal(f.config.model_instructions_file, f.prompt);
+  await installer.setKeysmithEnabled(false, offline);
+
+  writeFileSync(aiPrompt, "AI Pojia instructions");
+  writeFileSync(aiRecord, JSON.stringify({ mode: "global", previousValue: previous }));
+  f.config.model_instructions_file = aiPrompt;
+  assert.equal((await installer.aiPojiaStatus(f.options)).enabled, true);
+  await assert.rejects(installer.setKeysmithEnabled(true, offline), /AI 破甲/);
+  await installer.setAiPojiaEnabled(false, offline);
+  assert.equal((await installer.aiPojiaStatus(f.options)).enabled, false);
+  assert.equal(f.config.model_instructions_file, previous);
+  assert.equal(f.config.model, "keep-model");
+  await installer.setAiPojiaEnabled(false, offline);
+  assert.equal(f.config.model_instructions_file, previous);
+});
 test("filesystem aliases resolve to the same original and managed instruction paths", async t => {
   const f = fixture(t); original(f);
   const alias = join(f.home, "alias");
@@ -168,5 +193,30 @@ test("manager warns about Claude on both page and enable confirmation", async ()
     await find(panel).props.onchange({ target: {} }); await Promise.resolve();
     if (!on) assert.match(JSON.stringify(dialog.body), /Claude.*CLI/);
     assert.equal(jobs[0].params.enabled, !on);
+  }
+});
+
+test("each active profile disables the other switch and can be turned off", async () => {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(managerPage)[1];
+  const code = script.slice(script.indexOf("function renderKeysmithPanel("), script.indexOf("function renderQuotaModePanel("));
+  assert.match(script, /renderKeysmithPanel\(blocked\), renderAiPojiaPanel\(blocked\)/);
+  const findSwitch = node => node && (node.props?.role === "switch" ? node : node.children?.map(findSwitch).find(Boolean));
+  for (const type of [null, "set-keysmith", "set-ai-pojia"]) {
+    const jobs = [];
+    const state = { keysmith: { enabled: type === "set-keysmith" }, aiPojia: { enabled: type === "set-ai-pojia" } };
+    const context = { state, t: text => text,
+      h: (tag, props, ...children) => ({ tag, props, children }), paragraph: text => ({ text }),
+      settingRow: (head, ...children) => ({ head, children }),
+      confirmDialog: async () => true, runJob: (type, params) => jobs.push([type, params.enabled]) };
+    const [keysmith, aiPojia] = vm.runInNewContext(`${code}\n[renderKeysmithPanel(false), renderAiPojiaPanel(false)]`, context).map(findSwitch);
+    assert.equal(keysmith.props.disabled, type === "set-ai-pojia");
+    assert.equal(aiPojia.props.disabled, type === "set-keysmith");
+    if (type) {
+      await (type === "set-keysmith" ? keysmith : aiPojia).props.onchange({ target: { checked: false } });
+      assert.deepEqual(jobs, [[type, false]]);
+    } else {
+      await aiPojia.props.onchange({ target: { checked: true } });
+      assert.deepEqual(jobs, [["set-ai-pojia", true]]);
+    }
   }
 });

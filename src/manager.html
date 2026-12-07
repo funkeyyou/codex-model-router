@@ -592,6 +592,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "啟用後，其他模型可能無法正常使用，尤其是 Claude 模型（含 CLI 訂閱）。需要使用這些模型時，請先關閉此功能。": "Other models may not work properly while enabled, especially Claude (including CLI subscriptions). Turn this feature off before using those models.",
 "已移除固定稱呼，保留原始輸出格式；模型仍可能拒答。": "The fixed name is removed and the original output format is retained. Models may still refuse requests.",
 "codex-keysmith 專案": "codex-keysmith project",
+"AI 破甲": "AI Pojia",
+"啟用 AI 破甲全域模式": "Enable global AI Pojia mode",
+"使用 AI 破甲全域指令，套用至 Codex 的新對話。": "Use global AI Pojia instructions for new Codex chats.",
+"關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。": "Disabling restores the previous instruction setting. Quit Codex completely, reopen it and start a new chat.",
+"請先關閉 {profile}。": "Turn off {profile} first.",
+"ai-pojia 專案": "ai-pojia project",
 
 "有新版本": "Update available",
 "有新版本，點擊查看": "Update available. Click for details",
@@ -3896,7 +3902,8 @@ function renderSettings() {
     pageHead(sectionTitle("Codex設定"), t("影響所有模型的 Codex 設定。")),
     settingGroup(t("帳號"), renderQuotaModePanel(blocked), renderQuotaProtectionPanel(blocked)),
     settingGroup(t("上下文與歷史"), renderGlobalContextPanel(blocked), renderToolOutputBudgetPanel(blocked)),
-    settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderPrivacyFilterPanel(blocked), renderKeysmithPanel(blocked)),
+    settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderPrivacyFilterPanel(blocked),
+      renderKeysmithPanel(blocked), renderAiPojiaPanel(blocked)),
     settingGroup(t("模型選單"), renderOfficialModelVisibilityPanel(blocked), renderHiddenModelsPanel(blocked)),
   ];
 }
@@ -4070,6 +4077,7 @@ async function exportDiagnostics(mode) {
 // 帳號額度用完、桌面版鎖住發送按鈕時也能照常發送。
 function renderKeysmithPanel(blocked) {
   const on = state.keysmith && state.keysmith.enabled === true;
+  const otherOn = !on && state.aiPojia?.enabled === true;
   const title = t("啟用 Keysmith 全域模式");
   const details = [
     t("使用 Keysmith 全域指令，套用至 Codex 的新對話。"),
@@ -4080,7 +4088,7 @@ function renderKeysmithPanel(blocked) {
   ];
   return settingRow({ title: t("Keysmith"), description: details[0] },
     h("label", { class: "check-line" },
-      h("input", { type: "checkbox", role: "switch", "aria-label": title, checked: on, disabled: blocked,
+      h("input", { type: "checkbox", role: "switch", "aria-label": title, checked: on, disabled: blocked || otherOn,
         onchange: event => {
           event.target.checked = on;
           const enabled = !on;
@@ -4088,8 +4096,31 @@ function renderKeysmithPanel(blocked) {
           confirmDialog({ title, confirmLabel: t("開啟"), body: details.map(text => paragraph(text)) })
             .then(ok => { if (ok) runJob("set-keysmith", { enabled }, { title: t("Keysmith") }); });
         } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: t("AI 破甲") }), "note") : null,
     ...details.slice(1).map((text, index) => paragraph(text, index === 2 ? "note warn" : "note")),
     h("a", { href: "https://github.com/Jia-Ethan/codex-keysmith", target: "_blank", rel: "noreferrer", text: t("codex-keysmith 專案") }));
+}
+
+function renderAiPojiaPanel(blocked) {
+  const on = state.aiPojia?.enabled === true;
+  const otherOn = !on && state.keysmith?.enabled === true;
+  const name = t("AI 破甲");
+  const title = t("啟用 AI 破甲全域模式");
+  const description = t("使用 AI 破甲全域指令，套用至 Codex 的新對話。");
+  const restore = t("關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。");
+  return settingRow({ title: name, description },
+    h("label", { class: "check-line" },
+      h("input", { type: "checkbox", role: "switch", "aria-label": title, checked: on, disabled: blocked || otherOn,
+        onchange: event => {
+          const enabled = event.target.checked;
+          event.target.checked = on;
+          if (!enabled) return runJob("set-ai-pojia", { enabled }, { title: name });
+          return confirmDialog({ title, confirmLabel: t("開啟"), body: [paragraph(description), paragraph(restore)] })
+            .then(ok => { if (ok) runJob("set-ai-pojia", { enabled }, { title: name }); });
+        } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: t("Keysmith") }), "note") : null,
+    paragraph(restore, "note"),
+    h("a", { href: "https://github.com/zgx949/ai-pojia", target: "_blank", rel: "noreferrer", text: t("ai-pojia 專案") }));
 }
 
 function renderQuotaModePanel(blocked) {
@@ -4450,6 +4481,7 @@ function jobTitle(type, fallback) {
     "set-quota-protection": t("設定官方額度保護"),
     "set-privacy-filter": t("設定隱私脫敏過濾"),
     "set-keysmith": t("Keysmith"),
+    "set-ai-pojia": t("AI 破甲"),
     "set-background-model": t("設定背景任務模型"),
     "set-claude-desktop": t("設定 Claude Desktop 接入"),
     "connect-claude-desktop": t("一鍵接入 Claude Desktop"), "restore-claude-desktop": t("一鍵回退 Claude Desktop"),
@@ -4477,6 +4509,7 @@ const BACKGROUND_JOB_TYPES = new Set([
   "set-global-context",
   "set-hidden-models",
   "set-keysmith",
+  "set-ai-pojia",
   "reorder-models",
 ]);
 let backgroundJobQueue = Promise.resolve();

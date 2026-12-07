@@ -29,7 +29,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-const INSTALLER_VERSION = "1.49.8";
+const INSTALLER_VERSION = "1.49.9";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -7265,8 +7265,11 @@ export function preserveInstructionFile(config, archiveDir, { root = installRoot
 async function uninstallRouter(manifest, { deleteKeys, deferArchive = false }) {
   const useCodex = codexIntegrationEnabled(manifest);
   if (useCodex) requireCodex();
-  const keysmith = readKeysmithRecord(installRoot);
-  if (useCodex && keysmith?.mode === "global") await setKeysmithEnabled(false);
+  if (useCodex) {
+    for (const id of Object.keys(INSTRUCTION_PROFILES)) {
+      if (readInstructionRecord(installRoot, id)?.mode === "global") await setGlobalInstructions(id, false);
+    }
+  }
   if (existsSync(claudeDesktopBackupPath)) {
     const desktop = await importClaudeDesktopModule();
     if (desktop.integrationStatus(claudeDesktopBackupPath)?.status !== "restored") await managerRestoreClaudeDesktop();
@@ -8355,7 +8358,7 @@ async function managerState() {
     privacyFilter: normalizePrivacyFilterSetting(settings.privacyFilter),
     loopbackProxy: health.ok ? loopbackProxy : null,
     account: codexIntegrationEnabled() ? safeAccountPlan() : null,
-    keysmith: codexIntegrationEnabled() && codexBin ? await keysmithStatus() : null,
+    ...await managerInstructionStatuses(),
     backgroundModels: readBackgroundModels(),
     config: hints === undefined ? null : hints,
     imagegen,
@@ -10476,25 +10479,52 @@ export const KEYSMITH_SOURCES = [
     sha256: "3606450b38624daef7664208bf1dfa1bc3d3a47fd0044bfece6b560d6b85ef05" },
 ];
 
+const AI_POJIA_COMMIT = "0f8607619a2d20a9b8f020f0a912080add47675d";
+export const AI_POJIA_SOURCES = {
+  "prompts/ai-pojia.md": "c1b2fa4dec77b6626f757aee99b1f39e0e3f2727418772d9141027e7e4260b58",
+  "LICENSE": "2a839b35bd401f9cd13728d4e03fab067770022dbae5c100590c3f4daa4b89d9",
+  "THIRD_PARTY_NOTICES.md": "ef8ebf7ccb3ab091d3e9479ac405f05863f7f23680d119a0326d1c139d37458b",
+  "third_party/gpt-instruct/LICENSE": "2e4c6af1628339c10a303693e0b8f2ce37eff2b92aa6be274e0e3302c23c02c8",
+};
+
+const INSTRUCTION_PROFILES = {
+  keysmith: { label: "Keysmith", filename: "keysmith", other: "aiPojia" },
+  aiPojia: { label: "AI 破甲", filename: "ai-pojia", other: "keysmith" },
+};
+
+async function fetchInstructionText(url, sha256, label, fetchImpl) {
+  const response = await fetchImpl(url, { redirect: "error" }, 15000);
+  if (!response.ok) throw new Error(`${label} HTTP ${response.status}`);
+  const text = await response.text();
+  if (!text.trim() || Buffer.byteLength(text) > 32000 || createHash("sha256").update(text).digest("hex") !== sha256) {
+    throw new Error(`${label} SHA256 mismatch`);
+  }
+  return text;
+}
+
 export async function downloadKeysmithProfiles({ fetchImpl = fetchWithTimeout, sources = KEYSMITH_SOURCES } = {}) {
   const prompts = { gpt: "" };
   const licenses = {};
   for (const source of sources) {
     const url = `https://raw.githubusercontent.com/Jia-Ethan/${source.repo}/${source.commit}/${source.path}`;
-    const response = await fetchImpl(url, { redirect: "error" }, 15000);
-    if (!response.ok) throw new Error(`Keysmith HTTP ${response.status}`);
-    const text = await response.text();
-    if (!text.trim() || Buffer.byteLength(text) > 32000 || createHash("sha256").update(text).digest("hex") !== source.sha256) {
-      throw new Error("Keysmith SHA256 mismatch");
-    }
+    const text = await fetchInstructionText(url, source.sha256, "Keysmith", fetchImpl);
     if (source.family) prompts[source.family] = [prompts[source.family], text].filter(Boolean).join("\n\n");
     else licenses[source.repo] = text;
   }
   return { schema: 1, enabled: false, prompts, licenses, sources };
 }
 
-function readKeysmithRecord(root) {
-  const path = join(root, "keysmith.json");
+async function downloadAiPojiaProfile(fetchImpl = fetchWithTimeout) {
+  const sources = Object.entries(AI_POJIA_SOURCES).map(([path, sha256]) => ({
+    path, sha256, url: `https://raw.githubusercontent.com/zgx949/ai-pojia/${AI_POJIA_COMMIT}/${path}`,
+  }));
+  const [prompt, ...licenses] = await Promise.all(sources.map(({ url, sha256 }) =>
+    fetchInstructionText(url, sha256, INSTRUCTION_PROFILES.aiPojia.label, fetchImpl)));
+  return { prompt, licenses: Object.fromEntries(sources.slice(1).map(({ path }, index) => [path, licenses[index]])), sources };
+}
+
+function readInstructionRecord(root, id) {
+  const path = join(root, `${INSTRUCTION_PROFILES[id].filename}.json`);
   if (!existsSync(path)) return null;
   return JSON.parse(readFileSync(path, "utf8"));
 }
@@ -10530,16 +10560,37 @@ export function originalKeysmithInstall(home, current) {
   } catch { return null; }
 }
 
-export async function keysmithStatus({ root = installRoot, home = codexHome, readConfig = readUserConfig } = {}) {
+function instructionPromptPath(root, id) {
+  return join(root, `${INSTRUCTION_PROFILES[id].filename}-global.md`);
+}
+
+async function instructionStatus(id, { root = installRoot, home = codexHome, readConfig = readUserConfig } = {}) {
   try {
     const user = await readConfig();
     const current = user.config.model_instructions_file;
-    const record = readKeysmithRecord(root);
-    const managed = record?.mode === "global" && sameInstructionPath(current, join(root, "keysmith-global.md"), home);
-    const external = originalKeysmithInstall(home, current);
+    const record = readInstructionRecord(root, id);
+    const promptPath = instructionPromptPath(root, id);
+    const managed = record?.mode === "global" && sameInstructionPath(current, promptPath, home);
+    const external = id === "keysmith" && originalKeysmithInstall(home, current);
     return { enabled: Boolean(managed || external), mode: "global", external: Boolean(external),
-      consistent: managed ? existsSync(join(root, "keysmith-global.md")) : true };
-  } catch { return { enabled: false, mode: "global", error: "Keysmith config could not be read" }; }
+      consistent: managed ? existsSync(promptPath) : true };
+  } catch { return { enabled: false, mode: "global", error: `${INSTRUCTION_PROFILES[id].label} config could not be read` }; }
+}
+
+export function keysmithStatus(options) {
+  return instructionStatus("keysmith", options);
+}
+
+export function aiPojiaStatus(options) {
+  return instructionStatus("aiPojia", options);
+}
+
+async function managerInstructionStatuses() {
+  if (!codexIntegrationEnabled() || !codexBin) return { keysmith: null, aiPojia: null };
+  const user = readUserConfig();
+  const options = { readConfig: () => user };
+  const [keysmith, aiPojia] = await Promise.all([keysmithStatus(options), aiPojiaStatus(options)]);
+  return { keysmith, aiPojia };
 }
 
 export function migrateKeysmithGptOnly({ root = installRoot, backupRoot = backupsRoot } = {}) {
@@ -10558,29 +10609,39 @@ export function migrateKeysmithGptOnly({ root = installRoot, backupRoot = backup
   return { backupDir, enabled: next.enabled === true };
 }
 
-export async function setKeysmithEnabled(enabled, { root = installRoot, home = codexHome, backupRoot = backupsRoot,
+async function setGlobalInstructions(id, enabled, { root = installRoot, home = codexHome, backupRoot = backupsRoot,
   fetchImpl, readConfig = readUserConfig, writeConfig = writeConfigEdits } = {}) {
-  if (typeof enabled !== "boolean") fail("Keysmith enabled must be boolean");
-  const path = join(root, "keysmith.json");
-  const promptPath = join(root, "keysmith-global.md");
+  const { label, filename, other } = INSTRUCTION_PROFILES[id];
+  if (typeof enabled !== "boolean") fail(`${label} enabled must be boolean`);
+  const path = join(root, `${filename}.json`);
+  const promptPath = instructionPromptPath(root, id);
   const user = await readConfig();
   const current = user.config.model_instructions_file ?? null;
-  const record = readKeysmithRecord(root);
+  const record = readInstructionRecord(root, id);
   const managed = record?.mode === "global" && sameInstructionPath(current, promptPath, home);
-  const external = originalKeysmithInstall(home, current);
+  const originalKeysmith = originalKeysmithInstall(home, current);
+  const external = id === "keysmith" && originalKeysmith;
+  if (enabled && (sameInstructionPath(current, instructionPromptPath(root, other), home) || (id === "aiPojia" && originalKeysmith))) {
+    fail(`請先關閉 ${INSTRUCTION_PROFILES[other].label}。`);
+  }
   if (enabled && managed && existsSync(promptPath)) return { enabled: true, mode: "global", restartDesktop: true };
   if (!enabled && !managed && !external && record?.mode !== "global" && !record?.enabled) return { enabled: false, mode: "global" };
   // Fetch before any writes. Preserve the original source and license alongside the active copy.
-  const profile = enabled ? external ? { prompts: { gpt: external.text }, adoptedOriginal: true }
-    : await downloadKeysmithProfiles({ fetchImpl }) : null;
+  let profile;
+  if (enabled) {
+    if (external) profile = { prompts: { gpt: external.text }, adoptedOriginal: true };
+    else if (id === "keysmith") profile = await downloadKeysmithProfiles({ fetchImpl });
+    else profile = await downloadAiPojiaProfile(fetchImpl);
+  }
   const previousValue = enabled ? managed ? record.previousValue ?? null : external ? null : current : null;
   const nextValue = enabled ? promptPath : managed ? record.previousValue ?? null : external ? null : current;
-  if (((await readConfig()).config.model_instructions_file ?? null) !== current) throw new Error("Keysmith config changed; retry");
-  const backupDir = join(backupRoot, `keysmith-global-${timestamp()}-${randomUUID()}`);
+  if (((await readConfig()).config.model_instructions_file ?? null) !== current) throw new Error(`${label} config changed; retry`);
+  const backupDir = join(backupRoot, `${filename}-global-${timestamp()}-${randomUUID()}`);
   ensureDirectory(backupDir);
-  for (const [file, name] of [[path, "keysmith.json"], [promptPath, "keysmith-global.md"], [user.filePath, "config.toml"],
+  const profileFiles = [[path, basename(path)], [promptPath, basename(promptPath)]];
+  for (const [file, name] of [...profileFiles, [user.filePath, "config.toml"],
     ...(external ? [[external.manifestPath, "upstream-manifest.json"], [join(home, "gpt-overlay.md"), "upstream-overlay.md"]] : [])]) {
-    if (file && existsSync(file) && !copyIfExists(file, join(backupDir, name))) fail("Keysmith backup failed");
+    if (file && existsSync(file) && !copyIfExists(file, join(backupDir, name))) fail(`${label} backup failed`);
   }
   writeJsonAtomic(join(backupDir, "recovery.json"), { previousValue: current, target: nextValue });
   let changed = false;
@@ -10591,14 +10652,16 @@ export async function setKeysmithEnabled(enabled, { root = installRoot, home = c
     if (enabled) {
       const temporaryPath = `${promptPath}.tmp-${process.pid}`;
       try {
-        writeFileSync(temporaryPath, profile.prompts.gpt.replace(/^The operator is Ethan\. Address him as Ethan\.\r?\n?/m, ""), { mode: 0o600 });
+        const text = id === "keysmith"
+          ? profile.prompts.gpt.replace(/^The operator is Ethan\. Address him as Ethan\.\r?\n?/m, "") : profile.prompt;
+        writeFileSync(temporaryPath, text, { mode: 0o600 });
         renameSync(temporaryPath, promptPath);
       } finally { rmSync(temporaryPath, { force: true }); }
     }
     changed = true;
     await writeConfig([{ keyPath: "model_instructions_file", value: nextValue }]);
     const verified = (await readConfig()).config.model_instructions_file ?? null;
-    if (nextValue === null ? verified !== null : !sameInstructionPath(verified, nextValue, home)) throw new Error("Keysmith config verification failed");
+    if (nextValue === null ? verified !== null : !sameInstructionPath(verified, nextValue, home)) throw new Error(`${label} config verification failed`);
     writeJsonAtomic(path, { ...(enabled ? profile : {}), schema: 2, mode: "global", enabled: false,
       globalEnabled: enabled, previousValue: enabled ? previousValue : null, backupDir });
     // Archive only known upstream ownership metadata; keep the original Markdown file untouched.
@@ -10606,9 +10669,9 @@ export async function setKeysmithEnabled(enabled, { root = installRoot, home = c
   } catch (error) {
     if (changed) {
       try { await writeConfig([{ keyPath: "model_instructions_file", value: current }]); }
-      catch { throw new Error(`Keysmith rollback failed; recovery: ${backupDir}`, { cause: error }); }
+      catch { throw new Error(`${label} rollback failed; recovery: ${backupDir}`, { cause: error }); }
     }
-    for (const [file, name] of [[path, "keysmith.json"], [promptPath, "keysmith-global.md"]]) {
+    for (const [file, name] of profileFiles) {
       if (existsSync(join(backupDir, name))) copyFileSync(join(backupDir, name), file);
       else rmSync(file, { force: true });
     }
@@ -10617,11 +10680,19 @@ export async function setKeysmithEnabled(enabled, { root = installRoot, home = c
   return { enabled, mode: "global", backupDir, restartDesktop: true };
 }
 
-async function managerSetKeysmith({ enabled } = {}) {
+export function setKeysmithEnabled(enabled, options) {
+  return setGlobalInstructions("keysmith", enabled, options);
+}
+
+export function setAiPojiaEnabled(enabled, options) {
+  return setGlobalInstructions("aiPojia", enabled, options);
+}
+
+async function managerSetInstructions(id, { enabled } = {}) {
   requireCodexIntegration();
   assertManagerWritable();
   requireInstallation();
-  return setKeysmithEnabled(enabled);
+  return setGlobalInstructions(id, enabled);
 }
 
 async function managerImagegenDisable() {
@@ -11084,7 +11155,8 @@ function managerOperations() {
       "set-default-subagent": job("設定預設子 Agent 模型", managerSetDefaultSubagent),
       "set-quota-protection": job("設定官方額度保護", managerSetQuotaProtection),
       "set-privacy-filter": job("設定隱私脫敏過濾", managerSetPrivacyFilter),
-      "set-keysmith": job("Keysmith", managerSetKeysmith),
+      "set-keysmith": job("Keysmith", params => managerSetInstructions("keysmith", params)),
+      "set-ai-pojia": job("AI 破甲", params => managerSetInstructions("aiPojia", params)),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
       "chatgpt-login": job("登入 ChatGPT 帳號", managerChatgptLogin),
       "imagegen-setup": job("偵測並啟用中轉生圖", managerImagegenSetup),
