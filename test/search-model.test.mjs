@@ -134,4 +134,3 @@ test("真實 HTTP：搜尋改寫 custom/ 模型（含 zstd 壓縮請求），not
   const health = await (await fetch(`${base}/healthz`)).json();
   assert.equal(health.stats.searchModelRewrites, 3);
 });
-
