@@ -598,6 +598,10 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。": "Disabling restores the previous instruction setting. Quit Codex completely, reopen it and start a new chat.",
 "請先關閉 {profile}。": "Turn off {profile} first.",
 "ai-pojia 專案": "ai-pojia project",
+"啟用 gpt-instruct 全域模式": "Enable global gpt-instruct mode",
+"使用所選版本的 gpt-instruct 全域指令，套用至 Codex 的新對話。": "Use the selected gpt-instruct instructions for new Codex chats.",
+"gpt-instruct 專案": "gpt-instruct project",
+"版本": "Version",
 
 "有新版本": "Update available",
 "有新版本，點擊查看": "Update available. Click for details",
@@ -3903,7 +3907,7 @@ function renderSettings() {
     settingGroup(t("帳號"), renderQuotaModePanel(blocked), renderQuotaProtectionPanel(blocked)),
     settingGroup(t("上下文與歷史"), renderGlobalContextPanel(blocked), renderToolOutputBudgetPanel(blocked)),
     settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderPrivacyFilterPanel(blocked),
-      renderKeysmithPanel(blocked), renderAiPojiaPanel(blocked)),
+      renderKeysmithPanel(blocked), renderAiPojiaPanel(blocked), renderGptInstructPanel(blocked)),
     settingGroup(t("模型選單"), renderOfficialModelVisibilityPanel(blocked), renderHiddenModelsPanel(blocked)),
   ];
 }
@@ -4077,7 +4081,7 @@ async function exportDiagnostics(mode) {
 // 帳號額度用完、桌面版鎖住發送按鈕時也能照常發送。
 function renderKeysmithPanel(blocked) {
   const on = state.keysmith && state.keysmith.enabled === true;
-  const otherOn = !on && state.aiPojia?.enabled === true;
+  const otherOn = !on && (state.aiPojia?.enabled === true || state.gptInstruct?.enabled === true);
   const title = t("啟用 Keysmith 全域模式");
   const details = [
     t("使用 Keysmith 全域指令，套用至 Codex 的新對話。"),
@@ -4096,14 +4100,14 @@ function renderKeysmithPanel(blocked) {
           confirmDialog({ title, confirmLabel: t("開啟"), body: details.map(text => paragraph(text)) })
             .then(ok => { if (ok) runJob("set-keysmith", { enabled }, { title: t("Keysmith") }); });
         } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: t("AI 破甲") }), "note") : null,
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.aiPojia?.enabled ? t("AI 破甲") : "gpt-instruct" }), "note") : null,
     ...details.slice(1).map((text, index) => paragraph(text, index === 2 ? "note warn" : "note")),
     h("a", { href: "https://github.com/Jia-Ethan/codex-keysmith", target: "_blank", rel: "noreferrer", text: t("codex-keysmith 專案") }));
 }
 
 function renderAiPojiaPanel(blocked) {
   const on = state.aiPojia?.enabled === true;
-  const otherOn = !on && state.keysmith?.enabled === true;
+  const otherOn = !on && (state.keysmith?.enabled === true || state.gptInstruct?.enabled === true);
   const name = t("AI 破甲");
   const title = t("啟用 AI 破甲全域模式");
   const description = t("使用 AI 破甲全域指令，套用至 Codex 的新對話。");
@@ -4118,9 +4122,38 @@ function renderAiPojiaPanel(blocked) {
           return confirmDialog({ title, confirmLabel: t("開啟"), body: [paragraph(description), paragraph(restore)] })
             .then(ok => { if (ok) runJob("set-ai-pojia", { enabled }, { title: name }); });
         } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: t("Keysmith") }), "note") : null,
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.keysmith?.enabled ? t("Keysmith") : "gpt-instruct" }), "note") : null,
     paragraph(restore, "note"),
     h("a", { href: "https://github.com/zgx949/ai-pojia", target: "_blank", rel: "noreferrer", text: t("ai-pojia 專案") }));
+}
+
+function renderGptInstructPanel(blocked) {
+  const on = state.gptInstruct?.enabled === true;
+  const otherOn = !on && (state.keysmith?.enabled === true || state.aiPojia?.enabled === true);
+  const name = "gpt-instruct";
+  const title = t("啟用 gpt-instruct 全域模式");
+  const description = t("使用所選版本的 gpt-instruct 全域指令，套用至 Codex 的新對話。");
+  const restore = t("關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。");
+  const versions = state.gptInstruct?.versions || [];
+  const versionSelect = h("select", { "aria-label": t("版本"), disabled: blocked || otherOn,
+    onchange: event => {
+      if (on) runJob("set-gpt-instruct", { enabled: true, version: event.target.value }, { title: name });
+    } }, versions.map(version => h("option", { value: version,
+      selected: version === state.gptInstruct.version, text: version })));
+  return settingRow({ title: name, description },
+    versionSelect,
+    h("label", { class: "check-line" },
+      h("input", { type: "checkbox", role: "switch", "aria-label": title, checked: on, disabled: blocked || otherOn,
+        onchange: event => {
+          const enabled = event.target.checked;
+          event.target.checked = on;
+          if (!enabled) return runJob("set-gpt-instruct", { enabled, version: versionSelect.value }, { title: name });
+          return confirmDialog({ title, confirmLabel: t("開啟"), body: [paragraph(description), paragraph(restore)] })
+            .then(ok => { if (ok) runJob("set-gpt-instruct", { enabled, version: versionSelect.value }, { title: name }); });
+        } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.keysmith?.enabled ? t("Keysmith") : t("AI 破甲") }), "note") : null,
+    paragraph(restore, "note"),
+    h("a", { href: "https://github.com/MDX-Tom/gpt-instruct", target: "_blank", rel: "noreferrer", text: t("gpt-instruct 專案") }));
 }
 
 function renderQuotaModePanel(blocked) {
@@ -4482,6 +4515,7 @@ function jobTitle(type, fallback) {
     "set-privacy-filter": t("設定隱私脫敏過濾"),
     "set-keysmith": t("Keysmith"),
     "set-ai-pojia": t("AI 破甲"),
+    "set-gpt-instruct": "gpt-instruct",
     "set-background-model": t("設定背景任務模型"),
     "set-claude-desktop": t("設定 Claude Desktop 接入"),
     "connect-claude-desktop": t("一鍵接入 Claude Desktop"), "restore-claude-desktop": t("一鍵回退 Claude Desktop"),
@@ -4510,6 +4544,7 @@ const BACKGROUND_JOB_TYPES = new Set([
   "set-hidden-models",
   "set-keysmith",
   "set-ai-pojia",
+  "set-gpt-instruct",
   "reorder-models",
 ]);
 let backgroundJobQueue = Promise.resolve();

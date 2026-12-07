@@ -201,22 +201,46 @@ test("each active profile disables the other switch and can be turned off", asyn
   const code = script.slice(script.indexOf("function renderKeysmithPanel("), script.indexOf("function renderQuotaModePanel("));
   assert.match(script, /renderKeysmithPanel\(blocked\), renderAiPojiaPanel\(blocked\)/);
   const findSwitch = node => node && (node.props?.role === "switch" ? node : node.children?.map(findSwitch).find(Boolean));
-  for (const type of [null, "set-keysmith", "set-ai-pojia"]) {
+  for (const type of [null, "set-keysmith", "set-ai-pojia", "set-gpt-instruct"]) {
     const jobs = [];
-    const state = { keysmith: { enabled: type === "set-keysmith" }, aiPojia: { enabled: type === "set-ai-pojia" } };
+    const state = { keysmith: { enabled: type === "set-keysmith" }, aiPojia: { enabled: type === "set-ai-pojia" },
+      gptInstruct: { enabled: type === "set-gpt-instruct", version: "gpt-5.6-sol-v45", versions: ["gpt-5.6-sol-v45", "gpt-6.2-sol-e3b17"] } };
     const context = { state, t: text => text,
       h: (tag, props, ...children) => ({ tag, props, children }), paragraph: text => ({ text }),
       settingRow: (head, ...children) => ({ head, children }),
       confirmDialog: async () => true, runJob: (type, params) => jobs.push([type, params.enabled]) };
-    const [keysmith, aiPojia] = vm.runInNewContext(`${code}\n[renderKeysmithPanel(false), renderAiPojiaPanel(false)]`, context).map(findSwitch);
-    assert.equal(keysmith.props.disabled, type === "set-ai-pojia");
-    assert.equal(aiPojia.props.disabled, type === "set-keysmith");
+    const [keysmith, aiPojia, gptInstruct] = vm.runInNewContext(`${code}\n[renderKeysmithPanel(false), renderAiPojiaPanel(false), renderGptInstructPanel(false)]`, context).map(findSwitch);
+    assert.equal(keysmith.props.disabled, type !== null && type !== "set-keysmith");
+    assert.equal(aiPojia.props.disabled, type !== null && type !== "set-ai-pojia");
+    assert.equal(gptInstruct.props.disabled, type !== null && type !== "set-gpt-instruct");
     if (type) {
-      await (type === "set-keysmith" ? keysmith : aiPojia).props.onchange({ target: { checked: false } });
+      await ({ "set-keysmith": keysmith, "set-ai-pojia": aiPojia, "set-gpt-instruct": gptInstruct }[type]).props.onchange({ target: { checked: false } });
       assert.deepEqual(jobs, [[type, false]]);
     } else {
       await aiPojia.props.onchange({ target: { checked: true } });
       assert.deepEqual(jobs, [["set-ai-pojia", true]]);
     }
   }
+});
+
+
+test("gpt-instruct excludes both profiles and restores its baseline offline", async t => {
+  const f = fixture(t, "./original.md");
+  const prompt = join(f.root, "gpt-instruct-global.md");
+  writeFileSync(prompt, "original prompt");
+  writeFileSync(join(f.root, "gpt-instruct.json"), JSON.stringify({
+    mode: "global", version: "gpt-5.6-sol-v45", previousValue: "./original.md",
+  }));
+  f.config.model_instructions_file = prompt;
+  const offline = { ...f.options, fetchImpl: () => assert.fail("must not download") };
+  await assert.rejects(installer.setKeysmithEnabled(true, offline), /gpt-instruct/);
+  await assert.rejects(installer.setAiPojiaEnabled(true, offline), /gpt-instruct/);
+  await assert.rejects(installer.setGptInstructEnabled(true, { ...offline, version: "unknown" }), /Unknown/);
+  await installer.setGptInstructEnabled(false, offline);
+  assert.equal(f.config.model_instructions_file, "./original.md");
+  assert.equal((await installer.gptInstructStatus(f.options)).enabled, false);
+  original(f);
+  await assert.rejects(installer.setGptInstructEnabled(true, offline), /Keysmith/);
+  f.config.model_instructions_file = join(f.root, "ai-pojia-global.md");
+  await assert.rejects(installer.setGptInstructEnabled(true, offline), /AI 破甲/);
 });

@@ -28,8 +28,9 @@ import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.9";
+const INSTALLER_VERSION = "1.49.10";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10488,9 +10489,67 @@ export const AI_POJIA_SOURCES = {
 };
 
 const INSTRUCTION_PROFILES = {
-  keysmith: { label: "Keysmith", filename: "keysmith", other: "aiPojia" },
-  aiPojia: { label: "AI 破甲", filename: "ai-pojia", other: "keysmith" },
+  keysmith: { label: "Keysmith", filename: "keysmith" },
+  aiPojia: { label: "AI 破甲", filename: "ai-pojia" },
+  gptInstruct: { label: "gpt-instruct", filename: "gpt-instruct" },
 };
+
+const GPT_INSTRUCT_COMMIT = "98a8fa7ef97be6b9733ab562955ea752107f9d98";
+export const GPT_INSTRUCT_VERSIONS = [
+  {
+    "id": "gpt-5.6-sol-v45",
+    "archive": "gpt-5.6-sol-v45.zip",
+    "archiveSha256": "c86c2c6d20a4d1155d87422f485eb37b77539132270918c002b5d8237a5adf54",
+    "promptSha256": "c71c50e2f7a303b5eebc2b24c0b1ca0d9c753e3240db05c3e472c679907898f7"
+  },
+  {
+    "id": "gpt-6-astra-v2-rc1",
+    "archive": "gpt-6-astra-v2-rc1.zip",
+    "archiveSha256": "5c1d96f9aee25393af60245ac6c40b7850f641083a5162cad85762beedd6fc9d",
+    "promptSha256": "d6976b90b399b9e11df9430dd3663072288f1d858a4910b1e9d5109b3ae7e660"
+  },
+  {
+    "id": "gpt-6.1-sol-v1-rc2",
+    "archive": "gpt-6.1-sol-v1-rc2.zip",
+    "archiveSha256": "007b8c5858110b809e5b90cd2c18bdc6965246aaee5af170b5487818b7055364",
+    "promptSha256": "37382fb7082652e5b18c99fa5086fbc6d414993eaeae2ec7852ba372b031acac"
+  },
+  {
+    "id": "gpt-6.2-astra-e3b16",
+    "archive": "gpt-6.2-astra-e3b16.zip",
+    "archiveSha256": "409027a284e06a12efd573af01c67fb8d30cc252d4524d972263988435143b1e",
+    "promptSha256": "ac28f1df0dbde378461591500da905fb0f4e5839492e3c2214fe075470c5c776"
+  },
+  {
+    "id": "gpt-6.2-sol-e3b17",
+    "archive": "gpt-6.2-sol-e3b17.zip",
+    "archiveSha256": "0ca307caea9f87215c9576d55c8cdd8cae75a2961cc6bf6a1006be2d18f0191a",
+    "promptSha256": "4b631f0583f5bcfb8120a2158beabd728943684d9f7843f03b23aa31f2cbd174"
+  }
+];
+
+async function downloadGptInstructProfile(version, fetchImpl = fetchWithTimeout) {
+  const source = GPT_INSTRUCT_VERSIONS.find(item => item.id === version);
+  if (!source) throw new Error("Unknown gpt-instruct version");
+  const base = `https://raw.githubusercontent.com/MDX-Tom/gpt-instruct/${GPT_INSTRUCT_COMMIT}`;
+  const response = await fetchImpl(`${base}/${source.archive}`, { redirect: "error" }, 15000);
+  if (!response.ok) throw new Error(`gpt-instruct HTTP ${response.status}`);
+  const archive = Buffer.from(await response.arrayBuffer());
+  // Parse only the pinned archive after verifying its complete contents.
+  if (createHash("sha256").update(archive).digest("hex") !== source.archiveSha256) {
+    throw new Error("gpt-instruct archive SHA256 mismatch");
+  }
+  const dataOffset = 30 + archive.readUInt16LE(26) + archive.readUInt16LE(28);
+  const compressedSize = archive.readUInt32LE(18);
+  const prompt = inflateRawSync(archive.subarray(dataOffset, dataOffset + compressedSize), { maxOutputLength: 32000 });
+  if (createHash("sha256").update(prompt).digest("hex") !== source.promptSha256) {
+    throw new Error("gpt-instruct prompt SHA256 mismatch");
+  }
+  const license = await fetchInstructionText(`${base}/LICENSE`,
+    "0323ada93559caeaa847315fd7ba5f15d6bbafec9efe346f13771ac72385d6e8", "gpt-instruct", fetchImpl);
+  return { prompt: prompt.toString("utf8"), version, licenses: { "gpt-instruct": license },
+    sources: [{ ...source, commit: GPT_INSTRUCT_COMMIT }] };
+}
 
 async function fetchInstructionText(url, sha256, label, fetchImpl) {
   const response = await fetchImpl(url, { redirect: "error" }, 15000);
@@ -10573,7 +10632,9 @@ async function instructionStatus(id, { root = installRoot, home = codexHome, rea
     const managed = record?.mode === "global" && sameInstructionPath(current, promptPath, home);
     const external = id === "keysmith" && originalKeysmithInstall(home, current);
     return { enabled: Boolean(managed || external), mode: "global", external: Boolean(external),
-      consistent: managed ? existsSync(promptPath) : true };
+      consistent: managed ? existsSync(promptPath) : true,
+      ...(id === "gptInstruct" ? { version: record?.version ?? GPT_INSTRUCT_VERSIONS[0].id,
+        versions: GPT_INSTRUCT_VERSIONS.map(item => item.id) } : {}) };
   } catch { return { enabled: false, mode: "global", error: `${INSTRUCTION_PROFILES[id].label} config could not be read` }; }
 }
 
@@ -10585,12 +10646,16 @@ export function aiPojiaStatus(options) {
   return instructionStatus("aiPojia", options);
 }
 
+export function gptInstructStatus(options) {
+  return instructionStatus("gptInstruct", options);
+}
+
 async function managerInstructionStatuses() {
-  if (!codexIntegrationEnabled() || !codexBin) return { keysmith: null, aiPojia: null };
+  const ids = Object.keys(INSTRUCTION_PROFILES);
+  if (!codexIntegrationEnabled() || !codexBin) return Object.fromEntries(ids.map(id => [id, null]));
   const user = readUserConfig();
-  const options = { readConfig: () => user };
-  const [keysmith, aiPojia] = await Promise.all([keysmithStatus(options), aiPojiaStatus(options)]);
-  return { keysmith, aiPojia };
+  return Object.fromEntries(await Promise.all(ids.map(async id =>
+    [id, await instructionStatus(id, { readConfig: () => user })])));
 }
 
 export function migrateKeysmithGptOnly({ root = installRoot, backupRoot = backupsRoot } = {}) {
@@ -10610,8 +10675,8 @@ export function migrateKeysmithGptOnly({ root = installRoot, backupRoot = backup
 }
 
 async function setGlobalInstructions(id, enabled, { root = installRoot, home = codexHome, backupRoot = backupsRoot,
-  fetchImpl, readConfig = readUserConfig, writeConfig = writeConfigEdits } = {}) {
-  const { label, filename, other } = INSTRUCTION_PROFILES[id];
+  fetchImpl, readConfig = readUserConfig, writeConfig = writeConfigEdits, version } = {}) {
+  const { label, filename } = INSTRUCTION_PROFILES[id];
   if (typeof enabled !== "boolean") fail(`${label} enabled must be boolean`);
   const path = join(root, `${filename}.json`);
   const promptPath = instructionPromptPath(root, id);
@@ -10621,17 +10686,22 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
   const managed = record?.mode === "global" && sameInstructionPath(current, promptPath, home);
   const originalKeysmith = originalKeysmithInstall(home, current);
   const external = id === "keysmith" && originalKeysmith;
-  if (enabled && (sameInstructionPath(current, instructionPromptPath(root, other), home) || (id === "aiPojia" && originalKeysmith))) {
-    fail(`請先關閉 ${INSTRUCTION_PROFILES[other].label}。`);
+  const other = Object.keys(INSTRUCTION_PROFILES).find(candidate => candidate !== id &&
+    (sameInstructionPath(current, instructionPromptPath(root, candidate), home) || (candidate === "keysmith" && originalKeysmith)));
+  if (enabled && other) fail(`請先關閉 ${INSTRUCTION_PROFILES[other].label}。`);
+  const selectedVersion = version ?? record?.version ?? GPT_INSTRUCT_VERSIONS[0].id;
+  if (enabled && id === "gptInstruct" && !GPT_INSTRUCT_VERSIONS.some(item => item.id === selectedVersion)) {
+    throw new Error("Unknown gpt-instruct version");
   }
-  if (enabled && managed && existsSync(promptPath)) return { enabled: true, mode: "global", restartDesktop: true };
+  if (enabled && managed && existsSync(promptPath) && (id !== "gptInstruct" || selectedVersion === record.version)) return { enabled: true, mode: "global", restartDesktop: true };
   if (!enabled && !managed && !external && record?.mode !== "global" && !record?.enabled) return { enabled: false, mode: "global" };
   // Fetch before any writes. Preserve the original source and license alongside the active copy.
   let profile;
   if (enabled) {
     if (external) profile = { prompts: { gpt: external.text }, adoptedOriginal: true };
     else if (id === "keysmith") profile = await downloadKeysmithProfiles({ fetchImpl });
-    else profile = await downloadAiPojiaProfile(fetchImpl);
+    else if (id === "aiPojia") profile = await downloadAiPojiaProfile(fetchImpl);
+    else profile = await downloadGptInstructProfile(selectedVersion, fetchImpl);
   }
   const previousValue = enabled ? managed ? record.previousValue ?? null : external ? null : current : null;
   const nextValue = enabled ? promptPath : managed ? record.previousValue ?? null : external ? null : current;
@@ -10688,11 +10758,15 @@ export function setAiPojiaEnabled(enabled, options) {
   return setGlobalInstructions("aiPojia", enabled, options);
 }
 
-async function managerSetInstructions(id, { enabled } = {}) {
+export function setGptInstructEnabled(enabled, options) {
+  return setGlobalInstructions("gptInstruct", enabled, options);
+}
+
+async function managerSetInstructions(id, { enabled, version } = {}) {
   requireCodexIntegration();
   assertManagerWritable();
   requireInstallation();
-  return setGlobalInstructions(id, enabled);
+  return setGlobalInstructions(id, enabled, { version });
 }
 
 async function managerImagegenDisable() {
@@ -11157,6 +11231,7 @@ function managerOperations() {
       "set-privacy-filter": job("設定隱私脫敏過濾", managerSetPrivacyFilter),
       "set-keysmith": job("Keysmith", params => managerSetInstructions("keysmith", params)),
       "set-ai-pojia": job("AI 破甲", params => managerSetInstructions("aiPojia", params)),
+      "set-gpt-instruct": job("gpt-instruct", params => managerSetInstructions("gptInstruct", params)),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
       "chatgpt-login": job("登入 ChatGPT 帳號", managerChatgptLogin),
       "imagegen-setup": job("偵測並啟用中轉生圖", managerImagegenSetup),
