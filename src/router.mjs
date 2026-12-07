@@ -1287,6 +1287,7 @@ const stats = {
   lastClaudeToolContext: null,
   imagesOmitted: 0,
   officialPassthroughs: 0,
+  searchModelRewrites: 0,
   trailingThinkingTrimmed: 0,
   claudeToolOutputsMerged: 0,
   claudeLateToolOutputs: 0,
@@ -3393,7 +3394,17 @@ export function rewriteCustomBody(body, route) {
 // 這裡不自己驗證身分，原樣轉送即可：官方後端本來就會自己判斷。
 async function proxyToOfficial(request, response, incomingUrl) {
   if (isQuotaModeRequest(request.headers)) throw rejectQuotaModeOfficial();
-  const body = decodeRequestBody(await readRequestBody(request), request.headers["content-encoding"]);
+  let body = decodeRequestBody(await readRequestBody(request), request.headers["content-encoding"]);
+  if (request.method === "POST" && isSearchPath(incomingUrl.pathname)) {
+    const rewrite = rewriteSearchModel(body, () => officialSearchModel(readSearchCatalog(), configuredSearchModel()));
+    if (rewrite) {
+      // content-encoding 在 requestHopByHopHeaders 裡不會轉送，content-length 由 fetch 重新計算，
+      // 所以直接送出解壓後重新序列化的明文即可。
+      body = rewrite.body;
+      stats.searchModelRewrites += 1;
+      process.stderr.write(`model-router-search-model-rewrite:${JSON.stringify({ from: rewrite.from, to: rewrite.to })}\n`);
+    }
+  }
   const controller = new AbortController();
   response.on("close", () => { if (!response.writableFinished) controller.abort(); });
   const init = {
@@ -3407,6 +3418,67 @@ async function proxyToOfficial(request, response, incomingUrl) {
   stats.officialPassthroughs += 1;
   stats.lastOfficialStatus = upstream.status;
   await streamUpstream(upstream, response);
+}
+
+// --- 網頁搜尋的模型欄位 -------------------------------------------------------------
+//
+// Codex 的網頁搜尋（web.run 的 search / open）是 POST /v1/alpha/search，JSON body 頂層帶著
+// 目前聊天的模型 slug。聊天選了 custom/ 模型時，官方後端不認得這個 slug，整組搜尋都回
+// 400 Invalid model ID；隱藏官方模型時使用者只能選 custom/，搜尋就一定壞掉。
+// 這裡只把 custom/ 換成官方模型，其他欄位與官方 slug 原樣轉送。
+// notes / history（/v1/alpha/notes/v2/*、/v1/alpha/history/v2/*）的 body 只有工具參數與
+// context（session_id、current_agent_name），不帶模型，不需要改寫。
+export const SEARCH_MODEL_EXCLUDED = new Set(["codex-auto-review"]);
+
+export function isSearchPath(pathname) {
+  return /\/alpha\/search\/?$/.test(String(pathname || ""));
+}
+
+// 指定的 searchModel 優先；沒指定（或誤填 custom/）時，從模型目錄挑非 custom/、非
+// codex-auto-review 的模型，依 priority 由小到大取第一個。都沒有就回傳 null。
+export function officialSearchModel(catalog, preferred = null) {
+  const chosen = typeof preferred === "string" ? preferred.trim() : "";
+  if (chosen && !chosen.startsWith("custom/")) return chosen;
+  const models = Array.isArray(catalog?.models) ? catalog.models : [];
+  const rank = (model) => (Number.isFinite(model.priority) ? model.priority : Number.POSITIVE_INFINITY);
+  const candidates = models.filter((model) => typeof model?.slug === "string" && model.slug &&
+    !model.slug.startsWith("custom/") && !SEARCH_MODEL_EXCLUDED.has(model.slug));
+  candidates.sort((a, b) => rank(a) - rank(b));
+  return candidates[0]?.slug ?? null;
+}
+
+// body 是解壓後的明文。只有 JSON 物件且 model 以 custom/ 開頭、又挑得到官方模型時才改寫；
+// 其他情況回傳 null，呼叫端原樣轉送。pickModel 延後到確定要改寫時才呼叫，避免每次都讀目錄。
+export function rewriteSearchModel(body, pickModel) {
+  if (!body || body.length === 0) return null;
+  let parsed;
+  try { parsed = JSON.parse(Buffer.isBuffer(body) ? body.toString("utf8") : String(body)); } catch { return null; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (typeof parsed.model !== "string" || !parsed.model.startsWith("custom/")) return null;
+  const to = pickModel();
+  if (typeof to !== "string" || !to || to.startsWith("custom/")) return null;
+  return { body: Buffer.from(JSON.stringify({ ...parsed, model: to }), "utf8"), from: parsed.model, to };
+}
+
+// settings.json 每次重讀：管理頁改了搜尋模型，不必重新啟動路由器。
+function configuredSearchModel() {
+  try { return JSON.parse(readFileSync(settingsPath, "utf8")).searchModel ?? null; }
+  catch { return settings.searchModel ?? null; }
+}
+
+// models.json 有一兩 MB，依修改時間與大小快取，目錄同步改寫後下一次搜尋自動重讀。
+let searchCatalogCache = { key: null, catalog: null };
+function readSearchCatalog() {
+  try {
+    const info = statSync(settings.catalogPath);
+    const key = `${info.mtimeMs}:${info.size}`;
+    if (key !== searchCatalogCache.key) {
+      searchCatalogCache = { key, catalog: JSON.parse(readFileSync(settings.catalogPath, "utf8")) };
+    }
+    return searchCatalogCache.catalog;
+  } catch {
+    return null;
+  }
 }
 
 export function targetUrl(custom, incomingUrl, provider = primaryProvider) {

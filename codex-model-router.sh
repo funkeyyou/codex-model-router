@@ -108,7 +108,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.10";
+const INSTALLER_VERSION = "1.49.11";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2921,6 +2921,8 @@ export const preservedSettingKeys = [
   "customModelOrder",
   "hideOfficialModels",
   "classicSubagents",
+  // 網頁搜尋（/v1/alpha/search）改用的官方模型；未設定時路由器依模型目錄自動挑選。
+  "searchModel",
   "quotaProtection",
   "privacyFilter",
   "heartbeatIntervalMs",
@@ -8439,6 +8441,7 @@ async function managerState() {
     account: codexIntegrationEnabled() ? safeAccountPlan() : null,
     ...await managerInstructionStatuses(),
     backgroundModels: readBackgroundModels(),
+    searchModel: searchModelState(settings, catalogModels),
     config: hints === undefined ? null : hints,
     imagegen,
     claudeCli: {
@@ -9971,6 +9974,53 @@ async function managerSetBackgroundModel({ kind, model } = {}) {
   return { changed: true, ...next };
 }
 
+// --- 網頁搜尋模型 ----------------------------------------------------------------
+//
+// Codex 的網頁搜尋把目前聊天的模型 slug 一起送給官方後端；聊天選了 custom/ 模型時官方不認得，
+// 路由器會把它換成官方模型。settings.searchModel 指定要換成哪一個；未設定時依模型目錄挑
+// 非 custom/、非 codex-auto-review、priority 最小的官方模型（與路由器的挑法一致）。
+// 路由器每次搜尋都重讀 settings.json，不必重新啟動。
+const SEARCH_MODEL_EXCLUDED = new Set(["codex-auto-review"]);
+
+function searchModelOptions(catalogModels) {
+  const rank = (model) => (Number.isFinite(model.priority) ? model.priority : Number.POSITIVE_INFINITY);
+  return catalogModels
+    .filter((model) => typeof model?.slug === "string" && model.slug && !model.slug.startsWith("custom/") &&
+      !SEARCH_MODEL_EXCLUDED.has(model.slug))
+    .sort((a, b) => rank(a) - rank(b))
+    .map((model) => ({ slug: model.slug, displayName: terminalSafeText(model.display_name || model.slug, 80) || model.slug }));
+}
+
+function searchModelState(settings, catalogModels) {
+  const options = searchModelOptions(catalogModels);
+  const configured = typeof settings.searchModel === "string" && settings.searchModel.trim() &&
+    !settings.searchModel.startsWith("custom/") ? settings.searchModel.trim() : null;
+  return { configured, auto: options[0]?.slug || null, options };
+}
+
+async function managerSetSearchModel({ model } = {}) {
+  requireCodexIntegration();
+  assertManagerWritable();
+  const { settings, catalog } = requireInstallation();
+  const target = model === null || model === "" || model === undefined ? null : String(model).trim();
+  if (target && target.startsWith("custom/")) fail("網頁搜尋只能使用官方模型。");
+  if (target && !searchModelOptions(Array.isArray(catalog?.models) ? catalog.models : [])
+    .some((option) => option.slug === target)) {
+    fail("找不到這個官方模型，請重新整理管理頁。");
+  }
+  const current = typeof settings.searchModel === "string" && settings.searchModel.trim() ? settings.searchModel.trim() : null;
+  if (current === target) {
+    console.log("設定沒有變更。");
+    return { changed: false, searchModel: target };
+  }
+  const next = { ...settings };
+  if (target) next.searchModel = target;
+  else delete next.searchModel;
+  writeJsonAtomic(settingsPath, next);
+  console.log(target ? `網頁搜尋改用 ${target}，不必重新啟動。` : "網頁搜尋改回自動挑選官方模型。");
+  return { changed: true, searchModel: target };
+}
+
 // --- 模型使用記錄 ----------------------------------------------------------------
 
 // --- 第三方模型生圖保護 ------------------------------------------------------------
@@ -11311,6 +11361,7 @@ function managerOperations() {
       "set-ai-pojia": job("AI 破甲", params => managerSetInstructions("aiPojia", params)),
       "set-gpt-instruct": job("gpt-instruct", params => managerSetInstructions("gptInstruct", params)),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
+      "set-search-model": job("設定網頁搜尋模型", managerSetSearchModel),
       "chatgpt-login": job("登入 ChatGPT 帳號", managerChatgptLogin),
       "imagegen-setup": job("偵測並啟用中轉生圖", managerImagegenSetup),
       "imagegen-disable": job("停用中轉生圖", managerImagegenDisable),
@@ -13184,6 +13235,7 @@ const stats = {
   lastClaudeToolContext: null,
   imagesOmitted: 0,
   officialPassthroughs: 0,
+  searchModelRewrites: 0,
   trailingThinkingTrimmed: 0,
   claudeToolOutputsMerged: 0,
   claudeLateToolOutputs: 0,
@@ -15290,7 +15342,17 @@ export function rewriteCustomBody(body, route) {
 // 這裡不自己驗證身分，原樣轉送即可：官方後端本來就會自己判斷。
 async function proxyToOfficial(request, response, incomingUrl) {
   if (isQuotaModeRequest(request.headers)) throw rejectQuotaModeOfficial();
-  const body = decodeRequestBody(await readRequestBody(request), request.headers["content-encoding"]);
+  let body = decodeRequestBody(await readRequestBody(request), request.headers["content-encoding"]);
+  if (request.method === "POST" && isSearchPath(incomingUrl.pathname)) {
+    const rewrite = rewriteSearchModel(body, () => officialSearchModel(readSearchCatalog(), configuredSearchModel()));
+    if (rewrite) {
+      // content-encoding 在 requestHopByHopHeaders 裡不會轉送，content-length 由 fetch 重新計算，
+      // 所以直接送出解壓後重新序列化的明文即可。
+      body = rewrite.body;
+      stats.searchModelRewrites += 1;
+      process.stderr.write(`model-router-search-model-rewrite:${JSON.stringify({ from: rewrite.from, to: rewrite.to })}\n`);
+    }
+  }
   const controller = new AbortController();
   response.on("close", () => { if (!response.writableFinished) controller.abort(); });
   const init = {
@@ -15304,6 +15366,67 @@ async function proxyToOfficial(request, response, incomingUrl) {
   stats.officialPassthroughs += 1;
   stats.lastOfficialStatus = upstream.status;
   await streamUpstream(upstream, response);
+}
+
+// --- 網頁搜尋的模型欄位 -------------------------------------------------------------
+//
+// Codex 的網頁搜尋（web.run 的 search / open）是 POST /v1/alpha/search，JSON body 頂層帶著
+// 目前聊天的模型 slug。聊天選了 custom/ 模型時，官方後端不認得這個 slug，整組搜尋都回
+// 400 Invalid model ID；隱藏官方模型時使用者只能選 custom/，搜尋就一定壞掉。
+// 這裡只把 custom/ 換成官方模型，其他欄位與官方 slug 原樣轉送。
+// notes / history（/v1/alpha/notes/v2/*、/v1/alpha/history/v2/*）的 body 只有工具參數與
+// context（session_id、current_agent_name），不帶模型，不需要改寫。
+export const SEARCH_MODEL_EXCLUDED = new Set(["codex-auto-review"]);
+
+export function isSearchPath(pathname) {
+  return /\/alpha\/search\/?$/.test(String(pathname || ""));
+}
+
+// 指定的 searchModel 優先；沒指定（或誤填 custom/）時，從模型目錄挑非 custom/、非
+// codex-auto-review 的模型，依 priority 由小到大取第一個。都沒有就回傳 null。
+export function officialSearchModel(catalog, preferred = null) {
+  const chosen = typeof preferred === "string" ? preferred.trim() : "";
+  if (chosen && !chosen.startsWith("custom/")) return chosen;
+  const models = Array.isArray(catalog?.models) ? catalog.models : [];
+  const rank = (model) => (Number.isFinite(model.priority) ? model.priority : Number.POSITIVE_INFINITY);
+  const candidates = models.filter((model) => typeof model?.slug === "string" && model.slug &&
+    !model.slug.startsWith("custom/") && !SEARCH_MODEL_EXCLUDED.has(model.slug));
+  candidates.sort((a, b) => rank(a) - rank(b));
+  return candidates[0]?.slug ?? null;
+}
+
+// body 是解壓後的明文。只有 JSON 物件且 model 以 custom/ 開頭、又挑得到官方模型時才改寫；
+// 其他情況回傳 null，呼叫端原樣轉送。pickModel 延後到確定要改寫時才呼叫，避免每次都讀目錄。
+export function rewriteSearchModel(body, pickModel) {
+  if (!body || body.length === 0) return null;
+  let parsed;
+  try { parsed = JSON.parse(Buffer.isBuffer(body) ? body.toString("utf8") : String(body)); } catch { return null; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  if (typeof parsed.model !== "string" || !parsed.model.startsWith("custom/")) return null;
+  const to = pickModel();
+  if (typeof to !== "string" || !to || to.startsWith("custom/")) return null;
+  return { body: Buffer.from(JSON.stringify({ ...parsed, model: to }), "utf8"), from: parsed.model, to };
+}
+
+// settings.json 每次重讀：管理頁改了搜尋模型，不必重新啟動路由器。
+function configuredSearchModel() {
+  try { return JSON.parse(readFileSync(settingsPath, "utf8")).searchModel ?? null; }
+  catch { return settings.searchModel ?? null; }
+}
+
+// models.json 有一兩 MB，依修改時間與大小快取，目錄同步改寫後下一次搜尋自動重讀。
+let searchCatalogCache = { key: null, catalog: null };
+function readSearchCatalog() {
+  try {
+    const info = statSync(settings.catalogPath);
+    const key = `${info.mtimeMs}:${info.size}`;
+    if (key !== searchCatalogCache.key) {
+      searchCatalogCache = { key, catalog: JSON.parse(readFileSync(settings.catalogPath, "utf8")) };
+    }
+    return searchCatalogCache.catalog;
+  } catch {
+    return null;
+  }
 }
 
 export function targetUrl(custom, incomingUrl, provider = primaryProvider) {
@@ -26019,7 +26142,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "API Key 模式已開啟：官方模型暫停使用，第三方模型可以照常發送。": "API key mode is on: official models are paused, third-party models send as usual.",
 "前往設定": "Open settings",
 "背景任務模型": "Background task model",
-"標題等：{light} · 記憶整理：{memory}": "Titles etc.: {light} · Memory: {memory}",
+"標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}": "Titles etc.: {light} · Memory: {memory} · Web search: {search}",
 "收合": "Collapse",
 "任務標題": "Task title",
 "後續建議": "Follow-up suggestions",
@@ -26082,6 +26205,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "官方模型（Codex 預設）": "Official models (Codex default)",
 "已改由第三方模型處理 {count} 個背景任務。": "{count} background tasks handled by the third-party model so far.",
 "設定背景任務模型": "Set background task model",
+"網頁搜尋（聊天選自訂模型時改用的官方模型）": "Web search (official model used when the chat uses a custom model)",
+"自動": "Auto",
+"自動（{model}）": "Auto ({model})",
+"原本選的官方模型已不在模型清單，仍會照設定送出。": "The selected official model is no longer in the model list; searches still use it as configured.",
+"Codex 的網頁搜尋會把目前聊天的模型一起送給官方後端；聊天選了自訂模型時官方不認得，搜尋會失敗。路由器會改用這裡選的官方模型，自動則挑模型清單中排序最前面的官方模型。": "Codex's web search sends the current chat's model to the official backend, which rejects custom models and fails the search. The router swaps in the official model chosen here; Auto picks the first official model in the model list.",
+"設定網頁搜尋模型": "Set web search model",
 "API Key 模式已開啟：官方模型暫停使用，第三方模型可以照常發送（已擋下 {count} 個官方模型請求）。": "API key mode is on: official models are paused, third-party models send as usual ({count} official-model requests blocked).",
 "移除全域上下文": "Remove global context",
 "移除後每個模型改用自己的上下文：官方模型使用 Codex 內建值，自訂模型使用模型頁的設定。修改前會自動備份。": "Each model then uses its own context: official models use Codex's built-in values, custom models use the Models page settings. A backup is made first.",
@@ -27766,7 +27895,15 @@ function renderBackgroundModelPanel(models, blocked) {
     const model = models.find((item) => item.slug === slug);
     return model ? model.displayName : t("官方");
   };
-  const summary = t("標題等：{light} · 記憶整理：{memory}", { light: name(current.light), memory: name(current.memory) });
+  const search = state.searchModel || { configured: null, auto: null, options: [] };
+  const searchOptions = Array.isArray(search.options) ? search.options : [];
+  const officialName = (slug) => {
+    const option = searchOptions.find((item) => item.slug === slug);
+    return option ? option.displayName : slug;
+  };
+  const searchName = search.configured ? officialName(search.configured) : t("自動");
+  const summary = t("標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}",
+    { light: name(current.light), memory: name(current.memory), search: searchName });
   const toggle = h("button", { type: "button", class: "button small", "aria-expanded": String(backgroundPanelOpen),
     onclick: () => { backgroundPanelOpen = !backgroundPanelOpen; renderView(); } },
   backgroundPanelOpen ? t("收合") : t("設定"));
@@ -27791,7 +27928,23 @@ function renderBackgroundModelPanel(models, blocked) {
         selector("light", t("任務標題、後續建議、分支描述")),
         selector("memory", t("記憶整理（會呼叫工具、內容較長，用量較多）"))),
       (current.light || current.memory) && handled ? paragraph(t("已改由第三方模型處理 {count} 個背景任務。", { count: formatNumber(handled) }), "note") : null,
-      paragraph(t("只辨認這幾種背景任務固定的提示詞；你在選擇器手動選的模型，一般對話不受影響。變更立即生效，不必重新啟動。"), "note")));
+      paragraph(t("只辨認這幾種背景任務固定的提示詞；你在選擇器手動選的模型，一般對話不受影響。變更立即生效，不必重新啟動。"), "note"),
+      renderSearchModelField(search, searchOptions, officialName, blocked)));
+}
+
+// 網頁搜尋模型：Codex 的搜尋請求帶著聊天的模型 slug，custom/ 會被官方拒絕，路由器改用這裡選的官方模型。
+function renderSearchModelField(search, options, officialName, blocked) {
+  const value = search.configured || "";
+  const missing = Boolean(value) && !options.some((option) => option.slug === value);
+  const autoLabel = search.auto ? t("自動（{model}）", { model: officialName(search.auto) }) : t("自動");
+  return h("div", { class: "stack" },
+    h("label", { class: "field" }, h("span", { text: t("網頁搜尋（聊天選自訂模型時改用的官方模型）") }),
+      h("select", { disabled: blocked, onchange: (event) => runJob("set-search-model", { model: event.target.value || null }, { title: t("設定網頁搜尋模型") }) },
+        h("option", { value: "", selected: !value, text: autoLabel }),
+        missing ? h("option", { value, selected: true, text: value }) : null,
+        options.map((option) => h("option", { value: option.slug, selected: option.slug === value, text: option.displayName }))),
+      missing ? h("span", { class: "hint warn", text: t("原本選的官方模型已不在模型清單，仍會照設定送出。") }) : null),
+    paragraph(t("Codex 的網頁搜尋會把目前聊天的模型一起送給官方後端；聊天選了自訂模型時官方不認得，搜尋會失敗。路由器會改用這裡選的官方模型，自動則挑模型清單中排序最前面的官方模型。"), "note"));
 }
 
 function limitsCell(model) {
@@ -29474,6 +29627,7 @@ function jobTitle(type, fallback) {
     "set-ai-pojia": t("AI 破甲"),
     "set-gpt-instruct": "gpt-instruct",
     "set-background-model": t("設定背景任務模型"),
+    "set-search-model": t("設定網頁搜尋模型"),
     "set-claude-desktop": t("設定 Claude Desktop 接入"),
     "connect-claude-desktop": t("一鍵接入 Claude Desktop"), "restore-claude-desktop": t("一鍵回退 Claude Desktop"),
     "chatgpt-login": t("登入 ChatGPT 帳號"),
@@ -29496,6 +29650,7 @@ const BACKGROUND_JOB_TYPES = new Set([
   "set-official-model-visibility",
   "set-upstream-image-guard",
   "set-background-model",
+  "set-search-model",
   "set-tool-output-budget",
   "set-global-context",
   "set-hidden-models",

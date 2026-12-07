@@ -30,7 +30,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.10";
+const INSTALLER_VERSION = "1.49.11";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2843,6 +2843,8 @@ export const preservedSettingKeys = [
   "customModelOrder",
   "hideOfficialModels",
   "classicSubagents",
+  // 網頁搜尋（/v1/alpha/search）改用的官方模型；未設定時路由器依模型目錄自動挑選。
+  "searchModel",
   "quotaProtection",
   "privacyFilter",
   "heartbeatIntervalMs",
@@ -8361,6 +8363,7 @@ async function managerState() {
     account: codexIntegrationEnabled() ? safeAccountPlan() : null,
     ...await managerInstructionStatuses(),
     backgroundModels: readBackgroundModels(),
+    searchModel: searchModelState(settings, catalogModels),
     config: hints === undefined ? null : hints,
     imagegen,
     claudeCli: {
@@ -9893,6 +9896,53 @@ async function managerSetBackgroundModel({ kind, model } = {}) {
   return { changed: true, ...next };
 }
 
+// --- 網頁搜尋模型 ----------------------------------------------------------------
+//
+// Codex 的網頁搜尋把目前聊天的模型 slug 一起送給官方後端；聊天選了 custom/ 模型時官方不認得，
+// 路由器會把它換成官方模型。settings.searchModel 指定要換成哪一個；未設定時依模型目錄挑
+// 非 custom/、非 codex-auto-review、priority 最小的官方模型（與路由器的挑法一致）。
+// 路由器每次搜尋都重讀 settings.json，不必重新啟動。
+const SEARCH_MODEL_EXCLUDED = new Set(["codex-auto-review"]);
+
+function searchModelOptions(catalogModels) {
+  const rank = (model) => (Number.isFinite(model.priority) ? model.priority : Number.POSITIVE_INFINITY);
+  return catalogModels
+    .filter((model) => typeof model?.slug === "string" && model.slug && !model.slug.startsWith("custom/") &&
+      !SEARCH_MODEL_EXCLUDED.has(model.slug))
+    .sort((a, b) => rank(a) - rank(b))
+    .map((model) => ({ slug: model.slug, displayName: terminalSafeText(model.display_name || model.slug, 80) || model.slug }));
+}
+
+function searchModelState(settings, catalogModels) {
+  const options = searchModelOptions(catalogModels);
+  const configured = typeof settings.searchModel === "string" && settings.searchModel.trim() &&
+    !settings.searchModel.startsWith("custom/") ? settings.searchModel.trim() : null;
+  return { configured, auto: options[0]?.slug || null, options };
+}
+
+async function managerSetSearchModel({ model } = {}) {
+  requireCodexIntegration();
+  assertManagerWritable();
+  const { settings, catalog } = requireInstallation();
+  const target = model === null || model === "" || model === undefined ? null : String(model).trim();
+  if (target && target.startsWith("custom/")) fail("網頁搜尋只能使用官方模型。");
+  if (target && !searchModelOptions(Array.isArray(catalog?.models) ? catalog.models : [])
+    .some((option) => option.slug === target)) {
+    fail("找不到這個官方模型，請重新整理管理頁。");
+  }
+  const current = typeof settings.searchModel === "string" && settings.searchModel.trim() ? settings.searchModel.trim() : null;
+  if (current === target) {
+    console.log("設定沒有變更。");
+    return { changed: false, searchModel: target };
+  }
+  const next = { ...settings };
+  if (target) next.searchModel = target;
+  else delete next.searchModel;
+  writeJsonAtomic(settingsPath, next);
+  console.log(target ? `網頁搜尋改用 ${target}，不必重新啟動。` : "網頁搜尋改回自動挑選官方模型。");
+  return { changed: true, searchModel: target };
+}
+
 // --- 模型使用記錄 ----------------------------------------------------------------
 
 // --- 第三方模型生圖保護 ------------------------------------------------------------
@@ -11233,6 +11283,7 @@ function managerOperations() {
       "set-ai-pojia": job("AI 破甲", params => managerSetInstructions("aiPojia", params)),
       "set-gpt-instruct": job("gpt-instruct", params => managerSetInstructions("gptInstruct", params)),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
+      "set-search-model": job("設定網頁搜尋模型", managerSetSearchModel),
       "chatgpt-login": job("登入 ChatGPT 帳號", managerChatgptLogin),
       "imagegen-setup": job("偵測並啟用中轉生圖", managerImagegenSetup),
       "imagegen-disable": job("停用中轉生圖", managerImagegenDisable),

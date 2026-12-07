@@ -675,6 +675,24 @@ test("網頁管理介面：排序與修改只改模型目錄，Codex 模型清�
   assert.equal(readFileSync(join(root, "auth.json"), "utf8"), originalAuth);
   assert.equal(readFileSync(join(root, "config.toml"), "utf8"), originalConfig);
 
+  // 網頁搜尋模型：只能選官方模型，寫入 settings.json 的 searchModel；改回自動時移除欄位。
+  const searchState = (await ui.call("/api/state")).json.searchModel;
+  assert.equal(searchState.configured, null);
+  assert.ok(searchState.options.length > 0, JSON.stringify(searchState));
+  assert.ok(searchState.options.every((option) => !option.slug.startsWith("custom/") && option.slug !== "codex-auto-review"));
+  assert.equal(searchState.auto, searchState.options[0].slug);
+  const searchTarget = searchState.options.at(-1).slug;
+  const customSearch = await ui.runJob("set-search-model", { model: "custom/e2e-a" });
+  assert.equal(customSearch.status, "failed");
+  assert.match(customSearch.error, /只能使用官方模型/);
+  const setSearch = await ui.runJob("set-search-model", { model: searchTarget });
+  assert.equal(setSearch.status, "succeeded", setSearch.output);
+  assert.equal(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")).searchModel, searchTarget);
+  assert.equal((await ui.call("/api/state")).json.searchModel.configured, searchTarget);
+  const autoSearch = await ui.runJob("set-search-model", { model: null });
+  assert.equal(autoSearch.status, "succeeded", autoSearch.output);
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")), "searchModel"), false);
+
   // 隱藏的官方模型：清單來自 Codex 內建目錄，只列 visibility=hide 的官方模型。
   const hiddenResponse = await query("hidden-models");
   assert.ok(Array.isArray(hiddenResponse.models), JSON.stringify(hiddenResponse));

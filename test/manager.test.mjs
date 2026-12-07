@@ -404,7 +404,7 @@ test("管理頁腳本可編譯，且符合 CSP：無行內事件、無 style 屬
     "remove-provider", "reorder-models", "repair-models", "restart-desktop", "restart-router", "restore-claude-desktop", "save-combo",
     "set-ai-pojia", "set-background-model", "set-classic-subagents", "set-claude-desktop", "set-default-subagent", "set-global-context", "set-gpt-instruct",
     "set-hidden-models", "set-keysmith", "set-official-model-visibility", "set-privacy-filter", "set-quota-mode",
-    "set-quota-protection", "set-tool-output-budget", "set-upstream-image-guard",
+    "set-quota-protection", "set-search-model", "set-tool-output-budget", "set-upstream-image-guard",
     "uninstall", "update"]);
   // 頁面用到的查詢都要是安裝器提供的。
   const queryTypes = new Set([...managerPage.matchAll(/(?:ensureQuery|refreshButton|reloadQuery)\("([a-z-]+)"/g)].map((match) => match[1]));
