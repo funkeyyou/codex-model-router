@@ -693,6 +693,21 @@ test("網頁管理介面：排序與修改只改模型目錄，Codex 模型清�
   assert.equal(autoSearch.status, "succeeded", autoSearch.output);
   assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")), "searchModel"), false);
 
+  // Claude 拒答自動續寫：預設關閉，切換後熱寫入 settings.json。
+  assert.equal((await ui.call("/api/state")).json.claudeRefusalAutoContinue, false);
+  const invalidRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: "yes" });
+  assert.equal(invalidRefusalContinue.status, "failed");
+  const enableRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: true });
+  assert.equal(enableRefusalContinue.status, "succeeded", enableRefusalContinue.output);
+  assert.equal(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")).claudeRefusalAutoContinue, true);
+  assert.equal((await ui.call("/api/state")).json.claudeRefusalAutoContinue, true);
+  const sameRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: true });
+  assert.deepEqual([sameRefusalContinue.status, sameRefusalContinue.result.changed], ["succeeded", false]);
+  const disableRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: false });
+  assert.equal(disableRefusalContinue.status, "succeeded", disableRefusalContinue.output);
+  assert.equal(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")).claudeRefusalAutoContinue, false);
+  assert.equal((await ui.call("/api/state")).json.claudeRefusalAutoContinue, false);
+
   // 隱藏的官方模型：清單來自 Codex 內建目錄，只列 visibility=hide 的官方模型。
   const hiddenResponse = await query("hidden-models");
   assert.ok(Array.isArray(hiddenResponse.models), JSON.stringify(hiddenResponse));

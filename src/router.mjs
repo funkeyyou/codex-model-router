@@ -15,6 +15,7 @@ import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
   toAnthropicRequest,
   bridgeAnthropicStream,
+  buildClaudeRefusalContinueRequest,
   decodeCompaction,
   codexErrorFromUpstream,
   COMPACTION_REPLAY_PREFIX,
@@ -1264,6 +1265,8 @@ const stats = {
   codexUserAgentProviders: [],
   translatedRequests: 0,
   claudeRefusals: 0,
+  claudeRefusalRetries: 0,
+  claudeRefusalRecovered: 0,
   claudeEmptyResponses: 0,
   claudeOutputLimitFailures: 0,
   lastClaudeFailure: null,
@@ -4852,6 +4855,11 @@ function privacyFilterSummary() {
   return { ...privacyFilterSetting(), redactions: stats.privacyRedactions };
 }
 
+export function claudeRefusalAutoContinueEnabled() {
+  const current = readHotSettings();
+  return (current.claudeRefusalAutoContinue ?? settings.claudeRefusalAutoContinue) === true;
+}
+
 function validLuhn(digits) {
   let sum = 0;
   let alt = false;
@@ -5158,38 +5166,75 @@ export async function fetchModelUpstream(
       if (upstreamRequestTooLarge(anthropicBody.length)) {
         return oversizeResponse(anthropicBody.length);
       }
-      if (route.transport === "claude-cli") {
-        const { fetchClaudeCli } = await import("./claude-cli.mjs");
-        const translated = await fetchClaudeCli(budget.request, {
-          ...settings.claudeCli, effort: outboundBodyObject?.reasoning?.effort,
-          fast: outboundBodyObject?.service_tier === "priority",
-        }, signal, {
-          onDiagnostic: (event) => {
-            if (event?.type === "cache_marker_fallback") stats.claudeCliCacheFallbacks += 1;
-            if (event?.fastState) stats.lastClaudeCliFastState = event.fastState;
-            if (event?.fastState) stats.lastClaudeCliFastDisabledReason = event.fastDisabledReason || null;
-          },
-        });
-        if (outboundBodyObject?.service_tier === "priority") stats.claudeCliFastRequests += 1;
+      const sendAnthropic = async (payload, payloadBody) => {
+        if (route.transport === "claude-cli") {
+          const { fetchClaudeCli } = await import("./claude-cli.mjs");
+          const translated = await fetchClaudeCli(payload, {
+            ...settings.claudeCli, effort: outboundBodyObject?.reasoning?.effort,
+            fast: outboundBodyObject?.service_tier === "priority",
+          }, signal, {
+            onDiagnostic: (event) => {
+              if (event?.type === "cache_marker_fallback") stats.claudeCliCacheFallbacks += 1;
+              if (event?.fastState) stats.lastClaudeCliFastState = event.fastState;
+              if (event?.fastState) stats.lastClaudeCliFastDisabledReason = event.fastDisabledReason || null;
+            },
+          });
+          if (outboundBodyObject?.service_tier === "priority") stats.claudeCliFastRequests += 1;
+          stats.lastCustomStatus = translated.status;
+          stats.lastProvider = "claude-cli";
+          return translated;
+        }
+        const upstreamController = new AbortController();
+        const upstreamSignal = signal ? AbortSignal.any([signal, upstreamController.signal]) : upstreamController.signal;
+        const translated = await fetchCustom(
+          provider,
+          new URL(`${provider.apiRoot}/messages`),
+          requestHeaders,
+          payloadBody,
+          upstreamSignal,
+          { route, usage: meta.history.usage },
+        );
+        meta.abortClaudeUpstream = () => upstreamController.abort();
+        meta.claudeStreamIdleTimeoutMs = claudeStreamIdleTimeoutMs;
         stats.lastCustomStatus = translated.status;
-        stats.lastProvider = "claude-cli";
+        recordUpstreamFailure(translated, { transport: meta.transport, route: "custom", model: body?.model, provider });
         return translated;
+      };
+      if (claudeRefusalAutoContinueEnabled()) {
+        meta.retryOnRefusal = async ({ partialText }) => {
+          const retryRequest = buildClaudeRefusalContinueRequest(meta.anthropicRequest, partialText);
+          if (!retryRequest) return null;
+          const retryBody = Buffer.from(JSON.stringify(retryRequest));
+          if (upstreamRequestTooLarge(retryBody.length)) return null;
+          stats.claudeRefusalRetries += 1;
+          process.stderr.write(`model-router-claude-refusal-retry:${JSON.stringify({
+            at: new Date().toISOString(),
+            model: typeof meta.model === "string" ? meta.model.slice(0, 160) : null,
+            transport: meta.transport || null,
+            provider: isLocalCli(route) ? route.transport : route?.providerId || null,
+            hadText: Boolean(partialText?.trim()),
+          })}\n`);
+          let retryUpstream;
+          try {
+            retryUpstream = await sendAnthropic(retryRequest, retryBody);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            return null;
+          }
+          if (retryUpstream.status >= 200 && retryUpstream.status < 300 && retryUpstream.body) {
+            return { body: meta.wrapRetryStream ? meta.wrapRetryStream(retryUpstream.body) : retryUpstream.body };
+          }
+          try {
+            const text = await retryUpstream.text();
+            const retryAfter = retryUpstream.headers?.get?.("retry-after") ?? null;
+            const details = upstreamErrorDetails(retryUpstream.status, text, retryAfter);
+            return { error: { code: details.code, message: details.message } };
+          } catch {
+            return null;
+          }
+        };
       }
-      const upstreamController = new AbortController();
-      const upstreamSignal = signal ? AbortSignal.any([signal, upstreamController.signal]) : upstreamController.signal;
-      const translated = await fetchCustom(
-        provider,
-        new URL(`${provider.apiRoot}/messages`),
-        requestHeaders,
-        anthropicBody,
-        upstreamSignal,
-        { route, usage: meta.history.usage },
-      );
-      meta.abortClaudeUpstream = () => upstreamController.abort();
-      meta.claudeStreamIdleTimeoutMs = claudeStreamIdleTimeoutMs;
-      stats.lastCustomStatus = translated.status;
-      recordUpstreamFailure(translated, { transport: meta.transport, route: "custom", model: body?.model, provider });
-      return translated;
+      return sendAnthropic(budget.request, anthropicBody);
     }
     const budget = budgetToolImages(outboundBodyObject);
     recordImageBudget(budget);
@@ -6447,6 +6492,9 @@ export async function bridgeTranslatedToHttp(upstream, response, meta) {
     upstream.body,
     (event) => {
       if (isTerminalEvent(event)) { sawTerminal = true; response.routerTerminalSent = true; }
+      if (meta.claudeRefusalRetried && (event.type === "response.completed" || event.type === "response.incomplete")) {
+        stats.claudeRefusalRecovered += 1;
+      }
       recordClaudeBridgeFailure(event, meta);
       rememberHistoryEvent(meta.history, event);
       response.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
@@ -6473,12 +6521,16 @@ export async function bridgeTranslatedToWebSocket(upstream, socket, meta, captur
         }
       }
     : null;
+  if (tee && meta.translate === "anthropic") meta.wrapRetryStream = tee;
   let sawTerminal = false;
   await streamBridgeFor(meta)(
     tee ? tee(upstream.body) : upstream.body,
     (event) => {
       captureAppend(captureId, "response.sse", `data: ${JSON.stringify(event)}\n\n`);
       if (isTerminalEvent(event)) sawTerminal = true;
+      if (meta.claudeRefusalRetried && (event.type === "response.completed" || event.type === "response.incomplete")) {
+        stats.claudeRefusalRecovered += 1;
+      }
       recordClaudeBridgeFailure(event, meta);
       rememberHistoryEvent(meta.history, event);
       sendWebSocketJson(socket, event);
@@ -7061,6 +7113,7 @@ const server = http.createServer(async (request, response) => {
         keyPools: keyPoolSummary(),
         upstreamImageGuard: upstreamImageGuardEnabled(),
         classicSubagents: classicSubagentsEnabled(),
+        claudeRefusalAutoContinue: claudeRefusalAutoContinueEnabled(),
         quotaProtection: officialQuotaProtectionSummary(),
         privacyFilter: privacyFilterSummary(),
         requestCompression: requestCompressionSummary(),

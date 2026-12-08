@@ -592,12 +592,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "啟用後，其他模型可能無法正常使用，尤其是 Claude 模型（含 CLI 訂閱）。需要使用這些模型時，請先關閉此功能。": "Other models may not work properly while enabled, especially Claude (including CLI subscriptions). Turn this feature off before using those models.",
 "已移除固定稱呼，保留原始輸出格式；模型仍可能拒答。": "The fixed name is removed and the original output format is retained. Models may still refuse requests.",
 "codex-keysmith 專案": "codex-keysmith project",
-"AI 破甲": "AI Pojia",
-"啟用 AI 破甲全域模式": "Enable global AI Pojia mode",
-"使用 AI 破甲全域指令，套用至 Codex 的新對話。": "Use global AI Pojia instructions for new Codex chats.",
 "關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。": "Disabling restores the previous instruction setting. Quit Codex completely, reopen it and start a new chat.",
 "請先關閉 {profile}。": "Turn off {profile} first.",
-"ai-pojia 專案": "ai-pojia project",
 "啟用 gpt-instruct 全域模式": "Enable global gpt-instruct mode",
 "使用所選版本的 gpt-instruct 全域指令，套用至 Codex 的新對話。": "Use the selected gpt-instruct instructions for new Codex chats.",
 "gpt-instruct 專案": "gpt-instruct project",
@@ -1332,6 +1328,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "經典工具開關需重啟 {app} 生效；預設子 Agent 模型寫入 config.toml [agents]，新開對話即生效。": "Classic sub-agent toggle requires restarting {app}; the default sub-agent model is written to config.toml [agents] and applies to new chats immediately.",
 "設定跨供應商子 Agent 經典工具": "Update classic sub-agent tools",
 "設定預設子 Agent 模型": "Set default sub-agent model",
+"Claude 拒答自動續寫": "Auto-continue on Claude refusal",
+"Claude 觸發拒答並回傳「拒絕處理這一輪」時，由路由器自動補送一句「繼續」重試一次；仍失敗才停止並顯示錯誤。預設關閉。": "When Claude refuses a turn, automatically send a continue prompt once to retry; stop and show the error if it still fails. Off by default.",
+"拒答時自動回覆「繼續」": "Auto-reply to continue on refusal",
+"設定 Claude 拒答自動續寫": "Update Claude refusal auto-continue",
+"累計重試 {retries} 次 · 成功 {recovered} 次": "{retries} retries · {recovered} recovered",
+"每輪最多自動重試一次，適用 Claude API 與 Claude CLI；變更立即生效，不必重新啟動。": "Retries at most once per turn for both Claude API and Claude CLI. Takes effect immediately, no restart needed.",
 "第三方請求隱私脫敏": "Third-party privacy filter",
 "在請求送往第三方上游前以本機正規式脫敏 PII（信箱、手機、身分證、銀行卡、公網 IP）與常見 API Key／憑證；預設關閉。": "Scrub PII (email, phone, ID card, bank card, public IP) and common API keys/secrets locally via regex before sending requests to third-party upstreams. Off by default.",
 "啟用隱私脫敏過濾": "Enable privacy filter",
@@ -3936,8 +3938,8 @@ function renderSettings() {
     pageHead(sectionTitle("Codex設定"), t("影響所有模型的 Codex 設定。")),
     settingGroup(t("帳號"), renderQuotaModePanel(blocked), renderQuotaProtectionPanel(blocked)),
     settingGroup(t("上下文與歷史"), renderGlobalContextPanel(blocked), renderToolOutputBudgetPanel(blocked)),
-    settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderPrivacyFilterPanel(blocked),
-      renderKeysmithPanel(blocked), renderAiPojiaPanel(blocked), renderGptInstructPanel(blocked)),
+    settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderClaudeRefusalAutoContinuePanel(blocked),
+      renderPrivacyFilterPanel(blocked), renderKeysmithPanel(blocked), renderGptInstructPanel(blocked)),
     settingGroup(t("模型選單"), renderOfficialModelVisibilityPanel(blocked), renderHiddenModelsPanel(blocked)),
   ];
 }
@@ -4111,7 +4113,7 @@ async function exportDiagnostics(mode) {
 // 帳號額度用完、桌面版鎖住發送按鈕時也能照常發送。
 function renderKeysmithPanel(blocked) {
   const on = state.keysmith && state.keysmith.enabled === true;
-  const otherOn = !on && (state.aiPojia?.enabled === true || state.gptInstruct?.enabled === true);
+  const otherOn = !on && state.gptInstruct?.enabled === true;
   const title = t("啟用 Keysmith 全域模式");
   const details = [
     t("使用 Keysmith 全域指令，套用至 Codex 的新對話。"),
@@ -4130,36 +4132,14 @@ function renderKeysmithPanel(blocked) {
           confirmDialog({ title, confirmLabel: t("開啟"), body: details.map(text => paragraph(text)) })
             .then(ok => { if (ok) runJob("set-keysmith", { enabled }, { title: t("Keysmith") }); });
         } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.aiPojia?.enabled ? t("AI 破甲") : "gpt-instruct" }), "note") : null,
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: "gpt-instruct" }), "note") : null,
     ...details.slice(1).map((text, index) => paragraph(text, index === 2 ? "note warn" : "note")),
     h("a", { href: "https://github.com/Jia-Ethan/codex-keysmith", target: "_blank", rel: "noreferrer", text: t("codex-keysmith 專案") }));
 }
 
-function renderAiPojiaPanel(blocked) {
-  const on = state.aiPojia?.enabled === true;
-  const otherOn = !on && (state.keysmith?.enabled === true || state.gptInstruct?.enabled === true);
-  const name = t("AI 破甲");
-  const title = t("啟用 AI 破甲全域模式");
-  const description = t("使用 AI 破甲全域指令，套用至 Codex 的新對話。");
-  const restore = t("關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。");
-  return settingRow({ title: name, description },
-    h("label", { class: "check-line" },
-      h("input", { type: "checkbox", role: "switch", "aria-label": title, checked: on, disabled: blocked || otherOn,
-        onchange: event => {
-          const enabled = event.target.checked;
-          event.target.checked = on;
-          if (!enabled) return runJob("set-ai-pojia", { enabled }, { title: name });
-          return confirmDialog({ title, confirmLabel: t("開啟"), body: [paragraph(description), paragraph(restore)] })
-            .then(ok => { if (ok) runJob("set-ai-pojia", { enabled }, { title: name }); });
-        } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.keysmith?.enabled ? t("Keysmith") : "gpt-instruct" }), "note") : null,
-    paragraph(restore, "note"),
-    h("a", { href: "https://github.com/zgx949/ai-pojia", target: "_blank", rel: "noreferrer", text: t("ai-pojia 專案") }));
-}
-
 function renderGptInstructPanel(blocked) {
   const on = state.gptInstruct?.enabled === true;
-  const otherOn = !on && (state.keysmith?.enabled === true || state.aiPojia?.enabled === true);
+  const otherOn = !on && state.keysmith?.enabled === true;
   const name = "gpt-instruct";
   const title = t("啟用 gpt-instruct 全域模式");
   const description = t("使用所選版本的 gpt-instruct 全域指令，套用至 Codex 的新對話。");
@@ -4181,7 +4161,7 @@ function renderGptInstructPanel(blocked) {
           return confirmDialog({ title, confirmLabel: t("開啟"), body: [paragraph(description), paragraph(restore)] })
             .then(ok => { if (ok) runJob("set-gpt-instruct", { enabled, version: versionSelect.value }, { title: name }); });
         } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.keysmith?.enabled ? t("Keysmith") : t("AI 破甲") }), "note") : null,
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: t("Keysmith") }), "note") : null,
     paragraph(restore, "note"),
     h("a", { href: "https://github.com/MDX-Tom/gpt-instruct", target: "_blank", rel: "noreferrer", text: t("gpt-instruct 專案") }));
 }
@@ -4322,6 +4302,25 @@ function renderSubagentSettingsPanel(blocked) {
         }, { title: t("設定預設子 Agent 模型") });
       } })),
     paragraph(t("經典工具開關需重啟 {app} 生效；預設子 Agent 模型寫入 config.toml [agents]，新開對話即生效。", { app: desktopName() }), "note"));
+}
+
+function renderClaudeRefusalAutoContinuePanel(blocked) {
+  const enabled = state.claudeRefusalAutoContinue === true;
+  const retries = Number(state.router?.stats?.claudeRefusalRetries || 0);
+  const recovered = Number(state.router?.stats?.claudeRefusalRecovered || 0);
+  return settingRow({
+    title: t("Claude 拒答自動續寫"),
+    description: t("Claude 觸發拒答並回傳「拒絕處理這一輪」時，由路由器自動補送一句「繼續」重試一次；仍失敗才停止並顯示錯誤。預設關閉。"),
+  },
+    switchLine({
+      label: t("拒答時自動回覆「繼續」"),
+      on: enabled,
+      disabled: blocked,
+      onToggle: (next) => runJob("set-claude-refusal-auto-continue", { enabled: next }, { title: t("設定 Claude 拒答自動續寫") }),
+    }),
+    retries > 0 ? h("div", { class: "actions" },
+      h("span", { class: "chip", text: t("累計重試 {retries} 次 · 成功 {recovered} 次", { retries: formatNumber(retries), recovered: formatNumber(recovered) }) })) : null,
+    paragraph(t("每輪最多自動重試一次，適用 Claude API 與 Claude CLI；變更立即生效，不必重新啟動。"), "note"));
 }
 
 function renderPrivacyFilterPanel(blocked) {
@@ -4540,11 +4539,11 @@ function jobTitle(type, fallback) {
     "set-quota-mode": t("切換 API Key 模式"),
     "set-official-model-visibility": t("設定官方模型選項"),
     "set-classic-subagents": t("設定跨供應商子 Agent 經典工具"),
+    "set-claude-refusal-auto-continue": t("設定 Claude 拒答自動續寫"),
     "set-default-subagent": t("設定預設子 Agent 模型"),
     "set-quota-protection": t("設定官方額度保護"),
     "set-privacy-filter": t("設定隱私脫敏過濾"),
     "set-keysmith": t("Keysmith"),
-    "set-ai-pojia": t("AI 破甲"),
     "set-gpt-instruct": "gpt-instruct",
     "set-background-model": t("設定背景任務模型"),
     "set-search-model": t("設定網頁搜尋模型"),
@@ -4565,6 +4564,7 @@ function jobTitle(type, fallback) {
 const BACKGROUND_JOB_TYPES = new Set([
   "set-quota-protection",
   "set-classic-subagents",
+  "set-claude-refusal-auto-continue",
   "set-default-subagent",
   "set-privacy-filter",
   "set-official-model-visibility",
@@ -4575,7 +4575,6 @@ const BACKGROUND_JOB_TYPES = new Set([
   "set-global-context",
   "set-hidden-models",
   "set-keysmith",
-  "set-ai-pojia",
   "set-gpt-instruct",
   "reorder-models",
 ]);

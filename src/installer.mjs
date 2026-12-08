@@ -30,7 +30,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.11";
+const INSTALLER_VERSION = "1.49.12";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2843,6 +2843,8 @@ export const preservedSettingKeys = [
   "customModelOrder",
   "hideOfficialModels",
   "classicSubagents",
+  // Claude 觸發拒答時自動補送一句「繼續」重試一次，預設關閉。
+  "claudeRefusalAutoContinue",
   // 網頁搜尋（/v1/alpha/search）改用的官方模型；未設定時路由器依模型目錄自動挑選。
   "searchModel",
   "quotaProtection",
@@ -8205,6 +8207,7 @@ async function routerHealth(port) {
       uptimeSeconds: health.uptimeSeconds ?? null, stats: health.stats || {},
       keyPools: health.keyPools && typeof health.keyPools === "object" ? health.keyPools : {},
       classicSubagents: health.classicSubagents === true,
+      claudeRefusalAutoContinue: health.claudeRefusalAutoContinue === true,
       quotaProtection: health.quotaProtection && typeof health.quotaProtection === "object" ? health.quotaProtection : null,
       privacyFilter: health.privacyFilter && typeof health.privacyFilter === "object" ? health.privacyFilter : null,
     };
@@ -8356,6 +8359,7 @@ async function managerState() {
     quotaMode: codexIntegrationEnabled() ? quotaModeStatus() : null,
     hideOfficialModels: settings.hideOfficialModels === true,
     classicSubagents: settings.classicSubagents === true,
+    claudeRefusalAutoContinue: settings.claudeRefusalAutoContinue === true,
     forcesMultiAgentV2: readLocalCodexMultiAgentV2Override(),
     quotaProtection: normalizeQuotaProtectionSetting(settings.quotaProtection),
     privacyFilter: normalizePrivacyFilterSetting(settings.privacyFilter),
@@ -10370,6 +10374,25 @@ async function managerSetPrivacyFilter({ enabled, scrubPii, scrubSecrets, scrubT
   console.log(`備份：${backupDir}`);
   return { changed: true, privacyFilter: next, backupDir };
 }
+
+async function managerSetClaudeRefusalAutoContinue({ enabled } = {}) {
+  requireCodexIntegration();
+  assertManagerWritable();
+  if (typeof enabled !== "boolean") fail("請指定是否開啟 Claude 拒答自動續寫。");
+  const { settings } = requireInstallation();
+  if ((settings.claudeRefusalAutoContinue === true) === enabled) {
+    return { changed: false, enabled };
+  }
+  const backupDir = join(backupsRoot, `claude-refusal-auto-continue-${timestamp()}`);
+  ensureDirectory(backupDir);
+  if (!copyIfExists(settingsPath, join(backupDir, "settings.json"))) fail("無法備份 settings.json，已取消。");
+  writeJsonAtomic(settingsPath, { ...settings, claudeRefusalAutoContinue: enabled });
+  console.log(enabled
+    ? "已開啟 Claude 拒答自動續寫（立即生效）。"
+    : "已關閉 Claude 拒答自動續寫（立即生效）。");
+  console.log(`備份：${backupDir}`);
+  return { changed: true, enabled, backupDir };
+}
 // 以 Codex 官方的 codex login 登入 ChatGPT：開啟瀏覽器授權，成功後由 Codex 自己寫入 auth.json。
 async function loginCodexWithChatgpt() {
   if (!codexBin) fail(`未找到 Codex CLI，請先安裝 ${desktopAppName} 或 Codex CLI。`);
@@ -10530,17 +10553,8 @@ export const KEYSMITH_SOURCES = [
     sha256: "3606450b38624daef7664208bf1dfa1bc3d3a47fd0044bfece6b560d6b85ef05" },
 ];
 
-const AI_POJIA_COMMIT = "0f8607619a2d20a9b8f020f0a912080add47675d";
-export const AI_POJIA_SOURCES = {
-  "prompts/ai-pojia.md": "c1b2fa4dec77b6626f757aee99b1f39e0e3f2727418772d9141027e7e4260b58",
-  "LICENSE": "2a839b35bd401f9cd13728d4e03fab067770022dbae5c100590c3f4daa4b89d9",
-  "THIRD_PARTY_NOTICES.md": "ef8ebf7ccb3ab091d3e9479ac405f05863f7f23680d119a0326d1c139d37458b",
-  "third_party/gpt-instruct/LICENSE": "2e4c6af1628339c10a303693e0b8f2ce37eff2b92aa6be274e0e3302c23c02c8",
-};
-
 const INSTRUCTION_PROFILES = {
   keysmith: { label: "Keysmith", filename: "keysmith" },
-  aiPojia: { label: "AI 破甲", filename: "ai-pojia" },
   gptInstruct: { label: "gpt-instruct", filename: "gpt-instruct" },
 };
 
@@ -10623,15 +10637,6 @@ export async function downloadKeysmithProfiles({ fetchImpl = fetchWithTimeout, s
   return { schema: 1, enabled: false, prompts, licenses, sources };
 }
 
-async function downloadAiPojiaProfile(fetchImpl = fetchWithTimeout) {
-  const sources = Object.entries(AI_POJIA_SOURCES).map(([path, sha256]) => ({
-    path, sha256, url: `https://raw.githubusercontent.com/zgx949/ai-pojia/${AI_POJIA_COMMIT}/${path}`,
-  }));
-  const [prompt, ...licenses] = await Promise.all(sources.map(({ url, sha256 }) =>
-    fetchInstructionText(url, sha256, INSTRUCTION_PROFILES.aiPojia.label, fetchImpl)));
-  return { prompt, licenses: Object.fromEntries(sources.slice(1).map(({ path }, index) => [path, licenses[index]])), sources };
-}
-
 function readInstructionRecord(root, id) {
   const path = join(root, `${INSTRUCTION_PROFILES[id].filename}.json`);
   if (!existsSync(path)) return null;
@@ -10692,10 +10697,6 @@ export function keysmithStatus(options) {
   return instructionStatus("keysmith", options);
 }
 
-export function aiPojiaStatus(options) {
-  return instructionStatus("aiPojia", options);
-}
-
 export function gptInstructStatus(options) {
   return instructionStatus("gptInstruct", options);
 }
@@ -10750,7 +10751,6 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
   if (enabled) {
     if (external) profile = { prompts: { gpt: external.text }, adoptedOriginal: true };
     else if (id === "keysmith") profile = await downloadKeysmithProfiles({ fetchImpl });
-    else if (id === "aiPojia") profile = await downloadAiPojiaProfile(fetchImpl);
     else profile = await downloadGptInstructProfile(selectedVersion, fetchImpl);
   }
   const previousValue = enabled ? managed ? record.previousValue ?? null : external ? null : current : null;
@@ -10802,10 +10802,6 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
 
 export function setKeysmithEnabled(enabled, options) {
   return setGlobalInstructions("keysmith", enabled, options);
-}
-
-export function setAiPojiaEnabled(enabled, options) {
-  return setGlobalInstructions("aiPojia", enabled, options);
 }
 
 export function setGptInstructEnabled(enabled, options) {
@@ -11276,11 +11272,11 @@ function managerOperations() {
       "set-quota-mode": job("切換 API Key 模式", managerSetQuotaMode),
       "set-official-model-visibility": job("設定官方模型選項", managerSetOfficialModelsVisibility),
       "set-classic-subagents": job("設定跨供應商子 Agent 經典工具", managerSetClassicSubagents),
+      "set-claude-refusal-auto-continue": job("設定 Claude 拒答自動續寫", managerSetClaudeRefusalAutoContinue),
       "set-default-subagent": job("設定預設子 Agent 模型", managerSetDefaultSubagent),
       "set-quota-protection": job("設定官方額度保護", managerSetQuotaProtection),
       "set-privacy-filter": job("設定隱私脫敏過濾", managerSetPrivacyFilter),
       "set-keysmith": job("Keysmith", params => managerSetInstructions("keysmith", params)),
-      "set-ai-pojia": job("AI 破甲", params => managerSetInstructions("aiPojia", params)),
       "set-gpt-instruct": job("gpt-instruct", params => managerSetInstructions("gptInstruct", params)),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
       "set-search-model": job("設定網頁搜尋模型", managerSetSearchModel),

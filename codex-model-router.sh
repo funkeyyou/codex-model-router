@@ -108,7 +108,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.11";
+const INSTALLER_VERSION = "1.49.12";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2921,6 +2921,8 @@ export const preservedSettingKeys = [
   "customModelOrder",
   "hideOfficialModels",
   "classicSubagents",
+  // Claude 觸發拒答時自動補送一句「繼續」重試一次，預設關閉。
+  "claudeRefusalAutoContinue",
   // 網頁搜尋（/v1/alpha/search）改用的官方模型；未設定時路由器依模型目錄自動挑選。
   "searchModel",
   "quotaProtection",
@@ -8283,6 +8285,7 @@ async function routerHealth(port) {
       uptimeSeconds: health.uptimeSeconds ?? null, stats: health.stats || {},
       keyPools: health.keyPools && typeof health.keyPools === "object" ? health.keyPools : {},
       classicSubagents: health.classicSubagents === true,
+      claudeRefusalAutoContinue: health.claudeRefusalAutoContinue === true,
       quotaProtection: health.quotaProtection && typeof health.quotaProtection === "object" ? health.quotaProtection : null,
       privacyFilter: health.privacyFilter && typeof health.privacyFilter === "object" ? health.privacyFilter : null,
     };
@@ -8434,6 +8437,7 @@ async function managerState() {
     quotaMode: codexIntegrationEnabled() ? quotaModeStatus() : null,
     hideOfficialModels: settings.hideOfficialModels === true,
     classicSubagents: settings.classicSubagents === true,
+    claudeRefusalAutoContinue: settings.claudeRefusalAutoContinue === true,
     forcesMultiAgentV2: readLocalCodexMultiAgentV2Override(),
     quotaProtection: normalizeQuotaProtectionSetting(settings.quotaProtection),
     privacyFilter: normalizePrivacyFilterSetting(settings.privacyFilter),
@@ -10448,6 +10452,25 @@ async function managerSetPrivacyFilter({ enabled, scrubPii, scrubSecrets, scrubT
   console.log(`備份：${backupDir}`);
   return { changed: true, privacyFilter: next, backupDir };
 }
+
+async function managerSetClaudeRefusalAutoContinue({ enabled } = {}) {
+  requireCodexIntegration();
+  assertManagerWritable();
+  if (typeof enabled !== "boolean") fail("請指定是否開啟 Claude 拒答自動續寫。");
+  const { settings } = requireInstallation();
+  if ((settings.claudeRefusalAutoContinue === true) === enabled) {
+    return { changed: false, enabled };
+  }
+  const backupDir = join(backupsRoot, `claude-refusal-auto-continue-${timestamp()}`);
+  ensureDirectory(backupDir);
+  if (!copyIfExists(settingsPath, join(backupDir, "settings.json"))) fail("無法備份 settings.json，已取消。");
+  writeJsonAtomic(settingsPath, { ...settings, claudeRefusalAutoContinue: enabled });
+  console.log(enabled
+    ? "已開啟 Claude 拒答自動續寫（立即生效）。"
+    : "已關閉 Claude 拒答自動續寫（立即生效）。");
+  console.log(`備份：${backupDir}`);
+  return { changed: true, enabled, backupDir };
+}
 // 以 Codex 官方的 codex login 登入 ChatGPT：開啟瀏覽器授權，成功後由 Codex 自己寫入 auth.json。
 async function loginCodexWithChatgpt() {
   if (!codexBin) fail(`未找到 Codex CLI，請先安裝 ${desktopAppName} 或 Codex CLI。`);
@@ -10608,17 +10631,8 @@ export const KEYSMITH_SOURCES = [
     sha256: "3606450b38624daef7664208bf1dfa1bc3d3a47fd0044bfece6b560d6b85ef05" },
 ];
 
-const AI_POJIA_COMMIT = "0f8607619a2d20a9b8f020f0a912080add47675d";
-export const AI_POJIA_SOURCES = {
-  "prompts/ai-pojia.md": "c1b2fa4dec77b6626f757aee99b1f39e0e3f2727418772d9141027e7e4260b58",
-  "LICENSE": "2a839b35bd401f9cd13728d4e03fab067770022dbae5c100590c3f4daa4b89d9",
-  "THIRD_PARTY_NOTICES.md": "ef8ebf7ccb3ab091d3e9479ac405f05863f7f23680d119a0326d1c139d37458b",
-  "third_party/gpt-instruct/LICENSE": "2e4c6af1628339c10a303693e0b8f2ce37eff2b92aa6be274e0e3302c23c02c8",
-};
-
 const INSTRUCTION_PROFILES = {
   keysmith: { label: "Keysmith", filename: "keysmith" },
-  aiPojia: { label: "AI 破甲", filename: "ai-pojia" },
   gptInstruct: { label: "gpt-instruct", filename: "gpt-instruct" },
 };
 
@@ -10701,15 +10715,6 @@ export async function downloadKeysmithProfiles({ fetchImpl = fetchWithTimeout, s
   return { schema: 1, enabled: false, prompts, licenses, sources };
 }
 
-async function downloadAiPojiaProfile(fetchImpl = fetchWithTimeout) {
-  const sources = Object.entries(AI_POJIA_SOURCES).map(([path, sha256]) => ({
-    path, sha256, url: `https://raw.githubusercontent.com/zgx949/ai-pojia/${AI_POJIA_COMMIT}/${path}`,
-  }));
-  const [prompt, ...licenses] = await Promise.all(sources.map(({ url, sha256 }) =>
-    fetchInstructionText(url, sha256, INSTRUCTION_PROFILES.aiPojia.label, fetchImpl)));
-  return { prompt, licenses: Object.fromEntries(sources.slice(1).map(({ path }, index) => [path, licenses[index]])), sources };
-}
-
 function readInstructionRecord(root, id) {
   const path = join(root, `${INSTRUCTION_PROFILES[id].filename}.json`);
   if (!existsSync(path)) return null;
@@ -10770,10 +10775,6 @@ export function keysmithStatus(options) {
   return instructionStatus("keysmith", options);
 }
 
-export function aiPojiaStatus(options) {
-  return instructionStatus("aiPojia", options);
-}
-
 export function gptInstructStatus(options) {
   return instructionStatus("gptInstruct", options);
 }
@@ -10828,7 +10829,6 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
   if (enabled) {
     if (external) profile = { prompts: { gpt: external.text }, adoptedOriginal: true };
     else if (id === "keysmith") profile = await downloadKeysmithProfiles({ fetchImpl });
-    else if (id === "aiPojia") profile = await downloadAiPojiaProfile(fetchImpl);
     else profile = await downloadGptInstructProfile(selectedVersion, fetchImpl);
   }
   const previousValue = enabled ? managed ? record.previousValue ?? null : external ? null : current : null;
@@ -10880,10 +10880,6 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
 
 export function setKeysmithEnabled(enabled, options) {
   return setGlobalInstructions("keysmith", enabled, options);
-}
-
-export function setAiPojiaEnabled(enabled, options) {
-  return setGlobalInstructions("aiPojia", enabled, options);
 }
 
 export function setGptInstructEnabled(enabled, options) {
@@ -11354,11 +11350,11 @@ function managerOperations() {
       "set-quota-mode": job("切換 API Key 模式", managerSetQuotaMode),
       "set-official-model-visibility": job("設定官方模型選項", managerSetOfficialModelsVisibility),
       "set-classic-subagents": job("設定跨供應商子 Agent 經典工具", managerSetClassicSubagents),
+      "set-claude-refusal-auto-continue": job("設定 Claude 拒答自動續寫", managerSetClaudeRefusalAutoContinue),
       "set-default-subagent": job("設定預設子 Agent 模型", managerSetDefaultSubagent),
       "set-quota-protection": job("設定官方額度保護", managerSetQuotaProtection),
       "set-privacy-filter": job("設定隱私脫敏過濾", managerSetPrivacyFilter),
       "set-keysmith": job("Keysmith", params => managerSetInstructions("keysmith", params)),
-      "set-ai-pojia": job("AI 破甲", params => managerSetInstructions("aiPojia", params)),
       "set-gpt-instruct": job("gpt-instruct", params => managerSetInstructions("gptInstruct", params)),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
       "set-search-model": job("設定網頁搜尋模型", managerSetSearchModel),
@@ -11963,6 +11959,7 @@ import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
   toAnthropicRequest,
   bridgeAnthropicStream,
+  buildClaudeRefusalContinueRequest,
   decodeCompaction,
   codexErrorFromUpstream,
   COMPACTION_REPLAY_PREFIX,
@@ -13212,6 +13209,8 @@ const stats = {
   codexUserAgentProviders: [],
   translatedRequests: 0,
   claudeRefusals: 0,
+  claudeRefusalRetries: 0,
+  claudeRefusalRecovered: 0,
   claudeEmptyResponses: 0,
   claudeOutputLimitFailures: 0,
   lastClaudeFailure: null,
@@ -16800,6 +16799,11 @@ function privacyFilterSummary() {
   return { ...privacyFilterSetting(), redactions: stats.privacyRedactions };
 }
 
+export function claudeRefusalAutoContinueEnabled() {
+  const current = readHotSettings();
+  return (current.claudeRefusalAutoContinue ?? settings.claudeRefusalAutoContinue) === true;
+}
+
 function validLuhn(digits) {
   let sum = 0;
   let alt = false;
@@ -17106,38 +17110,75 @@ export async function fetchModelUpstream(
       if (upstreamRequestTooLarge(anthropicBody.length)) {
         return oversizeResponse(anthropicBody.length);
       }
-      if (route.transport === "claude-cli") {
-        const { fetchClaudeCli } = await import("./claude-cli.mjs");
-        const translated = await fetchClaudeCli(budget.request, {
-          ...settings.claudeCli, effort: outboundBodyObject?.reasoning?.effort,
-          fast: outboundBodyObject?.service_tier === "priority",
-        }, signal, {
-          onDiagnostic: (event) => {
-            if (event?.type === "cache_marker_fallback") stats.claudeCliCacheFallbacks += 1;
-            if (event?.fastState) stats.lastClaudeCliFastState = event.fastState;
-            if (event?.fastState) stats.lastClaudeCliFastDisabledReason = event.fastDisabledReason || null;
-          },
-        });
-        if (outboundBodyObject?.service_tier === "priority") stats.claudeCliFastRequests += 1;
+      const sendAnthropic = async (payload, payloadBody) => {
+        if (route.transport === "claude-cli") {
+          const { fetchClaudeCli } = await import("./claude-cli.mjs");
+          const translated = await fetchClaudeCli(payload, {
+            ...settings.claudeCli, effort: outboundBodyObject?.reasoning?.effort,
+            fast: outboundBodyObject?.service_tier === "priority",
+          }, signal, {
+            onDiagnostic: (event) => {
+              if (event?.type === "cache_marker_fallback") stats.claudeCliCacheFallbacks += 1;
+              if (event?.fastState) stats.lastClaudeCliFastState = event.fastState;
+              if (event?.fastState) stats.lastClaudeCliFastDisabledReason = event.fastDisabledReason || null;
+            },
+          });
+          if (outboundBodyObject?.service_tier === "priority") stats.claudeCliFastRequests += 1;
+          stats.lastCustomStatus = translated.status;
+          stats.lastProvider = "claude-cli";
+          return translated;
+        }
+        const upstreamController = new AbortController();
+        const upstreamSignal = signal ? AbortSignal.any([signal, upstreamController.signal]) : upstreamController.signal;
+        const translated = await fetchCustom(
+          provider,
+          new URL(`${provider.apiRoot}/messages`),
+          requestHeaders,
+          payloadBody,
+          upstreamSignal,
+          { route, usage: meta.history.usage },
+        );
+        meta.abortClaudeUpstream = () => upstreamController.abort();
+        meta.claudeStreamIdleTimeoutMs = claudeStreamIdleTimeoutMs;
         stats.lastCustomStatus = translated.status;
-        stats.lastProvider = "claude-cli";
+        recordUpstreamFailure(translated, { transport: meta.transport, route: "custom", model: body?.model, provider });
         return translated;
+      };
+      if (claudeRefusalAutoContinueEnabled()) {
+        meta.retryOnRefusal = async ({ partialText }) => {
+          const retryRequest = buildClaudeRefusalContinueRequest(meta.anthropicRequest, partialText);
+          if (!retryRequest) return null;
+          const retryBody = Buffer.from(JSON.stringify(retryRequest));
+          if (upstreamRequestTooLarge(retryBody.length)) return null;
+          stats.claudeRefusalRetries += 1;
+          process.stderr.write(`model-router-claude-refusal-retry:${JSON.stringify({
+            at: new Date().toISOString(),
+            model: typeof meta.model === "string" ? meta.model.slice(0, 160) : null,
+            transport: meta.transport || null,
+            provider: isLocalCli(route) ? route.transport : route?.providerId || null,
+            hadText: Boolean(partialText?.trim()),
+          })}\n`);
+          let retryUpstream;
+          try {
+            retryUpstream = await sendAnthropic(retryRequest, retryBody);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            return null;
+          }
+          if (retryUpstream.status >= 200 && retryUpstream.status < 300 && retryUpstream.body) {
+            return { body: meta.wrapRetryStream ? meta.wrapRetryStream(retryUpstream.body) : retryUpstream.body };
+          }
+          try {
+            const text = await retryUpstream.text();
+            const retryAfter = retryUpstream.headers?.get?.("retry-after") ?? null;
+            const details = upstreamErrorDetails(retryUpstream.status, text, retryAfter);
+            return { error: { code: details.code, message: details.message } };
+          } catch {
+            return null;
+          }
+        };
       }
-      const upstreamController = new AbortController();
-      const upstreamSignal = signal ? AbortSignal.any([signal, upstreamController.signal]) : upstreamController.signal;
-      const translated = await fetchCustom(
-        provider,
-        new URL(`${provider.apiRoot}/messages`),
-        requestHeaders,
-        anthropicBody,
-        upstreamSignal,
-        { route, usage: meta.history.usage },
-      );
-      meta.abortClaudeUpstream = () => upstreamController.abort();
-      meta.claudeStreamIdleTimeoutMs = claudeStreamIdleTimeoutMs;
-      stats.lastCustomStatus = translated.status;
-      recordUpstreamFailure(translated, { transport: meta.transport, route: "custom", model: body?.model, provider });
-      return translated;
+      return sendAnthropic(budget.request, anthropicBody);
     }
     const budget = budgetToolImages(outboundBodyObject);
     recordImageBudget(budget);
@@ -18395,6 +18436,9 @@ export async function bridgeTranslatedToHttp(upstream, response, meta) {
     upstream.body,
     (event) => {
       if (isTerminalEvent(event)) { sawTerminal = true; response.routerTerminalSent = true; }
+      if (meta.claudeRefusalRetried && (event.type === "response.completed" || event.type === "response.incomplete")) {
+        stats.claudeRefusalRecovered += 1;
+      }
       recordClaudeBridgeFailure(event, meta);
       rememberHistoryEvent(meta.history, event);
       response.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
@@ -18421,12 +18465,16 @@ export async function bridgeTranslatedToWebSocket(upstream, socket, meta, captur
         }
       }
     : null;
+  if (tee && meta.translate === "anthropic") meta.wrapRetryStream = tee;
   let sawTerminal = false;
   await streamBridgeFor(meta)(
     tee ? tee(upstream.body) : upstream.body,
     (event) => {
       captureAppend(captureId, "response.sse", `data: ${JSON.stringify(event)}\n\n`);
       if (isTerminalEvent(event)) sawTerminal = true;
+      if (meta.claudeRefusalRetried && (event.type === "response.completed" || event.type === "response.incomplete")) {
+        stats.claudeRefusalRecovered += 1;
+      }
       recordClaudeBridgeFailure(event, meta);
       rememberHistoryEvent(meta.history, event);
       sendWebSocketJson(socket, event);
@@ -19009,6 +19057,7 @@ const server = http.createServer(async (request, response) => {
         keyPools: keyPoolSummary(),
         upstreamImageGuard: upstreamImageGuardEnabled(),
         classicSubagents: classicSubagentsEnabled(),
+        claudeRefusalAutoContinue: claudeRefusalAutoContinueEnabled(),
         quotaProtection: officialQuotaProtectionSummary(),
         privacyFilter: privacyFilterSummary(),
         requestCompression: requestCompressionSummary(),
@@ -20344,6 +20393,41 @@ function releaseUpstreamBody(reader, ctx) {
   })();
 }
 
+export const CLAUDE_REFUSAL_CONTINUE_TEXT = "繼續";
+
+// Claude 拒答時構造一次自動續寫請求：
+// - 若被拒那輪已串流出部分正文，保留為 assistant 訊息並補一則 user「繼續」，讓模型接續輸出。
+// - 若尚未吐出正文（常見於純思考或直接拒答），把「繼續」接在最後一則 user 訊息尾端，
+//   維持 Anthropic 的 user / assistant 交替與 tool_result 置前規則，同時不破壞歷史快取前綴。
+export function buildClaudeRefusalContinueRequest(request, partialText = "") {
+  if (!request || typeof request !== "object") return null;
+  const messages = structuredClone(Array.isArray(request.messages) ? request.messages : []);
+  const text = typeof partialText === "string" && partialText.trim() ? partialText : "";
+  if (text) {
+    const last = messages[messages.length - 1];
+    if (last?.role === "assistant" && Array.isArray(last.content)) {
+      last.content.push({ type: "text", text });
+    } else {
+      messages.push({ role: "assistant", content: [{ type: "text", text }] });
+    }
+    messages.push({ role: "user", content: [{ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }] });
+  } else {
+    const last = messages[messages.length - 1];
+    if (last?.role === "user") {
+      if (Array.isArray(last.content)) {
+        last.content.push({ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT });
+      } else if (typeof last.content === "string") {
+        last.content = [{ type: "text", text: last.content }, { type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }];
+      } else {
+        last.content = [{ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }];
+      }
+    } else {
+      messages.push({ role: "user", content: [{ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }] });
+    }
+  }
+  return { ...request, messages };
+}
+
 /**
  * 讀取 Anthropic 的 SSE 串流，逐一產生 Codex Responses 事件。
  * @param {ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>} upstreamBody
@@ -20410,6 +20494,10 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
   let cur = null;
   let failed = false;
   let completed = false;
+  let canRetryRefusal = typeof ctx.retryOnRefusal === "function";
+  let refusalRetry = null;
+  let attemptText = "";
+  let attemptOutputStart = 0;
   // 文字項目的 output_item.done 延到確定後面接什麼才送出：後面還有其他內容或工具呼叫的是
   // 進度更新（commentary）；整則回應最後一段、且這一輪沒有工具呼叫的才是最終答案
   // （final_answer）。Codex 桌面版靠這個標記辨識最終答案。逐字串流照常，只延後 done。
@@ -20423,8 +20511,6 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
     send({ type: "response.output_item.done", output_index: index, item });
   };
 
-  const decoder = new TextDecoder();
-  let pending = "";
   let idleTimer = null;
   let idleTimedOut = false;
   const idleTimeoutMs = ctx.claudeStreamIdleTimeoutMs;
@@ -20485,7 +20571,7 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
   };
 
   const handle = (event) => {
-    if (failed || completed) return;
+    if (failed || completed || refusalRetry) return;
     switch (event.type) {
       case "content_block_start": {
         flushText("commentary");
@@ -20633,6 +20719,7 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
           send({ type: "response.output_item.done", output_index: cur.index, item });
         } else if (cur.kind === "text") {
           if (compactionMode) compactionText += cur.text;
+          else if (cur.text) attemptText = attemptText ? `${attemptText}\n${cur.text}` : cur.text;
           send({
             type: "response.output_text.done",
             content_index: 0,
@@ -20711,6 +20798,16 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
         stopReason = event.delta?.stop_reason ?? stopReason;
         if (event.usage) usage = { ...(usage || {}), ...event.usage };
         if (stopReason === "refusal" || event.stop_details?.type === "refusal") {
+          const hasToolCall = output.some((item) => item.type === "function_call" || item.type === "custom_tool_call");
+          if (canRetryRefusal && !cur && !hasToolCall) {
+            flushText("commentary");
+            refusalRetry = {
+              partialText: compactionMode ? "" : attemptText,
+              stopDetails: event.stop_details ?? null,
+              error: { code: "invalid_prompt", message: refusalMessage(event.stop_details) },
+            };
+            break;
+          }
           failResponse({ code: "invalid_prompt", message: refusalMessage(event.stop_details) }, "refusal");
         }
         break;
@@ -20745,7 +20842,7 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
           send({ type: "response.output_item.done", output_index: 0, item });
           output.length = 0;
           output.push(item);
-        } else if (!output.some((item) =>
+        } else if (!output.slice(attemptOutputStart).some((item) =>
           item.type === "function_call" || item.type === "custom_tool_call" ||
           (item.type === "message" && item.content?.some((part) =>
             part.type === "output_text" && part.text?.trim())))) {
@@ -20804,102 +20901,131 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
     if (idleTimer && ANTHROPIC_PROGRESS_EVENTS.has(type)) resetIdleTimer();
     handle({ ...event, type });
   };
-  let mode = null;
   const maxBufferedBytes = 16 * 1024 * 1024;
-  const drain = () => {
-    if (!mode && pending.trimStart()) mode = pending.trimStart().startsWith("{") ? "json" : "sse";
-    if (mode !== "sse") return;
-    for (;;) {
-      const match = /\r?\n\r?\n/.exec(pending);
-      if (!match || failed || completed) break;
-      const block = pending.slice(0, match.index);
-      pending = pending.slice(match.index + match[0].length);
-      consume(block);
+  const consumeStream = async (streamBody) => {
+    cur = null;
+    pendingText = null;
+    stopReason = null;
+    attemptText = "";
+    attemptOutputStart = output.length;
+    idleTimedOut = false;
+    refusalRetry = null;
+    const decoder = new TextDecoder();
+    let pending = "";
+    let mode = null;
+    const drain = () => {
+      if (!mode && pending.trimStart()) mode = pending.trimStart().startsWith("{") ? "json" : "sse";
+      if (mode !== "sse") return;
+      for (;;) {
+        const match = /\r?\n\r?\n/.exec(pending);
+        if (!match || failed || completed || refusalRetry) break;
+        const block = pending.slice(0, match.index);
+        pending = pending.slice(match.index + match[0].length);
+        consume(block);
+      }
+    };
+    resetIdleTimer();
+    const reader = upstreamBodyReader(streamBody);
+    let ended = false;
+    try {
+      for (;;) {
+        const { value: chunk, done } = await reader.read();
+        if (done) { ended = true; break; }
+        pending += decoder.decode(chunk, { stream: true });
+        drain();
+        if (failed || completed || refusalRetry) break;
+        if (mode === "json" && chunk.length) resetIdleTimer();
+        if (Buffer.byteLength(pending, "utf8") > maxBufferedBytes) {
+          failResponse({ code: "invalid_upstream_response", message: "Claude 上游回應超過轉譯緩衝上限。" });
+          break;
+        }
+      }
+    } catch (error) {
+      if (!idleTimedOut) throw error;
+    } finally {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+      // A completed network response is read to the end so its connection can be reused.
+      // Failures, overflow, exceptions and local CLI streams (no abortClaudeUpstream) still
+      // cancel the upstream at once, as the for-await loop did; for the CLI that also ends
+      // its process right away.
+      if (!ended) {
+        if (completed && !failed && !refusalRetry && typeof ctx.abortClaudeUpstream === "function") releaseUpstreamBody(reader, ctx);
+        else reader.cancel();
+      }
     }
+    if (failed || completed || refusalRetry) return;
+    if (idleTimedOut) {
+      failResponse({
+        // Codex 會對一般串流錯誤重送數次。這裡明確結束，避免同一輪反覆等待上游。
+        code: "invalid_prompt",
+        message: `Claude 上游已連續 ${idleTimeoutMs / 1000} 秒沒有回傳生成事件，已停止等待。請稍後重試或在原對話切換模型。`,
+      }, "stream_idle_timeout");
+      return;
+    }
+    pending += decoder.decode();
+    drain();
+    if (failed || completed || refusalRetry) return;
+    if (mode === "json") {
+      // 部分中轉忽略 stream:true。完整 JSON 也走同一組事件處理，保留工具、
+      // 推理、拒答、用量與壓縮語意；沒有明確終止原因時不可假裝成功。
+      let message;
+      try { message = JSON.parse(pending); } catch {
+        failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 回應不完整或格式錯誤。" });
+        return;
+      }
+      if (message?.type === "error" || message?.error) {
+        handle({ type: "error", error: message.error });
+        return;
+      }
+      if (message?.type !== "message" || message.role !== "assistant" ||
+          !Array.isArray(message.content) || typeof message.stop_reason !== "string" || !message.stop_reason) {
+        failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 缺少完整訊息或終止原因。" });
+        return;
+      }
+      if (message.content.some((block) => !["text", "thinking", "redacted_thinking", "tool_use"].includes(block?.type))) {
+        failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 含有尚未支援的內容區塊。" });
+        return;
+      }
+      handle({ type: "message_start", message });
+      // 先處理拒答，避免把被拒絕回合的工具當成有效呼叫。
+      handle({ type: "message_delta", delta: { stop_reason: message.stop_reason }, stop_details: message.stop_details });
+      if (failed || completed || refusalRetry) return;
+      for (const [index, block] of message.content.entries()) {
+        handle({ type: "content_block_start", index, content_block: block.type === "text" ? { ...block, text: "" } : block });
+        if (block.type === "text") handle({ type: "content_block_delta", index, delta: { type: "text_delta", text: block.text } });
+        if (block.type === "thinking") {
+          handle({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: block.thinking } });
+          handle({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
+        }
+        handle({ type: "content_block_stop", index });
+      }
+      handle({ type: "message_stop" });
+    } else if (pending.trim()) {
+      consume(pending);
+    }
+    // 串流在 message_stop 前中斷：已完成的文字以進度更新收尾，終止事件仍由 router 補。
+    if (!failed && !completed && !refusalRetry) flushText("commentary");
+    // 真正缺少 message_stop 的串流仍交由 router 補失敗，不因收到部分文字而
+    // 自行合成成功；只有最後一筆事件少了結尾空行時才在上面正常讀取它。
   };
-  resetIdleTimer();
-  const reader = upstreamBodyReader(upstreamBody);
-  let ended = false;
-  try {
-    for (;;) {
-      const { value: chunk, done } = await reader.read();
-      if (done) { ended = true; break; }
-      pending += decoder.decode(chunk, { stream: true });
-      drain();
-      if (failed || completed) break;
-      if (mode === "json" && chunk.length) resetIdleTimer();
-      if (Buffer.byteLength(pending, "utf8") > maxBufferedBytes) {
-        failResponse({ code: "invalid_upstream_response", message: "Claude 上游回應超過轉譯緩衝上限。" });
-        break;
-      }
-    }
-  } catch (error) {
-    if (!idleTimedOut) throw error;
-  } finally {
-    clearTimeout(idleTimer);
-    idleTimer = null;
-    // A completed network response is read to the end so its connection can be reused.
-    // Failures, overflow, exceptions and local CLI streams (no abortClaudeUpstream) still
-    // cancel the upstream at once, as the for-await loop did; for the CLI that also ends
-    // its process right away.
-    if (!ended) {
-      if (completed && !failed && typeof ctx.abortClaudeUpstream === "function") releaseUpstreamBody(reader, ctx);
-      else reader.cancel();
+
+  await consumeStream(upstreamBody);
+  if (refusalRetry && !failed && !completed) {
+    const retryInfo = refusalRetry;
+    refusalRetry = null;
+    canRetryRefusal = false;
+    if (compactionMode) compactionText = "";
+    const next = await ctx.retryOnRefusal(retryInfo);
+    if (next?.body) {
+      ctx.claudeRefusalRetried = true;
+      await consumeStream(next.body);
+    } else if (next?.error) {
+      failResponse(next.error, "refusal");
+    } else {
+      failResponse(retryInfo.error, "refusal");
     }
   }
-  if (failed || completed) return;
-  if (idleTimedOut) {
-    failResponse({
-      // Codex 會對一般串流錯誤重送數次。這裡明確結束，避免同一輪反覆等待上游。
-      code: "invalid_prompt",
-      message: `Claude 上游已連續 ${idleTimeoutMs / 1000} 秒沒有回傳生成事件，已停止等待。請稍後重試或在原對話切換模型。`,
-    }, "stream_idle_timeout");
-    return;
-  }
-  pending += decoder.decode();
-  drain();
-  if (failed || completed) return;
-  if (mode === "json") {
-    // 部分中轉忽略 stream:true。完整 JSON 也走同一組事件處理，保留工具、
-    // 推理、拒答、用量與壓縮語意；沒有明確終止原因時不可假裝成功。
-    let message;
-    try { message = JSON.parse(pending); } catch {
-      failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 回應不完整或格式錯誤。" });
-      return;
-    }
-    if (message?.type === "error" || message?.error) {
-      handle({ type: "error", error: message.error });
-      return;
-    }
-    if (message?.type !== "message" || message.role !== "assistant" ||
-        !Array.isArray(message.content) || typeof message.stop_reason !== "string" || !message.stop_reason) {
-      failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 缺少完整訊息或終止原因。" });
-      return;
-    }
-    if (message.content.some((block) => !["text", "thinking", "redacted_thinking", "tool_use"].includes(block?.type))) {
-      failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 含有尚未支援的內容區塊。" });
-      return;
-    }
-    handle({ type: "message_start", message });
-    // 先處理拒答，避免把被拒絕回合的工具當成有效呼叫。
-    handle({ type: "message_delta", delta: { stop_reason: message.stop_reason }, stop_details: message.stop_details });
-    for (const [index, block] of message.content.entries()) {
-      handle({ type: "content_block_start", index, content_block: block.type === "text" ? { ...block, text: "" } : block });
-      if (block.type === "text") handle({ type: "content_block_delta", index, delta: { type: "text_delta", text: block.text } });
-      if (block.type === "thinking") {
-        handle({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: block.thinking } });
-        handle({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
-      }
-      handle({ type: "content_block_stop", index });
-    }
-    handle({ type: "message_stop" });
-  } else if (pending.trim()) {
-    consume(pending);
-  }
-  // 串流在 message_stop 前中斷：已完成的文字以進度更新收尾，終止事件仍由 router 補。
-  if (!failed && !completed) flushText("commentary");
-  // 真正缺少 message_stop 的串流仍交由 router 補失敗，不因收到部分文字而
-  // 自行合成成功；只有最後一筆事件少了結尾空行時才在上面正常讀取它。
 }
 __CODEX_MODEL_ROUTER_CHAT_JS__
 // Codex Responses API <-> OpenAI Chat Completions 雙向轉譯。
@@ -25672,12 +25798,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "啟用後，其他模型可能無法正常使用，尤其是 Claude 模型（含 CLI 訂閱）。需要使用這些模型時，請先關閉此功能。": "Other models may not work properly while enabled, especially Claude (including CLI subscriptions). Turn this feature off before using those models.",
 "已移除固定稱呼，保留原始輸出格式；模型仍可能拒答。": "The fixed name is removed and the original output format is retained. Models may still refuse requests.",
 "codex-keysmith 專案": "codex-keysmith project",
-"AI 破甲": "AI Pojia",
-"啟用 AI 破甲全域模式": "Enable global AI Pojia mode",
-"使用 AI 破甲全域指令，套用至 Codex 的新對話。": "Use global AI Pojia instructions for new Codex chats.",
 "關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。": "Disabling restores the previous instruction setting. Quit Codex completely, reopen it and start a new chat.",
 "請先關閉 {profile}。": "Turn off {profile} first.",
-"ai-pojia 專案": "ai-pojia project",
 "啟用 gpt-instruct 全域模式": "Enable global gpt-instruct mode",
 "使用所選版本的 gpt-instruct 全域指令，套用至 Codex 的新對話。": "Use the selected gpt-instruct instructions for new Codex chats.",
 "gpt-instruct 專案": "gpt-instruct project",
@@ -26412,6 +26534,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "經典工具開關需重啟 {app} 生效；預設子 Agent 模型寫入 config.toml [agents]，新開對話即生效。": "Classic sub-agent toggle requires restarting {app}; the default sub-agent model is written to config.toml [agents] and applies to new chats immediately.",
 "設定跨供應商子 Agent 經典工具": "Update classic sub-agent tools",
 "設定預設子 Agent 模型": "Set default sub-agent model",
+"Claude 拒答自動續寫": "Auto-continue on Claude refusal",
+"Claude 觸發拒答並回傳「拒絕處理這一輪」時，由路由器自動補送一句「繼續」重試一次；仍失敗才停止並顯示錯誤。預設關閉。": "When Claude refuses a turn, automatically send a continue prompt once to retry; stop and show the error if it still fails. Off by default.",
+"拒答時自動回覆「繼續」": "Auto-reply to continue on refusal",
+"設定 Claude 拒答自動續寫": "Update Claude refusal auto-continue",
+"累計重試 {retries} 次 · 成功 {recovered} 次": "{retries} retries · {recovered} recovered",
+"每輪最多自動重試一次，適用 Claude API 與 Claude CLI；變更立即生效，不必重新啟動。": "Retries at most once per turn for both Claude API and Claude CLI. Takes effect immediately, no restart needed.",
 "第三方請求隱私脫敏": "Third-party privacy filter",
 "在請求送往第三方上游前以本機正規式脫敏 PII（信箱、手機、身分證、銀行卡、公網 IP）與常見 API Key／憑證；預設關閉。": "Scrub PII (email, phone, ID card, bank card, public IP) and common API keys/secrets locally via regex before sending requests to third-party upstreams. Off by default.",
 "啟用隱私脫敏過濾": "Enable privacy filter",
@@ -29016,8 +29144,8 @@ function renderSettings() {
     pageHead(sectionTitle("Codex設定"), t("影響所有模型的 Codex 設定。")),
     settingGroup(t("帳號"), renderQuotaModePanel(blocked), renderQuotaProtectionPanel(blocked)),
     settingGroup(t("上下文與歷史"), renderGlobalContextPanel(blocked), renderToolOutputBudgetPanel(blocked)),
-    settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderPrivacyFilterPanel(blocked),
-      renderKeysmithPanel(blocked), renderAiPojiaPanel(blocked), renderGptInstructPanel(blocked)),
+    settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderClaudeRefusalAutoContinuePanel(blocked),
+      renderPrivacyFilterPanel(blocked), renderKeysmithPanel(blocked), renderGptInstructPanel(blocked)),
     settingGroup(t("模型選單"), renderOfficialModelVisibilityPanel(blocked), renderHiddenModelsPanel(blocked)),
   ];
 }
@@ -29191,7 +29319,7 @@ async function exportDiagnostics(mode) {
 // 帳號額度用完、桌面版鎖住發送按鈕時也能照常發送。
 function renderKeysmithPanel(blocked) {
   const on = state.keysmith && state.keysmith.enabled === true;
-  const otherOn = !on && (state.aiPojia?.enabled === true || state.gptInstruct?.enabled === true);
+  const otherOn = !on && state.gptInstruct?.enabled === true;
   const title = t("啟用 Keysmith 全域模式");
   const details = [
     t("使用 Keysmith 全域指令，套用至 Codex 的新對話。"),
@@ -29210,36 +29338,14 @@ function renderKeysmithPanel(blocked) {
           confirmDialog({ title, confirmLabel: t("開啟"), body: details.map(text => paragraph(text)) })
             .then(ok => { if (ok) runJob("set-keysmith", { enabled }, { title: t("Keysmith") }); });
         } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.aiPojia?.enabled ? t("AI 破甲") : "gpt-instruct" }), "note") : null,
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: "gpt-instruct" }), "note") : null,
     ...details.slice(1).map((text, index) => paragraph(text, index === 2 ? "note warn" : "note")),
     h("a", { href: "https://github.com/Jia-Ethan/codex-keysmith", target: "_blank", rel: "noreferrer", text: t("codex-keysmith 專案") }));
 }
 
-function renderAiPojiaPanel(blocked) {
-  const on = state.aiPojia?.enabled === true;
-  const otherOn = !on && (state.keysmith?.enabled === true || state.gptInstruct?.enabled === true);
-  const name = t("AI 破甲");
-  const title = t("啟用 AI 破甲全域模式");
-  const description = t("使用 AI 破甲全域指令，套用至 Codex 的新對話。");
-  const restore = t("關閉時還原啟用前的指令設定。請完全退出並重新開啟 Codex，再建立新對話。");
-  return settingRow({ title: name, description },
-    h("label", { class: "check-line" },
-      h("input", { type: "checkbox", role: "switch", "aria-label": title, checked: on, disabled: blocked || otherOn,
-        onchange: event => {
-          const enabled = event.target.checked;
-          event.target.checked = on;
-          if (!enabled) return runJob("set-ai-pojia", { enabled }, { title: name });
-          return confirmDialog({ title, confirmLabel: t("開啟"), body: [paragraph(description), paragraph(restore)] })
-            .then(ok => { if (ok) runJob("set-ai-pojia", { enabled }, { title: name }); });
-        } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.keysmith?.enabled ? t("Keysmith") : "gpt-instruct" }), "note") : null,
-    paragraph(restore, "note"),
-    h("a", { href: "https://github.com/zgx949/ai-pojia", target: "_blank", rel: "noreferrer", text: t("ai-pojia 專案") }));
-}
-
 function renderGptInstructPanel(blocked) {
   const on = state.gptInstruct?.enabled === true;
-  const otherOn = !on && (state.keysmith?.enabled === true || state.aiPojia?.enabled === true);
+  const otherOn = !on && state.keysmith?.enabled === true;
   const name = "gpt-instruct";
   const title = t("啟用 gpt-instruct 全域模式");
   const description = t("使用所選版本的 gpt-instruct 全域指令，套用至 Codex 的新對話。");
@@ -29261,7 +29367,7 @@ function renderGptInstructPanel(blocked) {
           return confirmDialog({ title, confirmLabel: t("開啟"), body: [paragraph(description), paragraph(restore)] })
             .then(ok => { if (ok) runJob("set-gpt-instruct", { enabled, version: versionSelect.value }, { title: name }); });
         } }), h("span", { text: on ? t("已開啟") : t("未開啟") })),
-    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: state.keysmith?.enabled ? t("Keysmith") : t("AI 破甲") }), "note") : null,
+    otherOn ? paragraph(t("請先關閉 {profile}。", { profile: t("Keysmith") }), "note") : null,
     paragraph(restore, "note"),
     h("a", { href: "https://github.com/MDX-Tom/gpt-instruct", target: "_blank", rel: "noreferrer", text: t("gpt-instruct 專案") }));
 }
@@ -29402,6 +29508,25 @@ function renderSubagentSettingsPanel(blocked) {
         }, { title: t("設定預設子 Agent 模型") });
       } })),
     paragraph(t("經典工具開關需重啟 {app} 生效；預設子 Agent 模型寫入 config.toml [agents]，新開對話即生效。", { app: desktopName() }), "note"));
+}
+
+function renderClaudeRefusalAutoContinuePanel(blocked) {
+  const enabled = state.claudeRefusalAutoContinue === true;
+  const retries = Number(state.router?.stats?.claudeRefusalRetries || 0);
+  const recovered = Number(state.router?.stats?.claudeRefusalRecovered || 0);
+  return settingRow({
+    title: t("Claude 拒答自動續寫"),
+    description: t("Claude 觸發拒答並回傳「拒絕處理這一輪」時，由路由器自動補送一句「繼續」重試一次；仍失敗才停止並顯示錯誤。預設關閉。"),
+  },
+    switchLine({
+      label: t("拒答時自動回覆「繼續」"),
+      on: enabled,
+      disabled: blocked,
+      onToggle: (next) => runJob("set-claude-refusal-auto-continue", { enabled: next }, { title: t("設定 Claude 拒答自動續寫") }),
+    }),
+    retries > 0 ? h("div", { class: "actions" },
+      h("span", { class: "chip", text: t("累計重試 {retries} 次 · 成功 {recovered} 次", { retries: formatNumber(retries), recovered: formatNumber(recovered) }) })) : null,
+    paragraph(t("每輪最多自動重試一次，適用 Claude API 與 Claude CLI；變更立即生效，不必重新啟動。"), "note"));
 }
 
 function renderPrivacyFilterPanel(blocked) {
@@ -29620,11 +29745,11 @@ function jobTitle(type, fallback) {
     "set-quota-mode": t("切換 API Key 模式"),
     "set-official-model-visibility": t("設定官方模型選項"),
     "set-classic-subagents": t("設定跨供應商子 Agent 經典工具"),
+    "set-claude-refusal-auto-continue": t("設定 Claude 拒答自動續寫"),
     "set-default-subagent": t("設定預設子 Agent 模型"),
     "set-quota-protection": t("設定官方額度保護"),
     "set-privacy-filter": t("設定隱私脫敏過濾"),
     "set-keysmith": t("Keysmith"),
-    "set-ai-pojia": t("AI 破甲"),
     "set-gpt-instruct": "gpt-instruct",
     "set-background-model": t("設定背景任務模型"),
     "set-search-model": t("設定網頁搜尋模型"),
@@ -29645,6 +29770,7 @@ function jobTitle(type, fallback) {
 const BACKGROUND_JOB_TYPES = new Set([
   "set-quota-protection",
   "set-classic-subagents",
+  "set-claude-refusal-auto-continue",
   "set-default-subagent",
   "set-privacy-filter",
   "set-official-model-visibility",
@@ -29655,7 +29781,6 @@ const BACKGROUND_JOB_TYPES = new Set([
   "set-global-context",
   "set-hidden-models",
   "set-keysmith",
-  "set-ai-pojia",
   "set-gpt-instruct",
   "reorder-models",
 ]);

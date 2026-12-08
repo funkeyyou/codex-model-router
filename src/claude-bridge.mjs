@@ -1214,6 +1214,41 @@ function releaseUpstreamBody(reader, ctx) {
   })();
 }
 
+export const CLAUDE_REFUSAL_CONTINUE_TEXT = "繼續";
+
+// Claude 拒答時構造一次自動續寫請求：
+// - 若被拒那輪已串流出部分正文，保留為 assistant 訊息並補一則 user「繼續」，讓模型接續輸出。
+// - 若尚未吐出正文（常見於純思考或直接拒答），把「繼續」接在最後一則 user 訊息尾端，
+//   維持 Anthropic 的 user / assistant 交替與 tool_result 置前規則，同時不破壞歷史快取前綴。
+export function buildClaudeRefusalContinueRequest(request, partialText = "") {
+  if (!request || typeof request !== "object") return null;
+  const messages = structuredClone(Array.isArray(request.messages) ? request.messages : []);
+  const text = typeof partialText === "string" && partialText.trim() ? partialText : "";
+  if (text) {
+    const last = messages[messages.length - 1];
+    if (last?.role === "assistant" && Array.isArray(last.content)) {
+      last.content.push({ type: "text", text });
+    } else {
+      messages.push({ role: "assistant", content: [{ type: "text", text }] });
+    }
+    messages.push({ role: "user", content: [{ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }] });
+  } else {
+    const last = messages[messages.length - 1];
+    if (last?.role === "user") {
+      if (Array.isArray(last.content)) {
+        last.content.push({ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT });
+      } else if (typeof last.content === "string") {
+        last.content = [{ type: "text", text: last.content }, { type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }];
+      } else {
+        last.content = [{ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }];
+      }
+    } else {
+      messages.push({ role: "user", content: [{ type: "text", text: CLAUDE_REFUSAL_CONTINUE_TEXT }] });
+    }
+  }
+  return { ...request, messages };
+}
+
 /**
  * 讀取 Anthropic 的 SSE 串流，逐一產生 Codex Responses 事件。
  * @param {ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>} upstreamBody
@@ -1280,6 +1315,10 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
   let cur = null;
   let failed = false;
   let completed = false;
+  let canRetryRefusal = typeof ctx.retryOnRefusal === "function";
+  let refusalRetry = null;
+  let attemptText = "";
+  let attemptOutputStart = 0;
   // 文字項目的 output_item.done 延到確定後面接什麼才送出：後面還有其他內容或工具呼叫的是
   // 進度更新（commentary）；整則回應最後一段、且這一輪沒有工具呼叫的才是最終答案
   // （final_answer）。Codex 桌面版靠這個標記辨識最終答案。逐字串流照常，只延後 done。
@@ -1293,8 +1332,6 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
     send({ type: "response.output_item.done", output_index: index, item });
   };
 
-  const decoder = new TextDecoder();
-  let pending = "";
   let idleTimer = null;
   let idleTimedOut = false;
   const idleTimeoutMs = ctx.claudeStreamIdleTimeoutMs;
@@ -1355,7 +1392,7 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
   };
 
   const handle = (event) => {
-    if (failed || completed) return;
+    if (failed || completed || refusalRetry) return;
     switch (event.type) {
       case "content_block_start": {
         flushText("commentary");
@@ -1503,6 +1540,7 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
           send({ type: "response.output_item.done", output_index: cur.index, item });
         } else if (cur.kind === "text") {
           if (compactionMode) compactionText += cur.text;
+          else if (cur.text) attemptText = attemptText ? `${attemptText}\n${cur.text}` : cur.text;
           send({
             type: "response.output_text.done",
             content_index: 0,
@@ -1581,6 +1619,16 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
         stopReason = event.delta?.stop_reason ?? stopReason;
         if (event.usage) usage = { ...(usage || {}), ...event.usage };
         if (stopReason === "refusal" || event.stop_details?.type === "refusal") {
+          const hasToolCall = output.some((item) => item.type === "function_call" || item.type === "custom_tool_call");
+          if (canRetryRefusal && !cur && !hasToolCall) {
+            flushText("commentary");
+            refusalRetry = {
+              partialText: compactionMode ? "" : attemptText,
+              stopDetails: event.stop_details ?? null,
+              error: { code: "invalid_prompt", message: refusalMessage(event.stop_details) },
+            };
+            break;
+          }
           failResponse({ code: "invalid_prompt", message: refusalMessage(event.stop_details) }, "refusal");
         }
         break;
@@ -1615,7 +1663,7 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
           send({ type: "response.output_item.done", output_index: 0, item });
           output.length = 0;
           output.push(item);
-        } else if (!output.some((item) =>
+        } else if (!output.slice(attemptOutputStart).some((item) =>
           item.type === "function_call" || item.type === "custom_tool_call" ||
           (item.type === "message" && item.content?.some((part) =>
             part.type === "output_text" && part.text?.trim())))) {
@@ -1674,100 +1722,129 @@ export async function bridgeAnthropicStream(upstreamBody, emit, ctx) {
     if (idleTimer && ANTHROPIC_PROGRESS_EVENTS.has(type)) resetIdleTimer();
     handle({ ...event, type });
   };
-  let mode = null;
   const maxBufferedBytes = 16 * 1024 * 1024;
-  const drain = () => {
-    if (!mode && pending.trimStart()) mode = pending.trimStart().startsWith("{") ? "json" : "sse";
-    if (mode !== "sse") return;
-    for (;;) {
-      const match = /\r?\n\r?\n/.exec(pending);
-      if (!match || failed || completed) break;
-      const block = pending.slice(0, match.index);
-      pending = pending.slice(match.index + match[0].length);
-      consume(block);
+  const consumeStream = async (streamBody) => {
+    cur = null;
+    pendingText = null;
+    stopReason = null;
+    attemptText = "";
+    attemptOutputStart = output.length;
+    idleTimedOut = false;
+    refusalRetry = null;
+    const decoder = new TextDecoder();
+    let pending = "";
+    let mode = null;
+    const drain = () => {
+      if (!mode && pending.trimStart()) mode = pending.trimStart().startsWith("{") ? "json" : "sse";
+      if (mode !== "sse") return;
+      for (;;) {
+        const match = /\r?\n\r?\n/.exec(pending);
+        if (!match || failed || completed || refusalRetry) break;
+        const block = pending.slice(0, match.index);
+        pending = pending.slice(match.index + match[0].length);
+        consume(block);
+      }
+    };
+    resetIdleTimer();
+    const reader = upstreamBodyReader(streamBody);
+    let ended = false;
+    try {
+      for (;;) {
+        const { value: chunk, done } = await reader.read();
+        if (done) { ended = true; break; }
+        pending += decoder.decode(chunk, { stream: true });
+        drain();
+        if (failed || completed || refusalRetry) break;
+        if (mode === "json" && chunk.length) resetIdleTimer();
+        if (Buffer.byteLength(pending, "utf8") > maxBufferedBytes) {
+          failResponse({ code: "invalid_upstream_response", message: "Claude 上游回應超過轉譯緩衝上限。" });
+          break;
+        }
+      }
+    } catch (error) {
+      if (!idleTimedOut) throw error;
+    } finally {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+      // A completed network response is read to the end so its connection can be reused.
+      // Failures, overflow, exceptions and local CLI streams (no abortClaudeUpstream) still
+      // cancel the upstream at once, as the for-await loop did; for the CLI that also ends
+      // its process right away.
+      if (!ended) {
+        if (completed && !failed && !refusalRetry && typeof ctx.abortClaudeUpstream === "function") releaseUpstreamBody(reader, ctx);
+        else reader.cancel();
+      }
     }
+    if (failed || completed || refusalRetry) return;
+    if (idleTimedOut) {
+      failResponse({
+        // Codex 會對一般串流錯誤重送數次。這裡明確結束，避免同一輪反覆等待上游。
+        code: "invalid_prompt",
+        message: `Claude 上游已連續 ${idleTimeoutMs / 1000} 秒沒有回傳生成事件，已停止等待。請稍後重試或在原對話切換模型。`,
+      }, "stream_idle_timeout");
+      return;
+    }
+    pending += decoder.decode();
+    drain();
+    if (failed || completed || refusalRetry) return;
+    if (mode === "json") {
+      // 部分中轉忽略 stream:true。完整 JSON 也走同一組事件處理，保留工具、
+      // 推理、拒答、用量與壓縮語意；沒有明確終止原因時不可假裝成功。
+      let message;
+      try { message = JSON.parse(pending); } catch {
+        failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 回應不完整或格式錯誤。" });
+        return;
+      }
+      if (message?.type === "error" || message?.error) {
+        handle({ type: "error", error: message.error });
+        return;
+      }
+      if (message?.type !== "message" || message.role !== "assistant" ||
+          !Array.isArray(message.content) || typeof message.stop_reason !== "string" || !message.stop_reason) {
+        failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 缺少完整訊息或終止原因。" });
+        return;
+      }
+      if (message.content.some((block) => !["text", "thinking", "redacted_thinking", "tool_use"].includes(block?.type))) {
+        failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 含有尚未支援的內容區塊。" });
+        return;
+      }
+      handle({ type: "message_start", message });
+      // 先處理拒答，避免把被拒絕回合的工具當成有效呼叫。
+      handle({ type: "message_delta", delta: { stop_reason: message.stop_reason }, stop_details: message.stop_details });
+      if (failed || completed || refusalRetry) return;
+      for (const [index, block] of message.content.entries()) {
+        handle({ type: "content_block_start", index, content_block: block.type === "text" ? { ...block, text: "" } : block });
+        if (block.type === "text") handle({ type: "content_block_delta", index, delta: { type: "text_delta", text: block.text } });
+        if (block.type === "thinking") {
+          handle({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: block.thinking } });
+          handle({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
+        }
+        handle({ type: "content_block_stop", index });
+      }
+      handle({ type: "message_stop" });
+    } else if (pending.trim()) {
+      consume(pending);
+    }
+    // 串流在 message_stop 前中斷：已完成的文字以進度更新收尾，終止事件仍由 router 補。
+    if (!failed && !completed && !refusalRetry) flushText("commentary");
+    // 真正缺少 message_stop 的串流仍交由 router 補失敗，不因收到部分文字而
+    // 自行合成成功；只有最後一筆事件少了結尾空行時才在上面正常讀取它。
   };
-  resetIdleTimer();
-  const reader = upstreamBodyReader(upstreamBody);
-  let ended = false;
-  try {
-    for (;;) {
-      const { value: chunk, done } = await reader.read();
-      if (done) { ended = true; break; }
-      pending += decoder.decode(chunk, { stream: true });
-      drain();
-      if (failed || completed) break;
-      if (mode === "json" && chunk.length) resetIdleTimer();
-      if (Buffer.byteLength(pending, "utf8") > maxBufferedBytes) {
-        failResponse({ code: "invalid_upstream_response", message: "Claude 上游回應超過轉譯緩衝上限。" });
-        break;
-      }
-    }
-  } catch (error) {
-    if (!idleTimedOut) throw error;
-  } finally {
-    clearTimeout(idleTimer);
-    idleTimer = null;
-    // A completed network response is read to the end so its connection can be reused.
-    // Failures, overflow, exceptions and local CLI streams (no abortClaudeUpstream) still
-    // cancel the upstream at once, as the for-await loop did; for the CLI that also ends
-    // its process right away.
-    if (!ended) {
-      if (completed && !failed && typeof ctx.abortClaudeUpstream === "function") releaseUpstreamBody(reader, ctx);
-      else reader.cancel();
+
+  await consumeStream(upstreamBody);
+  if (refusalRetry && !failed && !completed) {
+    const retryInfo = refusalRetry;
+    refusalRetry = null;
+    canRetryRefusal = false;
+    if (compactionMode) compactionText = "";
+    const next = await ctx.retryOnRefusal(retryInfo);
+    if (next?.body) {
+      ctx.claudeRefusalRetried = true;
+      await consumeStream(next.body);
+    } else if (next?.error) {
+      failResponse(next.error, "refusal");
+    } else {
+      failResponse(retryInfo.error, "refusal");
     }
   }
-  if (failed || completed) return;
-  if (idleTimedOut) {
-    failResponse({
-      // Codex 會對一般串流錯誤重送數次。這裡明確結束，避免同一輪反覆等待上游。
-      code: "invalid_prompt",
-      message: `Claude 上游已連續 ${idleTimeoutMs / 1000} 秒沒有回傳生成事件，已停止等待。請稍後重試或在原對話切換模型。`,
-    }, "stream_idle_timeout");
-    return;
-  }
-  pending += decoder.decode();
-  drain();
-  if (failed || completed) return;
-  if (mode === "json") {
-    // 部分中轉忽略 stream:true。完整 JSON 也走同一組事件處理，保留工具、
-    // 推理、拒答、用量與壓縮語意；沒有明確終止原因時不可假裝成功。
-    let message;
-    try { message = JSON.parse(pending); } catch {
-      failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 回應不完整或格式錯誤。" });
-      return;
-    }
-    if (message?.type === "error" || message?.error) {
-      handle({ type: "error", error: message.error });
-      return;
-    }
-    if (message?.type !== "message" || message.role !== "assistant" ||
-        !Array.isArray(message.content) || typeof message.stop_reason !== "string" || !message.stop_reason) {
-      failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 缺少完整訊息或終止原因。" });
-      return;
-    }
-    if (message.content.some((block) => !["text", "thinking", "redacted_thinking", "tool_use"].includes(block?.type))) {
-      failResponse({ code: "invalid_upstream_response", message: "Claude 上游 JSON 含有尚未支援的內容區塊。" });
-      return;
-    }
-    handle({ type: "message_start", message });
-    // 先處理拒答，避免把被拒絕回合的工具當成有效呼叫。
-    handle({ type: "message_delta", delta: { stop_reason: message.stop_reason }, stop_details: message.stop_details });
-    for (const [index, block] of message.content.entries()) {
-      handle({ type: "content_block_start", index, content_block: block.type === "text" ? { ...block, text: "" } : block });
-      if (block.type === "text") handle({ type: "content_block_delta", index, delta: { type: "text_delta", text: block.text } });
-      if (block.type === "thinking") {
-        handle({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: block.thinking } });
-        handle({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
-      }
-      handle({ type: "content_block_stop", index });
-    }
-    handle({ type: "message_stop" });
-  } else if (pending.trim()) {
-    consume(pending);
-  }
-  // 串流在 message_stop 前中斷：已完成的文字以進度更新收尾，終止事件仍由 router 補。
-  if (!failed && !completed) flushText("commentary");
-  // 真正缺少 message_stop 的串流仍交由 router 補失敗，不因收到部分文字而
-  // 自行合成成功；只有最後一筆事件少了結尾空行時才在上面正常讀取它。
 }

@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { loadPayloads } from "./helpers/payloads.mjs";
+import http from "node:http";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadPayloads, loadRouterInDir } from "./helpers/payloads.mjs";
 
 const { bridge, router } = await loadPayloads();
 
@@ -205,4 +208,199 @@ test("HTTP 和 WebSocket 轉譯都送出失敗，健康檢查計入拒答、空�
   assert.equal((await health()).stats.claudeOutputLimitFailures - after.claudeOutputLimitFailures, 2);
   assert.equal(logs.filter((line) => line.startsWith("model-router-claude-failure:")).length, 2);
   assert.doesNotMatch(logs.join(""), /private prompt/);
+});
+
+test("buildClaudeRefusalContinueRequest：無正文接在最後 user 尾端，有正文補 assistant 與 user 繼續", () => {
+  const base = {
+    model: "claude-test",
+    messages: [
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+    ],
+  };
+  const appended = bridge.buildClaudeRefusalContinueRequest(base, "");
+  assert.deepEqual(appended.messages, [
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }, { type: "text", text: "繼續" }] },
+  ]);
+  assert.equal(base.messages[0].content.length, 1, "不改動原請求物件");
+
+  const withPartial = bridge.buildClaudeRefusalContinueRequest(base, "前半段內容");
+  assert.deepEqual(withPartial.messages, [
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+    { role: "assistant", content: [{ type: "text", text: "前半段內容" }] },
+    { role: "user", content: [{ type: "text", text: "繼續" }] },
+  ]);
+});
+
+test("bridgeAnthropicStream 拒答自動續寫：重試成功、保留前段正文、再拒答停止、空回覆不偽造成功", async () => {
+  const textEvents = (text) => [
+    opening,
+    { type: "content_block_start", content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", delta: { type: "text_delta", text } },
+    { type: "content_block_stop" },
+    ...ending("end_turn"),
+  ];
+  // 1) 直接拒答 -> 重試一次成功
+  const calls = [];
+  const out1 = [];
+  const ctx1 = {
+    ...meta(),
+    retryOnRefusal: async (info) => { calls.push(info); return { body: sse(textEvents("已續寫完成")) }; },
+  };
+  await bridge.bridgeAnthropicStream(sse(refusal), (event) => out1.push(event), ctx1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].partialText, "");
+  assert.equal(out1.filter((e) => e.type === "response.created").length, 1);
+  assert.equal(out1.filter((e) => e.type === "response.failed").length, 0);
+  assert.equal(out1.at(-1).type, "response.completed");
+  assert.equal(out1.at(-1).response.output[0].content[0].text, "已續寫完成");
+  assert.equal(out1.at(-1).response.output[0].phase, "final_answer");
+  assert.deepEqual(out1.map((e) => e.sequence_number), out1.map((_, index) => index));
+
+  // 2) 吐出部分正文後拒答 -> 傳遞 partialText，兩段合併進同一回合
+  const partialRefusal = [
+    opening,
+    { type: "content_block_start", content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", delta: { type: "text_delta", text: "第一段" } },
+    { type: "content_block_stop" },
+    refusal[1],
+    refusal[2],
+  ];
+  const calls2 = [];
+  const out2 = [];
+  await bridge.bridgeAnthropicStream(sse(partialRefusal), (event) => out2.push(event), {
+    ...meta(),
+    retryOnRefusal: async (info) => { calls2.push(info); return { body: sse(textEvents("第二段")) }; },
+  });
+  assert.equal(calls2[0].partialText, "第一段");
+  assert.equal(out2.at(-1).type, "response.completed");
+  assert.deepEqual(out2.at(-1).response.output.map((item) => [item.phase, item.content[0].text]), [
+    ["commentary", "第一段"],
+    ["final_answer", "第二段"],
+  ]);
+
+  // 3) 重試後仍然拒答 -> 只重試一次即停止並回報 response.failed
+  let count3 = 0;
+  const out3 = [];
+  const ctx3 = {
+    ...meta(),
+    retryOnRefusal: async () => { count3 += 1; return { body: sse(refusal) }; },
+  };
+  await bridge.bridgeAnthropicStream(sse(refusal), (event) => out3.push(event), ctx3);
+  assert.equal(count3, 1);
+  assert.equal(out3.at(-1).type, "response.failed");
+  assert.equal(ctx3.claudeFailureKind, "refusal");
+
+  // 4) 前段有文字但重試回空 end_turn -> 不可把被拒前段當作成功
+  const out4 = [];
+  const ctx4 = {
+    ...meta(),
+    retryOnRefusal: async () => ({ body: sse([opening, ...ending("end_turn")]) }),
+  };
+  await bridge.bridgeAnthropicStream(sse(partialRefusal), (event) => out4.push(event), ctx4);
+  assert.equal(out4.at(-1).type, "response.failed");
+  assert.equal(ctx4.claudeFailureKind, "empty_response");
+
+  // 5) 非串流 JSON 拒答也會重試且不外送被拒的工具呼叫
+  const jsonRefusal = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({
+        type: "message",
+        role: "assistant",
+        stop_reason: "refusal",
+        content: [{ type: "tool_use", id: "call_1", name: "lookup", input: {} }],
+      })));
+      controller.close();
+    },
+  });
+  const out5 = [];
+  await bridge.bridgeAnthropicStream(jsonRefusal, (event) => out5.push(event), {
+    ...meta(),
+    retryOnRefusal: async () => ({ body: sse(textEvents("JSON 重試成功")) }),
+  });
+  assert.equal(out5.at(-1).type, "response.completed");
+  assert.equal(out5.some((event) => event.item?.type === "function_call"), false);
+});
+
+test("真實 HTTP：關閉時拒答不重試；熱開啟後自動補送「繼續」重試一次，再失敗才停止", async (t) => {
+  const seen = [];
+  let outcomes = [];
+  const sseBody = (events) => events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    const next = outcomes.shift() || "refusal";
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (next === "answer") {
+      res.end(sseBody([
+        opening,
+        { type: "content_block_start", content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", delta: { type: "text_delta", text: "續寫後的答案" } },
+        { type: "content_block_stop" },
+        ...ending("end_turn"),
+      ]));
+    } else {
+      res.end(sseBody(refusal));
+    }
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+
+  const { dir, router: instance } = await loadRouterInDir({
+    apiRoot: `http://127.0.0.1:${upstream.address().port}/v1`,
+  });
+  const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture", "session-id": "refusal-continue" };
+  instance.markAuthValidated(headers);
+  const previousKey = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture-local-only";
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+    else process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = previousKey;
+  });
+  const server = instance.routerServer;
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (text) => fetch(`${base}/v1/responses`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ model: "custom/claude-test", stream: true, input: [{ role: "user", content: text }] }),
+    signal: AbortSignal.timeout(3000),
+  });
+  const parseSse = (raw) => raw.split("\n").filter((line) => line.startsWith("data: ")).map((line) => JSON.parse(line.slice(6)));
+
+  // 預設關閉：拒答直接失敗，不重送。
+  outcomes = ["refusal", "answer"];
+  const offEvents = parseSse(await (await post("hello")).text());
+  assert.equal(offEvents.at(-1).type, "response.failed");
+  assert.equal(seen.length, 1);
+  assert.equal((await (await fetch(`${base}/healthz`)).json()).claudeRefusalAutoContinue, false);
+
+  // 熱更新開啟：拒答後自動補「繼續」重試一次並成功。
+  const settingsPath = join(dir, "settings.json");
+  const saved = JSON.parse(readFileSync(settingsPath, "utf8"));
+  writeFileSync(settingsPath, JSON.stringify({ ...saved, claudeRefusalAutoContinue: true }));
+  seen.length = 0;
+  outcomes = ["refusal", "answer"];
+  const onEvents = parseSse(await (await post("hello again")).text());
+  assert.equal(onEvents.at(-1).type, "response.completed");
+  assert.equal(onEvents.at(-1).response.output[0].content[0].text, "續寫後的答案");
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].messages.at(-1).content.at(-1).text, "繼續");
+  const healthAfterRecover = await (await fetch(`${base}/healthz`)).json();
+  assert.equal(healthAfterRecover.claudeRefusalAutoContinue, true);
+  assert.equal(healthAfterRecover.stats.claudeRefusalRetries, 1);
+  assert.equal(healthAfterRecover.stats.claudeRefusalRecovered, 1);
+
+  // 重試後還是拒答：總共只送兩次即停止並回報 response.failed。
+  seen.length = 0;
+  outcomes = ["refusal", "refusal", "answer"];
+  const stillFailed = parseSse(await (await post("always refuse")).text());
+  assert.equal(stillFailed.at(-1).type, "response.failed");
+  assert.equal(seen.length, 2);
+  const healthAfterFail = await (await fetch(`${base}/healthz`)).json();
+  assert.equal(healthAfterFail.stats.claudeRefusalRetries, 2);
+  assert.equal(healthAfterFail.stats.claudeRefusalRecovered, 1);
 });
