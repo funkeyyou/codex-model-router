@@ -1,6 +1,13 @@
 {
-  "latest": "1.49.12",
+  "latest": "1.49.13",
   "releases": [
+    {
+      "version": "1.49.13",
+      "date": "2026-12-12",
+      "changes": [
+        "在「Codex 設定」的 gpt-instruct 版本選單新增 gpt-6.2-astra-cyber-v1，並將上游固定提交更新至 80743f6f（保留原有五個版本並通過壓縮檔與提示詞 SHA-256 驗證）。"
+      ]
+    },
     {
       "version": "1.49.12",
       "date": "2026-12-08",

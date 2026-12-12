@@ -177,7 +177,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.12";
+const INSTALLER_VERSION = "1.49.13";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10705,7 +10705,7 @@ const INSTRUCTION_PROFILES = {
   gptInstruct: { label: "gpt-instruct", filename: "gpt-instruct" },
 };
 
-const GPT_INSTRUCT_COMMIT = "98a8fa7ef97be6b9733ab562955ea752107f9d98";
+const GPT_INSTRUCT_COMMIT = "80743f6f3fbf0a65afe7da2945f8391ee905603c";
 export const GPT_INSTRUCT_VERSIONS = [
   {
     "id": "gpt-5.6-sol-v45",
@@ -10736,6 +10736,12 @@ export const GPT_INSTRUCT_VERSIONS = [
     "archive": "gpt-6.2-sol-e3b17.zip",
     "archiveSha256": "0ca307caea9f87215c9576d55c8cdd8cae75a2961cc6bf6a1006be2d18f0191a",
     "promptSha256": "4b631f0583f5bcfb8120a2158beabd728943684d9f7843f03b23aa31f2cbd174"
+  },
+  {
+    "id": "gpt-6.2-astra-cyber-v1",
+    "archive": "gpt-6.2-astra-cyber-v1.zip",
+    "archiveSha256": "b896ee772f2449172fef7929490de1e768b0a1d37930795e5bcb7948a338e39b",
+    "promptSha256": "a631e81dc0a728b7a43fa38ba82952ef72ba604ff6866ec9378d7fb082d4efdf"
   }
 ];
 

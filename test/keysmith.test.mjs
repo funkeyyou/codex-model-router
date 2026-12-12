@@ -211,7 +211,9 @@ test("gpt-instruct and Keysmith exclude each other and disabling restores baseli
   await assert.rejects(installer.setGptInstructEnabled(true, { ...offline, version: "unknown" }), /Unknown/);
   await installer.setGptInstructEnabled(false, offline);
   assert.equal(f.config.model_instructions_file, "./original.md");
-  assert.equal((await installer.gptInstructStatus(f.options)).enabled, false);
+  const status = await installer.gptInstructStatus(f.options);
+  assert.equal(status.enabled, false);
+  assert.ok(status.versions.includes("gpt-6.2-astra-cyber-v1"));
   original(f);
   await assert.rejects(installer.setGptInstructEnabled(true, offline), /Keysmith/);
   await installer.setKeysmithEnabled(true, offline);
