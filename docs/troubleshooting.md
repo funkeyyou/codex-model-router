@@ -7,6 +7,7 @@
 **目录**
 
 - [模型菜单显示旧名称或已删除的模型](#模型菜单显示旧名称或已删除的模型)
+- [Antigravity ACP 缓存读取量突然归零](#antigravity-acp-缓存读取量突然归零)
 - [Claude 回合突然没有回复](#claude-回合突然没有回复)
 - [定时任务启动后没有回复](#定时任务启动后没有回复)
 - [某条对话一直失败，但新开的对话正常](#某条对话一直失败但新开的对话正常)
@@ -20,6 +21,15 @@
 ## 模型菜单显示旧名称或已删除的模型
 
 从 1.27.8 起，可在网页管理页总览点击「同步與修復模型清單」，或运行 `bash codex-model-router.sh repair-models`（Windows：`powershell -ExecutionPolicy Bypass -File .\codex-model-router.ps1 repair-models`）。这会备份并清除可重建的模型列表缓存，校验名称、可见性及默认模型，不发送模型推理请求。只有旧路由能证明同一供应商、同一上游模型的唯一对应时才迁移默认 ID，否则清除失效默认。完成后重新展开模型菜单；界面仍未刷新时，请完全退出桌面版再打开（macOS 用 ⌘Q，关闭窗口不等于退出）。已有任务保存的模型选择需要手动重选。
+
+## Antigravity ACP 缓存读取量突然归零
+
+从 1.49.15 起，开启使用记录后，可直接对比 `~/.codex/model-router/usage.jsonl` 中带有 `acp` 的各轮。跨日请一并查看同目录的 `usage.jsonl.YYYY-MM-DD.*`。
+
+1. 用脱敏后的 `thread` 筛选对话，按 `acp.sentAt` 排序。对比 `acp.agyVersion`、`acp.pid`、`acp.sessionHash` 和实际选定的 `upstreamModel`。`requestId` 是路由器生成的每轮标识，`acp.rpcId` 只在同一进程内有效。上游返回可识别的请求 ID 时，另存于 `acp.upstreamRequestId`。
+2. `input` 包含输入及已返回的缓存读取 tokens。`cached: 0` 表示明确返回零，`cached: null` 表示没有完整数据。管理页计算命中率时会排除后者。旧版的零无法追溯区分。
+3. `acp.events` 依次记录创建、沿用、恢复、重建、重试及压缩。`compaction-trigger`、`compaction-completed` 和 `compaction-replay` 分别表示请求压缩、生成摘要和历史已带摘要。`history-shortened` 表示路由器缩短了旧工具输出。上游未通知的内部压缩无法判定。
+4. `acp.sentAt` 和 `acp.completedAt` 为第一个请求发出及最后一次收到结果的 UTC 时间。重试时展开 `acp.attempts` 查看每次的 PID、会话、请求 ID、时间与用量。每轮只计一条。
 
 ## Claude 回合突然没有回复
 

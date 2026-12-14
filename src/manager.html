@@ -2503,7 +2503,7 @@ function modelKpis() {
     card(t("請求"), formatNumber(total.requests), t("最近 24 小時"), null,
       { icon: "bolt", spark: { values: series.map((item) => item.requests), color: SPARK_COLORS.violet } }),
     card(t("快取命中"), percent(total.cacheHitRate), t("快取寫入 {value}", { value: total.cacheWrite ? formatTokens(total.cacheWrite) : "0" }), null,
-      { icon: "database", spark: { values: series.map((item) => (item.input ? item.cached / item.input : null)), color: SPARK_COLORS.green } }),
+      { icon: "database", spark: { values: series.map(cacheRate), color: SPARK_COLORS.green } }),
     card(t("平均耗時"), formatDuration(total.avgDurationMs), t("首次輸出 {value}", { value: formatDuration(total.avgFirstOutputMs) }), null,
       { icon: "clock", spark: { values: series.map((item) => (item.durationSamples ? item.durationMs / item.durationSamples : null)), color: SPARK_COLORS.blue } }),
     card(t("失敗"), formatNumber(total.failed), t("失敗率 {rate}", { rate: percent(total.requests ? total.failed / total.requests : null) }), null,
@@ -2679,6 +2679,11 @@ function usageFamily(item) {
   return modelFamily(model || { upstreamModel: item.model });
 }
 
+function cacheRate(item) {
+  const knownInput = item.input - (item.unknownCacheInput || 0);
+  return knownInput > 0 && item.cached != null ? item.cached / knownInput : null;
+}
+
 function percent(value) {
   return value === null || value === undefined ? "—" : (value * 100).toFixed(value >= 0.995 || value === 0 ? 0 : 1) + "%";
 }
@@ -2739,7 +2744,7 @@ function renderUsage() {
     card(t("請求"), formatNumber(total.requests), t("失敗 {count}", { count: formatNumber(total.failed) }), null,
       { icon: "bolt", spark: spark((item) => item.requests, SPARK_COLORS.violet) }),
     card(t("輸入 tokens"), formatTokens(total.input), t("快取命中 {rate} · 快取寫入 {write}", { rate: percent(total.cacheHitRate), write: formatTokens(total.cacheWrite) }), null,
-      { icon: "database", spark: spark((item) => (item.input ? item.cached / item.input : null), SPARK_COLORS.green) }),
+      { icon: "database", spark: spark(cacheRate, SPARK_COLORS.green) }),
     card(t("輸出 tokens"), formatTokens(total.output), t("其中推理 {value}", { value: formatTokens(total.reasoning) }), null,
       { icon: "usage", spark: spark((item) => item.output, SPARK_COLORS.blue) }),
     card(t("平均耗時"), formatDuration(total.avgDurationMs), t("每一輪從送出到結束"), null,
@@ -2797,7 +2802,7 @@ function renderUsage() {
           title: entry.status === "failed" ? (entry.error || null) : null,
           text: entry.status === "completed" ? t("完成") : entry.status === "failed" ? (entry.error || t("失敗")) : t("未完成") })),
         num(entry.hasUsage ? formatTokens(entry.input) : "—"),
-        num(entry.hasUsage && entry.input ? percent(entry.cached / entry.input) : "—"),
+        num(entry.hasUsage ? percent(cacheRate(entry)) : "—"),
         num(entry.hasUsage ? formatTokens(entry.output) : "—"),
         firstOutputCell(entry),
         num(formatRequestDuration(entry.durationMs)),

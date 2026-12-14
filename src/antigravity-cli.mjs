@@ -503,6 +503,74 @@ function logSession(event, detail = {}) {
   process.stderr.write("model-router-antigravity:" + event + " " + JSON.stringify(detail) + "\n");
 }
 
+// Keep diagnostics beside the request, never in the ACP prompt, session history or response.
+// Only these structured metadata fields can reach usage.jsonl. Never parse user/model text for IDs.
+const timestamp = () => new Date().toISOString();
+const sessionHash = id => typeof id === "string" && id ? messageDigest(["acp", id]).slice(0, 24) : null;
+const tokenCount = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+
+function upstreamRequestId(value) {
+  if (!value) return null;
+  for (const source of [value, value._meta, value._meta?.antigravity, value.metadata, value.usage, value.usage?._meta]) {
+    const id = source?.requestId ?? source?.request_id ?? source?.requestID ?? source?.["x-request-id"];
+    if (Number.isSafeInteger(id) && id >= 0) return String(id);
+    if (typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id) &&
+        !/^(?:sk-|gh[pousr]_|github_pat_|AIza|ya29\.|eyJ|bearer|token[:_-])/i.test(id)) return id;
+  }
+  return null;
+}
+
+// One Router request may issue several session/prompt RPCs, even across processes.
+export function createAcpTrace() {
+  const requestId = randomUUID();
+  const events = [], attempts = [];
+  let identity = { agyVersion: null, pid: null, sessionHash: null, model: null };
+  return {
+    event(type, fields = {}) {
+      if (events.length < 32) events.push({ type, at: timestamp(), ...fields });
+    },
+    identify(client, id, model) {
+      identity = { pid: client.pid ?? null, agyVersion: client.version ?? null, sessionHash: sessionHash(id), model };
+    },
+    begin(rpcId) {
+      const attempt = { ...identity, rpcId, sentAt: timestamp(), completedAt: null,
+        upstreamRequestId: null, input: null, cached: null };
+      attempts.push(attempt);
+      return attempt;
+    },
+    update(update, params) {
+      const current = attempts.at(-1);
+      if (!current || current.completedAt) return;
+      current.upstreamRequestId ??= upstreamRequestId(update) ?? upstreamRequestId(params);
+      if (["compaction", "context_compaction", "compaction_started", "compaction_completed"].includes(update?.sessionUpdate)) {
+        this.event("acp-compaction", { phase: update.sessionUpdate });
+      }
+    },
+    snapshot() {
+      const first = attempts[0], last = attempts.at(-1);
+      // Never turn a missing counter into a measured miss, including on partial retries.
+      const cached = attempts.length && attempts.every(a => a.cached !== null)
+        ? attempts.reduce((total, a) => total + a.cached, 0) : null;
+      const input = attempts.reduce((total, a) => total + (a.input ?? 0), 0);
+      return { requestId, upstreamModel: identity.model, input, cached,
+        acp: { ...identity, rpcId: last?.rpcId ?? null, upstreamRequestId: last?.upstreamRequestId ?? null,
+          sentAt: first?.sentAt ?? null, completedAt: last?.completedAt ?? null, events,
+          ...(attempts.length > 1 ? { attempts } : {}) } };
+    },
+  };
+}
+
+function finishAttempt(attempt, result, error, message) {
+  if (!attempt) return;
+  attempt.completedAt = timestamp();
+  attempt.upstreamRequestId = upstreamRequestId(result) ?? upstreamRequestId(error) ??
+    upstreamRequestId(error?.data) ?? upstreamRequestId(message) ?? attempt.upstreamRequestId;
+  const input = tokenCount(result?.usage?.inputTokens);
+  attempt.cached = tokenCount(result?.usage?.cachedReadTokens);
+  attempt.input = input === null && attempt.cached === null ? null : (input ?? 0) + (attempt.cached ?? 0);
+  attempt.status = result?.stopReason === "end_turn" ? "completed" : "failed";
+}
+
 function responseShape(raw) {
   const text = raw.trimStart();
   if (!text) return "empty";
@@ -583,20 +651,23 @@ function startAcp(binary, directory) {
     stdio: ["pipe", "pipe", "pipe"] });
   const pending = new Map();
   let nextId = 0, buffer = "";
-  const client = { closed: false, closeReason: null, exitCode: null, onUpdate: null, onViolation: null };
+  const client = { pid: child.pid, closed: false, closeReason: null, exitCode: null, onUpdate: null, onViolation: null };
   const reply = (id, payload) => { if (!client.closed) child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, ...payload }) + "\n"); };
   client.close = (reason = "requested") => {
     if (client.closed) return;
     client.closed = true;
     client.closeReason = reason;
     child.kill("SIGKILL");
-    for (const request of pending.values()) request.reject(Error("Antigravity CLI session ended"));
+    for (const request of pending.values()) {
+      finishAttempt(request.attempt);
+      request.reject(Error("Antigravity CLI session ended"));
+    }
     pending.clear();
   };
-  client.call = (method, params) => new Promise((resolve, reject) => {
+  client.call = (method, params, trace) => new Promise((resolve, reject) => {
     if (client.closed) { reject(Error("Antigravity CLI session ended")); return; }
     const id = ++nextId;
-    pending.set(id, { resolve, reject });
+    pending.set(id, { resolve, reject, attempt: trace?.begin(id) });
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
   });
   child.stderr.resume();
@@ -617,7 +688,7 @@ function startAcp(binary, directory) {
       let message;
       try { message = JSON.parse(line); } catch { client.close("invalid_json"); return; }
       if (message.method === "session/update") {
-        client.onUpdate?.(message.params?.update);
+        client.onUpdate?.(message.params?.update, message.params);
       } else if (message.method) {
         // The host owns every action: permission prompts and client file or terminal requests
         // are refused, and the turn is stopped.
@@ -630,6 +701,7 @@ function startAcp(binary, directory) {
       } else if (pending.has(message.id)) {
         const request = pending.get(message.id);
         pending.delete(message.id);
+        finishAttempt(request.attempt, message.result, message.error, message);
         if (message.error) request.reject(Object.assign(Error(message.error.message || "Antigravity CLI request failed"),
           { acpCode: Number.isInteger(message.error.code) ? message.error.code : null }));
         else request.resolve(message.result ?? {});
@@ -664,7 +736,7 @@ function findResumable(key) {
   return record || null;
 }
 
-async function openSession(binary, record, freshSystem) {
+async function openSession(binary, record, freshSystem, trace, model) {
   const directory = await sharedWorkspace();
   let client;
   let stage = "initialize";
@@ -672,8 +744,12 @@ async function openSession(binary, record, freshSystem) {
   const timer = setTimeout(() => { timedOut = true; client?.close("timeout"); }, 60000);
   try {
     client = startAcp(binary, directory);
+    trace?.identify(client, null, model);
     const init = await client.call("initialize", { protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    const version = init?.agentInfo?.version;
+    client.version = typeof version === "string" && /^v?\d+(\.\d+){1,3}([-+][\w.-]{1,48})?$/.test(version) ? version : null;
+    trace?.identify(client, null, model);
     const capabilities = init?.agentCapabilities;
     if (!capabilities?._meta?.antigravity?.systemPrompt?.append) {
       throw Object.assign(Error("Antigravity CLI is too old for the router. Run agy update and try again."), { code: "AGY_OUTDATED" });
@@ -688,11 +764,15 @@ async function openSession(binary, record, freshSystem) {
     const resumed = Boolean(result) && (!result.sessionId || result.sessionId === record.sessionId);
     const system = resumed ? record.system : freshSystem(init?.agentInfo?.version);
     if (!resumed) {
+      if (record) trace?.event("rebuild", { reason: stage === "resume" ? "resume-failed" : "resume-unsupported",
+        previousSessionHash: sessionHash(record.sessionId) });
       stage = "new";
       result = await client.call("session/new", { cwd: directory, mcpServers: [], ...meta(system) });
     }
     const sessionId = result.sessionId || (resumed ? record.sessionId : null);
     if (!sessionId) throw Error("Antigravity CLI did not create a session");
+    trace?.identify(client, sessionId, model);
+    trace?.event(resumed ? "resume" : "new", { pid: client.pid, sessionHash: sessionHash(sessionId) });
     return { client, sessionId, resumed,
       imageInput: capabilities.promptCapabilities?.image === true,
       models: new Set((result.models?.availableModels || []).map(model => model.modelId)),
@@ -727,11 +807,11 @@ export function suspendAntigravitySessions() {
   for (const [key, session] of sessions) if (!session.busy) closeSession(key, session, { keepResumable: true });
 }
 
-export function fetchAntigravityChat(request, route, binary, effort, signal, sessionKey = null, onTextDelta = () => {}, connection = sessionKey) {
-  return antigravityTurn(request, route, binary, effort, signal, { sessionKey, onTextDelta, connection });
+export function fetchAntigravityChat(request, route, binary, effort, signal, sessionKey = null, onTextDelta = () => {}, connection = sessionKey, trace = null) {
+  return antigravityTurn(request, route, binary, effort, signal, { sessionKey, onTextDelta, connection, trace });
 }
 
-async function antigravityTurn(request, route, binary, effort, signal, { sessionKey, onTextDelta, connection, recoveryPlan = null }) {
+async function antigravityTurn(request, route, binary, effort, signal, { sessionKey, onTextDelta, connection, trace, recoveryPlan = null }) {
   const model = (effort && route.effortModels?.[effort]) || route.defaultCliModel;
   if (!binary || !model) throw Error("Antigravity CLI model configuration is incomplete");
   const key = JSON.stringify([sessionKey || randomUUID(), binary]);
@@ -741,7 +821,9 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
   let session = sessions.get(key);
   if (session?.busy) return Response.json({ error: { message: "Antigravity conversation already has an active request." } }, { status: 409 });
   if (session && (session.closed || !continues(session, incoming, connection))) {
-    logSession("rebuild", session.closed ? { reason: "closed" } : divergence(session.history, incoming));
+    const detail = session.closed ? { reason: "closed" } : divergence(session.history, incoming);
+    trace?.event("rebuild", { reason: detail.reason, previousSessionHash: sessionHash(session.sessionId) });
+    logSession("rebuild", detail);
     closeSession(key, session); session = null;
   }
   const replay = version => {
@@ -761,7 +843,7 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
       session = await openSession(binary, resume, version => {
         fresh = recoveryPlan ?? replay(version);
         return fresh.system;
-      });
+      }, trace, model);
     }
     finally { initializing.delete(key); }
     sessions.set(key, session);
@@ -773,7 +855,11 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
       const record = findResumable(key);
       const resume = record && continues(record, incoming, connection) ? record : null;
       resumable.delete(key);
-      if (record && !resume) logSession("rebuild", { ...divergence(record.history, incoming), resumable: true });
+      if (record && !resume) {
+        const detail = divergence(record.history, incoming);
+        trace?.event("rebuild", { reason: detail.reason, previousSessionHash: sessionHash(record.sessionId) });
+        logSession("rebuild", { ...detail, resumable: true });
+      }
       plan = await open(resume);
       logSession(session.resumed ? "resume" : "new", { messages: incoming.length, keyed: Boolean(sessionKey),
         ...(plan ? { systemBytes: Buffer.byteLength(plan.system), shortenedToolOutputs: plan.shortened ?? 0 } : {}),
@@ -788,10 +874,12 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
         respondTo(attachImages(adaptMessages(request.messages.slice(session.history.length)), images));
       if (Buffer.byteLength(prompt) <= promptByteLimit) {
         plan = { prompt, images };
+        trace?.event("continue", { reconnected: session.connection !== connection });
         logSession("continue", { messages: incoming.length - session.history.length,
           reconnected: session.connection !== connection,
           settingsChanged: !isDeepStrictEqual(settingsShape(session.settings), settingsShape(settings)), standingAdditions: additions.length });
       } else {
+        trace?.event("rebuild", { reason: "oversize", previousSessionHash: sessionHash(session.sessionId) });
         logSession("rebuild", { reason: "oversize", bytes: Buffer.byteLength(prompt) });
         closeSession(key, session); session = null; plan = await open(null);
       }
@@ -800,6 +888,8 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
     if (session) closeSession(key, session);
     return Response.json({ error: { message: error.code === "AGY_OUTDATED" ? error.message : "Antigravity CLI initialization failed." } }, { status: 502 });
   }
+  trace?.identify(session.client, session.sessionId, model);
+  if (plan.shortened) trace?.event("history-shortened", { shortenedToolOutputs: plan.shortened, omittedBytes: plan.omittedBytes });
   if (session.models.size && !session.models.has(model)) {
     closeSession(key, session);
     return Response.json({ error: { message: "Antigravity CLI no longer offers " + model + ". Refresh the model list in the manager." } }, { status: 422 });
@@ -841,8 +931,9 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
       signal?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) onAbort();
       client.onViolation = method => { violation ||= method; abort("local_tool"); };
-      client.onUpdate = update => {
+      client.onUpdate = (update, params) => {
         if (abortReason) return;
+        trace?.update(update, params);
         if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") {
           violation ||= "tool"; abort("local_tool"); return;
         }
@@ -872,7 +963,7 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
         }
         stage = "prompt";
         idleTimeout.refresh();
-        let result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: blocks });
+        let result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: blocks }, trace);
         let usage = result?.usage || null;
         for (;;) {
           stage = "stop_reason";
@@ -886,13 +977,14 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
             const kind = antigravityFailureKind(error, { stage });
             if (formatRetries >= maxFormatRetries || !correctableKinds.has(kind) || abortReason || session.closed) throw error;
             formatRetries += 1;
+            trace?.event("format-retry", { reason: kind });
             logSession("format-retry", { kind, responseShape: responseShape(raw), responseChars: raw.length,
               emittedChars: sent.length, reasoningChunks });
             const correction = formatCorrection(kind, error, raw, request);
             raw = "";
             stage = "prompt";
             idleTimeout.refresh();
-            result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: correction }] });
+            result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: correction }] }, trace);
             usage = addUsage(usage, result?.usage);
           }
         }
@@ -929,12 +1021,14 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
         if (kind === "context_length_exceeded" && !recoveryPlan && !abortReason && !formatRetries && !sent && !reasoningChunks) {
           const shorter = shorterHistoryReplay(request);
           if (shorter && (shorter.system !== plan.system || shorter.prompt !== plan.prompt)) {
+            trace?.event("context-retry", { reason: kind });
+            trace?.event("rebuild", { reason: "context-retry", previousSessionHash: sessionHash(session.sessionId) });
             logSession("context-retry", { shortenedToolOutputs: shorter.shortened, omittedBytes: shorter.omittedBytes,
               systemBytes: Buffer.byteLength(shorter.system) });
             recoveryAbort = new AbortController();
             try {
               const retry = await antigravityTurn(request, route, binary, effort, recoveryAbort.signal,
-                { sessionKey, onTextDelta, connection, recoveryPlan: shorter });
+                { sessionKey, onTextDelta, connection, trace, recoveryPlan: shorter });
               if (retry.ok) {
                 for await (const chunk of retry.body) controller.enqueue(chunk);
                 controller.close();

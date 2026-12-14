@@ -1671,6 +1671,9 @@ export function usageRecord(context, event, now = Date.now()) {
   const hasText = firstTextMs !== null || (Array.isArray(finalOutput) && finalOutput.some(hasOutputText));
   const measurable = !context.bufferedOutput && hasText && status !== "failed" && windowTokens >= 2 &&
     (context.outputChunks || 0) >= 2 && generationMs >= usageMinGenerationMs;
+  if (context.acpTrace && Array.isArray(finalOutput) && finalOutput.some(isCompactionItem)) {
+    context.acpTrace.event("compaction-completed");
+  }
   return {
     at: new Date(now).toISOString(),
     model: context.model,
@@ -1687,6 +1690,8 @@ export function usageRecord(context, event, now = Date.now()) {
     output,
     reasoning,
     hasUsage: Boolean(usage),
+    // ACP metadata stays local. The chat bridge normalizes missing cache counts to zero on the wire.
+    ...(context.acpTrace ? context.acpTrace.snapshot() : {}),
     ...(status === "failed" && event.response?.error?.code ? { error: String(event.response.error.code).slice(0, 80) } : {}),
   };
 }
@@ -5088,6 +5093,14 @@ export async function fetchModelUpstream(
     transport: meta.transport || "http", backgroundKind: meta.backgroundKind ?? null, startedAt,
     combo: comboRole,
   });
+  if (route?.transport === "antigravity-cli" && settings.usageLog !== false) {
+    const { createAcpTrace } = await import("./antigravity-cli.mjs");
+    const usage = meta.history.usage;
+    if (usage.thread) usage.thread = historyDigest(["thread", usage.thread]).slice(0, 24);
+    const trace = usage.acpTrace = createAcpTrace();
+    if (/\/responses\/compact\/?$/.test(incomingUrl.pathname)) trace.event("compact-request");
+    if (Array.isArray(effectiveBody.input) && effectiveBody.input.some(isCompactionItem)) trace.event("compaction-replay");
+  }
   // 歷史照原樣保存，只精簡這次送出的內容；結果只取決於輸入，換模型之後每一輪都一樣，不影響快取。
   if (isCustom) {
     const pruned = pruneSwitchedToolDefinitions(effectiveBody);
@@ -5268,16 +5281,19 @@ export async function fetchModelUpstream(
         const { fetchAntigravityChat } = await import("./antigravity-cli.mjs");
         const agySessionKey = antigravitySessionKey(requestHeaders, chatRoute, historyKey, meta.backgroundKind, comboRole);
         let textDeltas = 0;
-        meta.history.usage.bufferedOutput = true;
+        const usage = meta.history.usage;
+        usage.bufferedOutput = true;
+        if (compaction) usage.acpTrace?.event("compaction-trigger");
         const translated = await fetchAntigravityChat(chatRequest, chatRoute, settings.antigravityCli?.binary,
           translatedInput.reasoning?.effort, signal, agySessionKey, () => {
             textDeltas += 1;
-            if (textDeltas > 1) meta.history.usage.bufferedOutput = false;
-          }, meta.connectionNamespace ?? null);
+            if (textDeltas > 1) usage.bufferedOutput = false;
+          }, meta.connectionNamespace ?? null, usage.acpTrace);
         stats.lastCustomStatus = translated.status;
         stats.lastProvider = chatRoute.transport;
         if (translated.status >= 400) {
           const error = (await translated.clone().json()).error;
+          recordUsageEvent(usage, { type: "response.failed", response: { error: { code: "antigravity_cli_error" } } });
           recordRouterError(new RouterRequestError(translated.status, "antigravity_cli_error", error.message, "upstream"),
             { transport: meta.transport, route: "custom", model: body.model });
         }

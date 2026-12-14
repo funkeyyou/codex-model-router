@@ -30,7 +30,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.14";
+const INSTALLER_VERSION = "1.49.15";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10067,6 +10067,13 @@ function recordedOutputTps(record) {
   return windowMs >= usageMinGenerationMs && tokens >= 2 ? (tokens - 1) * 1000 / windowMs : null;
 }
 
+// 未回報快取的輸入仍計入用量，計算命中率時才從分母扣掉。
+function trackUnknownCache(target, record) {
+  if (record.cached === null && record.input > 0) {
+    target.unknownCacheInput = (target.unknownCacheInput || 0) + Number(record.input);
+  }
+}
+
 // 使用記錄頁的趨勢小圖：把時間範圍切成固定數量的區段，各自累計請求、失敗、快取與耗時。
 export function usageSeries(records, since, until, count = 24) {
   const span = Math.max(1, until - since) / count;
@@ -10076,6 +10083,7 @@ export function usageSeries(records, since, until, count = 24) {
     if (!Number.isFinite(at) || at < since || at > until) continue;
     const bucket = buckets[Math.min(count - 1, Math.floor((at - since) / span))];
     bucket.requests += 1;
+    trackUnknownCache(bucket, record);
     if (record.status === "failed") bucket.failed += 1;
     for (const field of ["input", "cached", "output"]) bucket[field] += Number(record[field]) || 0;
     if (Number.isFinite(record.durationMs) && record.durationMs >= 0) {
@@ -10099,6 +10107,7 @@ export function summarizeUsage(records) {
       durationSamples: 0, firstOutputMs: 0, firstOutputSamples: 0, outputTps: [] };
     for (const target of [entry, total]) {
       target.requests += 1;
+      trackUnknownCache(target, record);
       for (const field of ["input", "cached", "cacheWrite", "output", "reasoning"]) target[field] += Number(record[field]) || 0;
       if (record.status === "failed") target.failed += 1;
     }
@@ -10120,7 +10129,10 @@ export function summarizeUsage(records) {
     if (record.background) entry.background += 1;
     byModel.set(key, entry);
   }
-  const rate = (item) => (item.input > 0 ? item.cached / item.input : null);
+  const rate = (item) => {
+    const knownInput = item.input - (item.unknownCacheInput || 0);
+    return knownInput > 0 ? item.cached / knownInput : null;
+  };
   return {
     total: { ...total, cacheHitRate: rate(total), avgDurationMs: usageAverage(total.durationMs, totalDurationSamples),
       avgFirstOutputMs: usageAverage(totalFirstOutputMs, totalFirstOutputSamples) },

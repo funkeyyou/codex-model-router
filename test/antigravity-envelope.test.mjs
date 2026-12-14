@@ -282,7 +282,8 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   if (typeof raw !== "string") return send({id, error: {code: -32603, message: "unknown fixture input"}});
   update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "checking fixture"}});
   chunk(raw.slice(0, 15));
-  setTimeout(() => { chunk(raw.slice(15)); result({stopReason: "end_turn", usage: {outputTokens: 5}}); }, 10);
+  const usage = key === "escape" ? {inputTokens: 12, outputTokens: 5, ...(fixing ? {} : {cachedReadTokens: 9})} : {outputTokens: 5};
+  setTimeout(() => { chunk(raw.slice(15)); result({stopReason: "end_turn", usage}); }, 10);
 });
 `);
   const slug = "custom/agy-fixture";
@@ -315,6 +316,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const endpoint = `http://127.0.0.1:${server.address().port}/v1/responses`;
+  const lastRecord = async () => JSON.parse((await readFile(join(dir, "usage.jsonl"), "utf8")).trim().split("\n").at(-1));
   const tools = [{ type: "function", name: "lookup", parameters: { type: "object", properties: { pattern: { type: "string" } } } }];
   let counter = 0;
   async function ask(fixture, extra = {}) {
@@ -357,6 +359,13 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   assert.equal(functionCalls(escaped).length, 1);
   assert.deepEqual(JSON.parse(functionCalls(escaped)[0].arguments), { pattern: windowsPath });
   assert.equal(escaped.at(-1).response.usage.output_tokens, 10, "both attempts are counted");
+  const correction = await lastRecord();
+  assert.equal(correction.cached, null);
+  assert.equal(correction.input, 33);
+  assert.deepEqual(correction.acp.attempts.map(a => a.cached), [9, null]);
+  assert.deepEqual(correction.acp.events.map(e => e.type), ["new", "format-retry"]);
+  assert.deepEqual(correction.acp.attempts.map(a => a.rpcId), [4, 5]);
+  assert.equal(correction.acp.attempts[0].pid, correction.acp.attempts[1].pid);
   // A progress sentence without the envelope gets its calls on the resend.
   const prose = await ask("FIXTURE_REPLY_prose");
   assert.equal(prose.at(-1).type, "response.completed");
@@ -499,6 +508,13 @@ plugins = false
     const { bridge } = await loadPayloads();
     assert.deepEqual(checkpoint.response.output.map(item => item.type), ["compaction"]);
     assert.equal(bridge.decodeCompaction(checkpoint.response.output[0].encrypted_content), "Recovered fixture");
+    const { acp } = await lastRecord();
+    assert.deepEqual(acp.events.map(e => e.type), ["compaction-trigger", "new", "context-retry", "rebuild",
+      "new", "history-shortened", "compaction-completed"]);
+    assert.equal(acp.attempts.length, 2);
+    assert.notEqual(acp.attempts[0].pid, acp.attempts[1].pid);
+    assert.equal(acp.attempts[1].pid, acp.pid);
+    assert.doesNotMatch(JSON.stringify(acp), /LONG_CONTEXT|Recovered fixture|CURRENT_TOOL_RESULT/);
 
     const retryFrom = stderr.length;
     const rejected = (await ask([...original, output("call_open", "FIXTURE_LONG_REPLAY FIXTURE_REPEAT_BUDGET CURRENT_TOOL_RESULT")])).at(-1);
