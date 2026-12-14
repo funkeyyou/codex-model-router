@@ -8,6 +8,7 @@
 
 - [模型選單顯示舊名稱或已刪除的模型](#模型選單顯示舊名稱或已刪除的模型)
 - [Claude 回合突然沒有回覆](#claude-回合突然沒有回覆)
+- [排程啟動後沒有回覆](#排程啟動後沒有回覆)
 - [某條對話一直失敗，但新開的對話正常](#某條對話一直失敗但新開的對話正常)
 - [Claude 對話出現 each tool_use must have a single result](#claude-對話出現-each-tool_use-must-have-a-single-result)
 - [管理頁出現 404 custom_model_not_configured](#管理頁出現-404-custom_model_not_configured)
@@ -54,6 +55,11 @@ ANSI 代碼頁讀檔（跟主控台的 `chcp 65001` 無關），中文會整片�
 ```powershell
 Get-Content "$env:USERPROFILE\.codex\model-router\router.err.log" -Tail 50 -Encoding UTF8
 ```
+
+## 排程啟動後沒有回覆
+
+- **對話顯示缺少 `call_id`**。從 1.49.14 起，路由器會辨識桌面版透過 `agent.automation_run` 傳入的排程內容。更新後可回原對話重送。若仍失敗，請保留診斷 ID。
+- **只有空白對話，隨即封存**。若 Codex 桌面版日誌出現 `Scheduled run failed` 和 `Git is unavailable`，排程在送出模型請求前就已停止。請在 Codex 終端機執行 `git --version`。若 macOS 顯示 Xcode 授權提示，可開啟 Xcode 完成設定，或讓 Codex 使用已安裝且能正常執行的 Git。確認能顯示版本後，再執行一次排程。
 
 ## 某條對話一直失敗，但新開的對話正常
 

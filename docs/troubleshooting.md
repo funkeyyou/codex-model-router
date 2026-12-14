@@ -8,6 +8,7 @@
 
 - [模型菜单显示旧名称或已删除的模型](#模型菜单显示旧名称或已删除的模型)
 - [Claude 回合突然没有回复](#claude-回合突然没有回复)
+- [定时任务启动后没有回复](#定时任务启动后没有回复)
 - [某条对话一直失败，但新开的对话正常](#某条对话一直失败但新开的对话正常)
 - [Claude 对话出现 each tool_use must have a single result](#claude-对话出现-each-tool_use-must-have-a-single-result)
 - [管理页出现 404 custom_model_not_configured](#管理页出现-404-custom_model_not_configured)
@@ -54,6 +55,11 @@ ANSI 代码页读档（跟主控台的 `chcp 65001` 无关），中文会整片�
 ```powershell
 Get-Content "$env:USERPROFILE\.codex\model-router\router.err.log" -Tail 50 -Encoding UTF8
 ```
+
+## 定时任务启动后没有回复
+
+- **对话显示缺少 `call_id`**。从 1.49.14 起，路由器会识别桌面版通过 `agent.automation_run` 传入的定时任务内容。更新后可回原对话重发。如果仍然失败，请保留诊断 ID。
+- **只有空白对话，随即归档**。如果 Codex 桌面版日志出现 `Scheduled run failed` 和 `Git is unavailable`，任务在发送模型请求前就已停止。请在 Codex 终端执行 `git --version`。如果 macOS 显示 Xcode 许可提示，可打开 Xcode 完成设置，或让 Codex 使用已安装且能正常运行的 Git。确认能显示版本后，再运行一次定时任务。
 
 ## 某条对话一直失败，但新开的对话正常
 

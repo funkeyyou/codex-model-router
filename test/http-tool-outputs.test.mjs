@@ -17,6 +17,8 @@ const selectedPage = (extra = {}) => output({ id: "fco_selected", name: "codex_a
   namespace: "agent", output: 'Companion Page snapshot part 1 of 1:\n{"page_id":null,"document_view":null}', ...extra });
 const automation = (extra = {}) => output({ name: "automation_update", namespace: "codex_app",
   output: "Automation: Daily review\nAutomation ID: fixture", ...extra });
+const automationRun = (extra = {}) => output({ id: "fco_run", name: "automation_run", namespace: "agent",
+  output: "Automation: Weekly review\nAutomation ID: weekly-review\nLast run: never\n\nReview recent changes.", ...extra });
 const heartbeat = "<heartbeat>\n  <automation_id>fixture</automation_id>\n  <instructions>Review the results</instructions>\n</heartbeat>\n";
 
 test("Codex Page snapshots become context messages, including incremental continuation and pending tools", () => {
@@ -73,7 +75,7 @@ test("known standalone outputs accept missing, null and blank call IDs and struc
   const browser = output({ name: "browser_tabs", namespace: "agent",
     output: '<in-app-browser-context source="ambient-ui-state">Fixture</in-app-browser-context>' });
   const delegated = delegation();
-  const items = [openPage(), selectedPage(), browser, delegated, automation(), automation({ output: heartbeat })];
+  const items = [openPage(), selectedPage(), browser, delegated, automation(), automation({ output: heartbeat }), automationRun()];
   for (const callId of [undefined, null, "", " \t"]) {
     for (const item of items) {
       const text = item === delegated ? item.output : `[${item.name}]\n${item.output}`;
@@ -88,6 +90,22 @@ test("known standalone outputs accept missing, null and blank call IDs and struc
       }
     }
   }
+});
+
+test("agent automation runs only become context for an identifiable standalone schedule", () => {
+  for (const change of [{ namespace: "codex_app" }, { name: "automation_update" }, { name: "automation_run_extra" },
+    { output: "ordinary tool result" }, { output: "Automation: Weekly review\nAutomation ID: \nReview changes." },
+    { output: "Automation: Weekly review" }, { call_id: 123 }, { type: "custom_tool_call_output" }]) {
+    assert.throws(() => router.normalizeHttpToolOutputs({ input: [automationRun(change)] }),
+      { code: "tool_output_call_id_missing" });
+  }
+  const run = automationRun();
+  for (const body of [{ input: [call, run] }, { previous_response_id: "resp_1", input: [run] }]) {
+    assert.throws(() => router.normalizeHttpToolOutputs(body), { code: "tool_output_call_id_missing" });
+  }
+  const paired = { input: [call, automationRun({ call_id: call.call_id })] };
+  assert.strictEqual(router.normalizeHttpToolOutputs(paired), paired);
+  assert.equal(router.normalizeHttpToolOutputs({ input: [call, automationRun({ id: call.id })] }).input[1].call_id, call.call_id);
 });
 
 test("automation bootstrap rejects look-alikes and does not consume active tools", () => {
@@ -223,7 +241,7 @@ for (const model of ["official-test", route.pickerSlug]) {
     };
     await turn({ model, input: [{ role: "user", content: "lookup" }] });
     const next = { model, previous_response_id: "resp_1", input: [
-      output({ id: call.id }), delegation(), openPage({ call_id: "" }), selectedPage(), automation(),
+      output({ id: call.id }), delegation(), openPage({ call_id: "" }), selectedPage(), automation(), automationRun(),
     ] };
     await turn(next);
     await turn(next);
@@ -239,13 +257,15 @@ for (const model of ["official-test", route.pickerSlug]) {
     assert.match(sent[1].input[4].content[0].text, /^\[codex_apps_open_page\]\n/);
     assert.match(sent[1].input[5].content[0].text, /^\[codex_apps_selected_page_part_1_of_1\]\n/);
     assert.equal(sent[1].input[6].content[0].text, `[automation_update]\n${automation().output}`);
+    assert.equal(sent[1].input[7].content[0].text, `[automation_run]\n${automationRun().output}`);
     const response = await originalFetch(`http://127.0.0.1:${port}/v1/responses/compact`, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ model, input: [delegation("summary")] }),
+      body: JSON.stringify({ model, input: [delegation("summary"), automationRun()] }),
     });
     assert.equal(response.status, 200);
     await response.text();
     assert.equal(sent.at(-1).input[0].type, "message");
+    assert.equal(sent.at(-1).input[1].content[0].text, `[automation_run]\n${automationRun().output}`);
     const count = sent.length;
     const rejected = await originalFetch(`http://127.0.0.1:${port}/v1/responses`, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },

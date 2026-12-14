@@ -1023,6 +1023,10 @@ function isDelegationBootstrap(item, text) {
 }
 
 function isAutomationBootstrap(item, text) {
+  // 桌面版執行排程時以 agent.automation_run 注入任務，沒有對應的工具呼叫。
+  if (item.namespace === "agent" && item.name === "automation_run") {
+    return /^Automation:[^\S\r\n]*\S[^\r\n]*\r?\nAutomation ID:[^\S\r\n]*\S/.test(text);
+  }
   if (item.namespace !== "codex_app" || item.name !== "automation_update") return false;
   return /^Automation:[^\S\r\n]*\S/.test(text) ||
     /^<heartbeat>\s*<automation_id>[^<>\s]+<\/automation_id>\s*<instructions>[\s\S]+<\/instructions>\s*<\/heartbeat>$/.test(text);
@@ -1055,7 +1059,7 @@ function diagnosticToolLabel(value) {
   if (typeof value !== "string" || !value.length) return null;
   if (HOST_CONTEXT_SNAPSHOT_NAME.test(value) ||
       ["agent", "functions", "codex_app", "codex_tui", "browser_tabs", "create_thread",
-        "send_message_to_thread", "automation_update", "exec_command", "apply_patch", "write_stdin"].includes(value)) return value;
+        "send_message_to_thread", "automation_update", "automation_run", "exec_command", "apply_patch", "write_stdin"].includes(value)) return value;
   return "hash:" + createHash("sha256").update(value).digest("hex").slice(0, 16);
 }
 
