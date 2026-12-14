@@ -5,7 +5,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { readFileSync, existsSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { loadPayloads, loadRouterInDir } from "./helpers/payloads.mjs";
 
 const { installer } = await loadPayloads();
@@ -106,28 +106,30 @@ test("經過路由器的一輪會寫進 usage.jsonl，不含提示詞內容", as
   const result = { id: "resp_1", object: "response", status: "completed", output: [], model: "gpt-6.1-sol",
     usage: { input_tokens: 500, input_tokens_details: { cached_tokens: 400 }, output_tokens: 30, output_tokens_details: { reasoning_tokens: 5 } } };
   const delta = (type, text) => `data: ${JSON.stringify({ type, delta: text })}\n\n`;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   let toolOnly = false;
   t.mock.method(globalThis, "fetch", async (url) => {
     if (String(url).endsWith("/models")) return new Response("missing client_version", { status: 400 });
+    const chunks = [[10, delta("response.reasoning_summary_text.delta", "private reasoning")]];
+    if (toolOnly) {
+      chunks.push([20, `data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "custom_tool_call", input: "" } })}\n\n`]);
+      chunks.push([0, delta("response.custom_tool_call_input.delta", "private tool input")]);
+    } else {
+      chunks.push([20, delta("response.output_text.delta", "private output")]);
+      chunks.push([520, delta("response.output_text.delta", " continued")]);
+    }
+    chunks.push([20, `data: ${JSON.stringify({ type: "response.completed", response: result })}\n\n`]);
+    // 按需送出每段 SSE，讓路由器先處理上一段再推進測試時鐘，避免 CI 排程延遲讓兩段同時被讀取。
     return new Response(new ReadableStream({
-      async start(controller) {
-        const send = (text) => controller.enqueue(Buffer.from(text));
-        send(delta("response.reasoning_summary_text.delta", "private reasoning"));
-        await delay(20);
-        if (toolOnly) {
-          send(`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "custom_tool_call", input: "" } })}\n\n`);
-          send(delta("response.custom_tool_call_input.delta", "private tool input"));
-        } else {
-          send(delta("response.output_text.delta", "private output"));
-          // 視窗要超過 0.5 秒才算得出 TPS；更短的多半是整段一次送達。
-          await delay(520);
-          send(delta("response.output_text.delta", " continued"));
-        }
-        await delay(20);
-        send(`data: ${JSON.stringify({ type: "response.completed", response: result })}\n\n`);
-        controller.close();
+      async pull(controller) {
+        await setImmediate();
+        const [elapsed, text] = chunks.shift();
+        now += elapsed;
+        controller.enqueue(Buffer.from(text));
+        if (!chunks.length) controller.close();
       },
-    }), { headers: { "content-type": "text/event-stream" } });
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
   });
   const path = join(dir, "usage.jsonl");
   const yesterday = new Date(Date.now() - 86400000);
@@ -156,11 +158,11 @@ test("經過路由器的一輪會寫進 usage.jsonl，不含提示詞內容", as
   assert.equal(record.cached, 400);
   assert.equal(record.output, 30);
   assert.equal(record.thread, "usage-test");
-  assert.ok(record.firstTextMs >= 15);
+  assert.equal(record.firstTextMs, 30);
   // 串流的思考就是第一段輸出；TPS 從那裡算到最後一段串流輸出，推理 tokens 也在視窗內。
-  assert.ok(record.firstTextMs - record.firstOutputMs >= 15);
-  assert.ok(record.generationMs >= 530);
-  assert.ok(record.generationMs <= record.durationMs - record.firstOutputMs);
+  assert.equal(record.firstOutputMs, 10);
+  assert.equal(record.generationMs, 540);
+  assert.equal(record.durationMs, 570);
   assert.equal(record.outputTps, 29000 / record.generationMs);
 
   toolOnly = true;
@@ -171,7 +173,9 @@ test("經過路由器的一輪會寫進 usage.jsonl，不含提示詞內容", as
   assert.ok(!updated.includes("private tool input"));
   const toolRecord = JSON.parse(updated.trim().split("\n").at(-1));
   assert.equal(toolRecord.firstTextMs, null);
-  assert.ok(toolRecord.durationMs - toolRecord.firstOutputMs >= 30, "streamed thinking starts the output clock");
+  assert.equal(toolRecord.firstOutputMs, 10, "streamed thinking starts the output clock");
+  assert.equal(toolRecord.generationMs, 20);
+  assert.equal(toolRecord.durationMs, 50);
   assert.equal(toolRecord.output, 30);
   assert.equal(toolRecord.outputTps, null);
 });
