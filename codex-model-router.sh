@@ -108,7 +108,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.15";
+const INSTALLER_VERSION = "1.49.16";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -9981,8 +9981,7 @@ async function managerSetBackgroundModel({ kind, model } = {}) {
 // --- 網頁搜尋模型 ----------------------------------------------------------------
 //
 // Codex 的網頁搜尋把目前聊天的模型 slug 一起送給官方後端；聊天選了 custom/ 模型時官方不認得，
-// 路由器會把它換成官方模型。settings.searchModel 指定要換成哪一個；未設定時依模型目錄挑
-// 非 custom/、非 codex-auto-review、priority 最小的官方模型（與路由器的挑法一致）。
+// 路由器優先使用 settings.searchModel。自動模式選最新版 Sol，沒有 Sol 時沿用官方目錄順序。
 // 路由器每次搜尋都重讀 settings.json，不必重新啟動。
 const SEARCH_MODEL_EXCLUDED = new Set(["codex-auto-review"]);
 
@@ -9995,11 +9994,18 @@ function searchModelOptions(catalogModels) {
     .map((model) => ({ slug: model.slug, displayName: terminalSafeText(model.display_name || model.slug, 80) || model.slug }));
 }
 
-function searchModelState(settings, catalogModels) {
+// 安裝器和路由器是獨立的單檔模組。兩邊都從已按 priority 排序的官方模型中挑最新版 Sol。
+function automaticSearchModel(options) {
+  const sol = options.filter(({ slug }) => /^gpt-\d+(?:\.\d+)*-sol$/.test(slug));
+  sol.sort((a, b) => b.slug.localeCompare(a.slug, "en", { numeric: true }));
+  return (sol[0] ?? options[0])?.slug ?? null;
+}
+
+export function searchModelState(settings, catalogModels) {
   const options = searchModelOptions(catalogModels);
-  const configured = typeof settings.searchModel === "string" && settings.searchModel.trim() &&
-    !settings.searchModel.startsWith("custom/") ? settings.searchModel.trim() : null;
-  return { configured, auto: options[0]?.slug || null, options };
+  const preferred = typeof settings.searchModel === "string" ? settings.searchModel.trim() : "";
+  const configured = preferred && !preferred.startsWith("custom/") ? preferred : null;
+  return { configured, auto: automaticSearchModel(options), options };
 }
 
 async function managerSetSearchModel({ model } = {}) {
@@ -15408,8 +15414,14 @@ export function isSearchPath(pathname) {
   return /\/alpha\/search\/?$/.test(String(pathname || ""));
 }
 
-// 指定的 searchModel 優先；沒指定（或誤填 custom/）時，從模型目錄挑非 custom/、非
-// codex-auto-review 的模型，依 priority 由小到大取第一個。都沒有就回傳 null。
+// 安裝器和路由器是獨立的單檔模組。兩邊都從已按 priority 排序的官方模型中挑最新版 Sol。
+function automaticSearchModel(options) {
+  const sol = options.filter(({ slug }) => /^gpt-\d+(?:\.\d+)*-sol$/.test(slug));
+  sol.sort((a, b) => b.slug.localeCompare(a.slug, "en", { numeric: true }));
+  return (sol[0] ?? options[0])?.slug ?? null;
+}
+
+// 手動指定的官方模型優先。沒有 Sol 時沿用官方目錄的 priority 順序。
 export function officialSearchModel(catalog, preferred = null) {
   const chosen = typeof preferred === "string" ? preferred.trim() : "";
   if (chosen && !chosen.startsWith("custom/")) return chosen;
@@ -15418,7 +15430,7 @@ export function officialSearchModel(catalog, preferred = null) {
   const candidates = models.filter((model) => typeof model?.slug === "string" && model.slug &&
     !model.slug.startsWith("custom/") && !SEARCH_MODEL_EXCLUDED.has(model.slug));
   candidates.sort((a, b) => rank(a) - rank(b));
-  return candidates[0]?.slug ?? null;
+  return automaticSearchModel(candidates);
 }
 
 // body 是解壓後的明文。只有 JSON 物件且 model 以 custom/ 開頭、又挑得到官方模型時才改寫；
@@ -26463,7 +26475,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "自動": "Auto",
 "自動（{model}）": "Auto ({model})",
 "原本選的官方模型已不在模型清單，仍會照設定送出。": "The selected official model is no longer in the model list; searches still use it as configured.",
-"Codex 的網頁搜尋會把目前聊天的模型一起送給官方後端；聊天選了自訂模型時官方不認得，搜尋會失敗。路由器會改用這裡選的官方模型，自動則挑模型清單中排序最前面的官方模型。": "Codex's web search sends the current chat's model to the official backend, which rejects custom models and fails the search. The router swaps in the official model chosen here; Auto picks the first official model in the model list.",
+"聊天使用自訂模型時，網頁搜尋會改用這裡選的官方模型。「自動」優先選用清單中最新版的 Sol。沒有 Sol 時，使用排序最前面的官方模型。": "When a chat uses a custom model, web search uses the official model selected here. Auto picks the latest Sol in the catalog. If no Sol is available, it uses the first official model in the list.",
 "設定網頁搜尋模型": "Set web search model",
 "API Key 模式已開啟：官方模型暫停使用，第三方模型可以照常發送（已擋下 {count} 個官方模型請求）。": "API key mode is on: official models are paused, third-party models send as usual ({count} official-model requests blocked).",
 "移除全域上下文": "Remove global context",
@@ -28209,7 +28221,7 @@ function renderSearchModelField(search, options, officialName, blocked) {
         missing ? h("option", { value, selected: true, text: value }) : null,
         options.map((option) => h("option", { value: option.slug, selected: option.slug === value, text: option.displayName }))),
       missing ? h("span", { class: "hint warn", text: t("原本選的官方模型已不在模型清單，仍會照設定送出。") }) : null),
-    paragraph(t("Codex 的網頁搜尋會把目前聊天的模型一起送給官方後端；聊天選了自訂模型時官方不認得，搜尋會失敗。路由器會改用這裡選的官方模型，自動則挑模型清單中排序最前面的官方模型。"), "note"));
+    paragraph(t("聊天使用自訂模型時，網頁搜尋會改用這裡選的官方模型。「自動」優先選用清單中最新版的 Sol。沒有 Sol 時，使用排序最前面的官方模型。"), "note"));
 }
 
 function limitsCell(model) {

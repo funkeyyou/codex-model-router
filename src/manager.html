@@ -1125,7 +1125,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "自動": "Auto",
 "自動（{model}）": "Auto ({model})",
 "原本選的官方模型已不在模型清單，仍會照設定送出。": "The selected official model is no longer in the model list; searches still use it as configured.",
-"Codex 的網頁搜尋會把目前聊天的模型一起送給官方後端；聊天選了自訂模型時官方不認得，搜尋會失敗。路由器會改用這裡選的官方模型，自動則挑模型清單中排序最前面的官方模型。": "Codex's web search sends the current chat's model to the official backend, which rejects custom models and fails the search. The router swaps in the official model chosen here; Auto picks the first official model in the model list.",
+"聊天使用自訂模型時，網頁搜尋會改用這裡選的官方模型。「自動」優先選用清單中最新版的 Sol。沒有 Sol 時，使用排序最前面的官方模型。": "When a chat uses a custom model, web search uses the official model selected here. Auto picks the latest Sol in the catalog. If no Sol is available, it uses the first official model in the list.",
 "設定網頁搜尋模型": "Set web search model",
 "API Key 模式已開啟：官方模型暫停使用，第三方模型可以照常發送（已擋下 {count} 個官方模型請求）。": "API key mode is on: official models are paused, third-party models send as usual ({count} official-model requests blocked).",
 "移除全域上下文": "Remove global context",
@@ -2871,7 +2871,7 @@ function renderSearchModelField(search, options, officialName, blocked) {
         missing ? h("option", { value, selected: true, text: value }) : null,
         options.map((option) => h("option", { value: option.slug, selected: option.slug === value, text: option.displayName }))),
       missing ? h("span", { class: "hint warn", text: t("原本選的官方模型已不在模型清單，仍會照設定送出。") }) : null),
-    paragraph(t("Codex 的網頁搜尋會把目前聊天的模型一起送給官方後端；聊天選了自訂模型時官方不認得，搜尋會失敗。路由器會改用這裡選的官方模型，自動則挑模型清單中排序最前面的官方模型。"), "note"));
+    paragraph(t("聊天使用自訂模型時，網頁搜尋會改用這裡選的官方模型。「自動」優先選用清單中最新版的 Sol。沒有 Sol 時，使用排序最前面的官方模型。"), "note"));
 }
 
 function limitsCell(model) {

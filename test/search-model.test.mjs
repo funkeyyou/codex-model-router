@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { loadPayloads, loadRouterInDir } from "./helpers/payloads.mjs";
 
-const { router } = await loadPayloads();
+const { router, installer } = await loadPayloads();
 const { rewriteSearchModel, officialSearchModel, isSearchPath } = router;
 
 const catalog = { models: [
@@ -56,7 +56,24 @@ test("沒有可用官方模型時保持原樣", () => {
   assert.equal(officialSearchModel({ models: "broken" }), null);
 });
 
-test("挑選官方模型：searchModel 優先，否則依 priority 取非 custom/、非 codex-auto-review 的第一個", () => {
+test("管理頁和路由器自動選用版本最高的官方 Sol，保留手動設定與清單順序", () => {
+  const models = [...catalog.models, { slug: "gpt-6.3-astra", priority: 0 },
+    { slug: "gpt-6.2-sol", priority: 1 }, { slug: "gpt-6-sol", priority: 2 },
+    { slug: "custom/gpt-9-sol" }, { slug: "gpt-8-sol-preview" }, { slug: "gpt-7-solar" }];
+  for (const expected of ["gpt-6.2-sol", "gpt-6.10-sol", "gpt-7-sol"]) {
+    if (expected !== "gpt-6.2-sol") models.push({ slug: expected, priority: 100 });
+    for (const searchModel of [undefined, "  custom/gpt-9-sol ", "gpt-6.3-astra"]) {
+      const state = installer.searchModelState({ searchModel }, models);
+      assert.equal(state.auto, expected);
+      assert.equal(state.options[0].slug, "gpt-6.3-astra");
+      assert.equal(state.configured, searchModel === "gpt-6.3-astra" ? searchModel : null);
+      assert.equal(officialSearchModel({ models }, searchModel), state.configured ?? state.auto);
+    }
+  }
+});
+
+test("沒有 Sol 時依 priority 取非 custom/、非 codex-auto-review 的第一個", () => {
+  assert.equal(installer.searchModelState({}, catalog.models).auto, "gpt-main");
   assert.equal(officialSearchModel(catalog), "gpt-main");
   assert.equal(officialSearchModel(catalog, "gpt-reserve"), "gpt-reserve");
   assert.equal(officialSearchModel(catalog, "  gpt-reserve  "), "gpt-reserve");
@@ -116,6 +133,14 @@ test("真實 HTTP：搜尋改寫 custom/ 模型（含 zstd 壓縮請求），not
   assert.equal(seen.at(-1).encoding, undefined, "轉送的是解壓後的明文");
   assert.equal(JSON.parse(seen.at(-1).body).model, "gpt-main");
 
+  // 模型目錄同步之後，下一次搜尋應自動選用新加入的 Sol。
+  writeFileSync(catalogPath, JSON.stringify({ models: [...catalog.models, { slug: "gpt-6.2-sol", priority: 9 }] }));
+  await post("/v1/alpha/search", search);
+  assert.equal(JSON.parse(seen.at(-1).body).model, "gpt-6.2-sol");
+  writeFileSync(catalogPath, JSON.stringify({ models: [...catalog.models, { slug: "gpt-6.2-sol" }, { slug: "gpt-6.10-sol" }] }));
+  await post("/v1/alpha/search", search);
+  assert.equal(JSON.parse(seen.at(-1).body).model, "gpt-6.10-sol");
+
   await post("/v1/alpha/search", JSON.stringify({ id: "s2", model: "gpt-6.2-sol" }));
   assert.equal(JSON.parse(seen.at(-1).body).model, "gpt-6.2-sol");
 
@@ -132,5 +157,5 @@ test("真實 HTTP：搜尋改寫 custom/ 模型（含 zstd 壓縮請求），not
   assert.equal(JSON.parse(seen.at(-1).body).model, "gpt-reserve");
 
   const health = await (await fetch(`${base}/healthz`)).json();
-  assert.equal(health.stats.searchModelRewrites, 3);
+  assert.equal(health.stats.searchModelRewrites, 5);
 });

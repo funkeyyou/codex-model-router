@@ -3446,8 +3446,14 @@ export function isSearchPath(pathname) {
   return /\/alpha\/search\/?$/.test(String(pathname || ""));
 }
 
-// 指定的 searchModel 優先；沒指定（或誤填 custom/）時，從模型目錄挑非 custom/、非
-// codex-auto-review 的模型，依 priority 由小到大取第一個。都沒有就回傳 null。
+// 安裝器和路由器是獨立的單檔模組。兩邊都從已按 priority 排序的官方模型中挑最新版 Sol。
+function automaticSearchModel(options) {
+  const sol = options.filter(({ slug }) => /^gpt-\d+(?:\.\d+)*-sol$/.test(slug));
+  sol.sort((a, b) => b.slug.localeCompare(a.slug, "en", { numeric: true }));
+  return (sol[0] ?? options[0])?.slug ?? null;
+}
+
+// 手動指定的官方模型優先。沒有 Sol 時沿用官方目錄的 priority 順序。
 export function officialSearchModel(catalog, preferred = null) {
   const chosen = typeof preferred === "string" ? preferred.trim() : "";
   if (chosen && !chosen.startsWith("custom/")) return chosen;
@@ -3456,7 +3462,7 @@ export function officialSearchModel(catalog, preferred = null) {
   const candidates = models.filter((model) => typeof model?.slug === "string" && model.slug &&
     !model.slug.startsWith("custom/") && !SEARCH_MODEL_EXCLUDED.has(model.slug));
   candidates.sort((a, b) => rank(a) - rank(b));
-  return candidates[0]?.slug ?? null;
+  return automaticSearchModel(candidates);
 }
 
 // body 是解壓後的明文。只有 JSON 物件且 model 以 custom/ 開頭、又挑得到官方模型時才改寫；
