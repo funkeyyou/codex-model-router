@@ -19,7 +19,8 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { connect as netConnect, createServer, isIP } from "node:net";
+import { request as httpRequest } from "node:http";
+import { createServer, isIP } from "node:net";
 import { homedir, release as osRelease, tmpdir } from "node:os";
 import { Writable } from "node:stream";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
@@ -30,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.16";
+const INSTALLER_VERSION = "1.49.17";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -8014,6 +8015,7 @@ function readLocalCodexMultiAgentV2Override() {
 // Codex 底層 reqwest 會跟隨系統代理：macOS 不讀「不使用代理的主機」，
 // Windows 不認 127.* 寫法，可能把發往 127.0.0.1 的請求送去遠端代理並回空 502。
 const LOOPBACK_PROBE_TTL_MS = 15_000;
+const LOOPBACK_PROBE_MAX_BYTES = 256 * 1024;
 let loopbackProbeCache = { port: null, checkedAt: 0, result: null };
 
 function parseProxyUrlCandidate(raw) {
@@ -8100,47 +8102,55 @@ export function detectSystemLoopbackProxy({ envMap = env, platform = process.pla
   return null;
 }
 
-function sendRawHttpProxyProbe(proxyHost, proxyPort, targetPort, timeoutMs = 2000) {
+function sendHttpProxyProbe(proxyHost, proxyPort, targetPort, timeoutMs = 2000) {
   return new Promise((resolvePromise) => {
+    // 直接連到指定代理，使用絕對網址，讓 Node 處理 chunked 與 Content-Length 分幀。
+    const target = `127.0.0.1:${targetPort}`;
+    const req = httpRequest({
+      host: proxyHost, port: proxyPort, agent: false,
+      method: "GET", path: `http://${target}/healthz`,
+      headers: { Host: target, Connection: "close" },
+    });
     let settled = false;
-    let response = "";
-    const socket = netConnect({ host: proxyHost, port: proxyPort });
     const finish = (value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      socket.destroy();
+      req.destroy();
       resolvePromise(value);
     };
     const timer = setTimeout(() => finish({ ok: false, reason: "timeout" }), timeoutMs);
-    socket.once("error", (error) => finish({ ok: false, reason: error?.code || error?.message || "connect_error" }));
-    socket.once("connect", () => {
-      socket.write(
-        `GET http://127.0.0.1:${targetPort}/healthz HTTP/1.1\r\n` +
-        `Host: 127.0.0.1:${targetPort}\r\n` +
-        "Connection: close\r\n\r\n",
-      );
-    });
-    socket.on("data", (chunk) => {
-      response += chunk.toString("utf8");
-      if (response.length > 16384) finish({ ok: false, reason: "unexpected_response" });
-    });
-    socket.once("end", () => {
-      const sep = response.indexOf("\r\n\r\n");
-      if (sep < 0) { finish({ ok: false, reason: "empty_response" }); return; }
-      const head = response.slice(0, sep);
-      const body = response.slice(sep + 4);
-      const status = Number(/^HTTP\/1\.[01]\s+(\d+)/.exec(head)?.[1]);
-      if (status !== 200) { finish({ ok: false, status: status || null, reason: `http_${status || 0}` }); return; }
-      try {
-        const parsed = JSON.parse(body.trim());
-        if (parsed?.status === "ok" && parsed?.claudeDesktopGateway === true) {
-          finish({ ok: true, status: 200 });
+    req.once("error", (error) => finish({ ok: false, reason: error?.code || error?.message || "connect_error" }));
+    req.once("response", (res) => {
+      const status = res.statusCode;
+      res.once("error", () => finish({ ok: false, status, reason: "unexpected_response" }));
+      if (status !== 200) {
+        finish({ ok: false, status, reason: `http_${status}` });
+        return;
+      }
+      const chunks = [];
+      let bytes = 0;
+      res.on("data", (chunk) => {
+        bytes += chunk.length;
+        if (bytes > LOOPBACK_PROBE_MAX_BYTES) {
+          finish({ ok: false, reason: "unexpected_response" });
           return;
         }
-      } catch {}
-      finish({ ok: false, status: 200, reason: "not_router" });
+        chunks.push(chunk);
+      });
+      res.once("end", () => {
+        if (settled) return;
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks, bytes).toString("utf8").trim());
+          if (parsed?.status === "ok" && parsed?.claudeDesktopGateway === true) {
+            finish({ ok: true, status });
+            return;
+          }
+        } catch {}
+        finish({ ok: false, status, reason: "not_router" });
+      });
     });
+    req.end();
   });
 }
 
@@ -8161,7 +8171,7 @@ export async function probeLoopbackProxy(port, { force = false, detected = undef
       ok: true, proxyUrl: proxy.url, source: proxy.source, note: proxy.note || null,
     };
   }
-  const runProbe = probeFn || sendRawHttpProxyProbe;
+  const runProbe = probeFn || sendHttpProxyProbe;
   const checked = await runProbe(proxy.host, proxy.port, port, 2000);
   const result = checked.ok
     ? { ok: true, proxyUrl: proxy.url, source: proxy.source }

@@ -158,3 +158,44 @@ test("系統代理偵測與本機迴環自檢：抓出 Clash 攔截 502 與正�
   });
   assert.equal(goodCheck.ok, true);
 });
+
+async function probeChunkedHealth(t, health) {
+  const body = Buffer.from(JSON.stringify(health));
+  const proxy = http.createServer((req, res) => {
+    assert.equal(req.method, "GET");
+    assert.equal(req.url, "http://127.0.0.1:48953/healthz");
+    assert.equal(req.headers.host, "127.0.0.1:48953");
+    assert.equal(req.headers.connection, "close");
+    res.writeHead(200, { "Content-Type": "application/json", "Transfer-Encoding": "chunked" });
+    // 把「錯」的 UTF-8 位元組拆到兩個 chunk。
+    const split = body.indexOf("錯") + 1;
+    res.write(body.subarray(0, split));
+    res.end(body.subarray(split));
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => new Promise((resolve) => proxy.close(resolve)));
+  const port = proxy.address().port;
+  return installer.probeLoopbackProxy(48953, {
+    detected: { source: "macos-system", protocol: "http:", host: "127.0.0.1", port, url: `http://127.0.0.1:${port}` },
+  });
+}
+
+test("本機迴環自檢接受 Clash 分塊透傳的 /healthz，含跨 chunk 的中文", async (t) => {
+  const result = await probeChunkedHealth(t, { status: "ok", claudeDesktopGateway: true, stats: { error: "錯誤" } });
+  assert.equal(result.ok, true, result.reason);
+});
+
+test("本機迴環自檢接受超過 16 KiB 的 stats，仍以位元組限制回應大小", async (t) => {
+  const health = { status: "ok", claudeDesktopGateway: true, stats: { error: "錯".repeat(20000) } };
+  const large = await probeChunkedHealth(t, health);
+  assert.equal(large.ok, true, large.reason);
+  health.stats.error = "錯".repeat(100000);
+  const oversized = await probeChunkedHealth(t, health);
+  assert.equal(oversized.reason, "unexpected_response");
+});
+
+test("本機迴環自檢拒絕缺少路由器識別欄位的 chunked 200", async (t) => {
+  const result = await probeChunkedHealth(t, { status: "ok", message: "錯誤" });
+  assert.equal(result.reason, "not_router");
+});
