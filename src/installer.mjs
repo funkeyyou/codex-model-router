@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.50.0";
+const INSTALLER_VERSION = "1.50.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3278,8 +3278,10 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const nextRoute = { ...route, ...effortsPatch };
   if (modeEfforts !== undefined) {
     if (!modeEffortsFor(nextRoute) || !modeEfforts || typeof modeEfforts !== "object" || Array.isArray(modeEfforts) ||
-        !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) =>
-          !["ultra", "persistent"].includes(mode) || !EFFORTS.includes(effort) || !nextRoute.efforts.includes(effort))) {
+        !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) => {
+          if (mode === "persistent" && effort === "native") return !canUseNativePersistent(nextRoute);
+          return !["ultra", "persistent"].includes(mode) || !EFFORTS.includes(effort) || !nextRoute.efforts.includes(effort);
+        })) {
       fail("Ultra 和 Persistent 只能選用這個模型已啟用的推理強度。");
     }
     nextRoute.modeEfforts = { ...route.modeEfforts, ...modeEfforts };
@@ -3373,6 +3375,11 @@ export function effortsConfigurable(route) {
     && !fixedReasoningEffort(route?.upstreamModel);
 }
 
+// 只有這條 Responses 路由驗證過 Codex 的 disabled 和用戶端 clock.sleep。
+function canUseNativePersistent(route) {
+  return route.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport;
+}
+
 // 兩種工作模式只在 Codex 選擇器宣告，不能加入探測清單、預設深度或 CLI 的模型 ID。
 // Ultra 在 Codex 端解析為 multi_agent_reasoning_effort，Persistent 在請求端會變成 disabled。
 export function modeEffortsFor(route) {
@@ -3383,9 +3390,11 @@ export function modeEffortsFor(route) {
   if (!available.length) return null;
   const prefer = (...choices) => choices.find(effort => available.includes(effort)) ?? available.at(-1);
   const claude = route.translate === "anthropic" || /claude/i.test(route.upstreamModel);
+  const persistent = route.modeEfforts?.persistent;
   return {
     ultra: prefer(route.modeEfforts?.ultra, claude ? "max" : "xhigh"),
-    persistent: prefer(route.modeEfforts?.persistent, "high", "medium", "low", "xhigh"),
+    persistent: canUseNativePersistent(route) && (persistent == null || persistent === "native")
+      ? "native" : persistent === "native" ? available.at(-1) : prefer(persistent, "high", "medium", "low", "xhigh"),
   };
 }
 
@@ -8369,6 +8378,7 @@ async function managerState() {
       fastManual: route.fastManual === true,
       effortsConfigurable: effortsConfigurable(route),
       modeEfforts: modeEffortsFor(route),
+      nativePersistent: canUseNativePersistent(route),
       fixedEffort: route.transport === "antigravity-cli"
         ? (route.efforts.length ? null : fixedReasoningEffort(route.defaultCliModel)) : fixedReasoningEffort(route.upstreamModel),
       effortsManual: route.effortsManual === true,

@@ -3350,6 +3350,33 @@ function fallbackEffort(efforts) {
   return null;
 }
 
+function nativePersistent(route) {
+  return route?.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport &&
+    route.modeEfforts?.persistent === "native";
+}
+
+function carriesPersistentEffort(body) {
+  return body.reasoning?.effort === "disabled" || (Array.isArray(body.input) &&
+    body.input.some(item => item?.type === "configuration_update" && item.reasoning?.effort === "disabled"));
+}
+
+// 只對明確拒絕 disabled 的參數錯誤重試。限流、權限、工具錯誤及已開始的串流都不重送。
+export function persistentEffortRejected(status, text) {
+  if (status !== 400 && status !== 422) return false;
+  let error;
+  try { error = JSON.parse(text)?.error; } catch { /* 純文字錯誤 */ }
+  const message = String(error?.message ?? text);
+  if (error?.param && error.param !== "reasoning.effort" && error.param !== "reasoning_effort") return false;
+  const identifiesEffort = error?.param || /reasoning[._ ]effort/i.test(message);
+  return Boolean(identifiesEffort && /\bdisabled\b/i.test(message) &&
+    (/invalid|unsupported|not supported|not allowed|not one of|must be|supported values/i.test(message) ||
+      ["invalid_value", "unsupported_value"].includes(error?.code)));
+}
+
+function withHighestPersistent(route) {
+  return { ...route, modeEfforts: { ...route.modeEfforts, persistent: fallbackEffort(route.efforts) } };
+}
+
 // A configuration_update with only reasoning.effort is a Codex control item.
 // Keep other shapes in input for the bridge's normal unsupported-item validation.
 export function resolveReasoningUpdates(body) {
@@ -3397,6 +3424,7 @@ export function rewriteCustomBody(body, route) {
   const modeEffort = (value) => {
     const mapped = value === "ultra" ? route.modeEfforts?.ultra
       : value === "persistent" || value === "disabled" ? route.modeEfforts?.persistent : null;
+    if (mapped === "native") return nativePersistent(route) ? "disabled" : fallbackEffort(route.efforts);
     return mapped && route.efforts.includes(mapped) ? mapped : null;
   };
   // 原生 Responses 保留 configuration_update 及其位置；Chat 和 Claude 已在轉譯前取出最後一筆。
@@ -3404,7 +3432,7 @@ export function rewriteCustomBody(body, route) {
     for (const [index, item] of body.input.entries()) {
       if (item?.type !== "configuration_update") continue;
       const effort = modeEffort(item.reasoning?.effort);
-      if (!effort) continue;
+      if (!effort || effort === item.reasoning.effort) continue;
       if (rewritten.input === body.input) rewritten.input = body.input.slice();
       rewritten.input[index] = { ...item, reasoning: { ...item.reasoning, effort } };
       stats.reasoningRewrites += 1;
@@ -3412,6 +3440,7 @@ export function rewriteCustomBody(body, route) {
   }
   if (requestedEffort && !route.efforts.includes(requestedEffort)) {
     const effort = modeEffort(requestedEffort) || fallbackEffort(route.efforts);
+    if (effort === requestedEffort) return rewritten;
     rewritten.reasoning = effort ? { ...body.reasoning, effort } : undefined;
     stats.reasoningRewrites += 1;
   }
@@ -5285,7 +5314,8 @@ export async function fetchModelUpstream(
       // 只有 /chat/completions 的模型：本機轉譯成 Chat Completions，回應再轉回 Responses 事件。
       // 圖片預算先在 Responses 形狀上做，舊的工具截圖與其他路由用同一套規則縮減。
       const chatBodyInput = chatRoute.chatFallback ? resolveReasoningUpdates(budget.request) : budget.request;
-      const translatedInput = chatBodyInput === budget.request ? chatBodyInput : rewriteCustomBody(chatBodyInput, chatRoute);
+      const translatedInput = chatBodyInput === budget.request && !carriesPersistentEffort(chatBodyInput)
+        ? chatBodyInput : rewriteCustomBody(chatBodyInput, chatRoute);
       const { request: chatRequest, freeform, toolTargets, compaction,
         toolOutputsMerged, lateToolOutputs, placeholderToolResults } = toChatRequest(translatedInput, chatRoute);
       stats.chatToolOutputsMerged += toolOutputsMerged;
@@ -5372,6 +5402,13 @@ export async function fetchModelUpstream(
     const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
     let upstream = await sendNativeResponses(outboundBody);
     stats.lastCustomStatus = upstream.status;
+    if ((upstream.status === 400 || upstream.status === 422) && nativePersistent(route) &&
+        carriesPersistentEffort(nativeReq) && persistentEffortRejected(upstream.status, await upstream.clone().text())) {
+      nativeReq = rewriteCustomBody(nativeReq, withHighestPersistent(route));
+      stats.lastForwardedReasoningEffort = nativeReq.reasoning?.effort ?? null;
+      upstream = await sendNativeResponses(Buffer.from(JSON.stringify(nativeReq)));
+      stats.lastCustomStatus = upstream.status;
+    }
     if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
       if ((upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {

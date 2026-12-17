@@ -1,6 +1,13 @@
 {
-  "latest": "1.50.0",
+  "latest": "1.50.1",
   "releases": [
+    {
+      "version": "1.50.1",
+      "date": "2026-12-17",
+      "changes": [
+        "ARK GPT-6.3 Astra 的 Persistent 可選用 Codex 原生格式。上游明確拒絕該推理參數時，路由器改用這個模型已啟用的最高推理強度重試一次。"
+      ]
+    },
     {
       "version": "1.50.0",
       "date": "2026-12-17",

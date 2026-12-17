@@ -77,7 +77,7 @@ Since v1.28.0 the page is available in English, Simplified Chinese, and Traditio
 
 ## Manage models and providers
 
-Under **Models → Edit model**, choose separate reasoning efforts for **Ultra** (automatic delegation) and **Persistent** (long-running work). Ultra prefers `xhigh` and uses `max` for Claude when available. Persistent prefers `high`. Both menus use the model’s enabled efforts. Regular chats keep the effort selected in Codex. Fixed-effort models, models with no enabled efforts, and combo models keep their existing behavior.
+Under **Models → Edit model**, choose separate reasoning efforts for **Ultra** (automatic delegation) and **Persistent** (long-running work). Ultra prefers `xhigh` and uses `max` for Claude when available. Persistent usually prefers `high`. Newly added `ark/gpt-6.3-astra` Responses routes use **Codex native** by default, preserving the Codex `disabled` value and local sleep tool. An explicit rejection of that parameter triggers one retry at the highest enabled effort. Updates preserve saved choices. Both menus use the model’s enabled efforts. Regular chats keep the effort selected in Codex. Fixed-effort models, models with no enabled efforts, and combo models keep their existing behavior.
 
 Saving these settings restarts the router. Restart the desktop app after upgrading or changing Ultra to refresh the picker. If a mode is missing, check **Settings → General** in the desktop app. Delegation and resuming long tasks depend on the model’s tool support.
 

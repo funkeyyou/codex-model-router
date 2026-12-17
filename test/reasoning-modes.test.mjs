@@ -4,7 +4,7 @@ import { loadPayloads, loadRouterWith } from "./helpers/payloads.mjs";
 
 const { installer, router } = await loadPayloads();
 const base = {
-  pickerSlug: "custom/test", displayName: "api/test", upstreamModel: "ark/gpt-6.3-astra",
+  pickerSlug: "custom/test", displayName: "api/test", upstreamModel: "gateway/gpt-6.3-astra",
   providerHost: "gateway.example", efforts: ["low", "medium", "high", "xhigh", "max"], contextWindow: 200000,
 };
 const official = { slug: "gpt-6.3-astra", visibility: "list", display_name: "Astra", supported_reasoning_levels: [],
@@ -138,5 +138,73 @@ test("實際轉送到 Responses、Chat、Claude 新舊介面時，模式先轉�
         assert.equal(sent.reasoning?.effort ?? sent.reasoning_effort ?? sent.output_config?.effort, expected, route.pickerSlug);
       }
     }
+  }
+});
+
+const ark = { ...base, upstreamModel: "ark/gpt-6.3-astra" };
+
+test("ARK Astra 可直通 Codex Persistent，手動選擇和一般檔位仍然有效", () => {
+  const state = fixture(ark);
+  const update = installer.planUpdate(state.manifest, state.settings);
+  const route = update.routes[0];
+  assert.deepEqual(route.modeEfforts, { ultra: "xhigh", persistent: "native" });
+  assert.deepEqual(levels(state.catalog.models[1]), [...base.efforts, "ultra", "persistent"]);
+  const manual = edit(state, { modeEfforts: { persistent: "high" } });
+  assert.equal(installer.planUpdate(manual.manifest, manual.settings).routes[0].modeEfforts.persistent, "high");
+  const native = edit(manual, { modeEfforts: { persistent: "native" } });
+  assert.equal(native.settings.routes[0].modeEfforts.persistent, "native");
+  assert.equal(native.restartDesktop, false);
+  for (const effort of ["disabled", "persistent", "max", "xhigh", "high"]) {
+    const input = [{ type: "configuration_update", reasoning: { effort } }];
+    const next = router.rewriteCustomBody({ input, reasoning: { effort, context: "all_turns" } }, route);
+    const expected = effort === "persistent" ? "disabled" : effort;
+    assert.deepEqual(next.reasoning, { effort: expected, context: "all_turns" });
+    assert.equal(next.input[0].reasoning.effort, expected);
+    assert.equal(input[0].reasoning.effort, effort);
+  }
+  assert.throws(() => edit(state, { modeEfforts: { ultra: "native" } }), /Ultra.*Persistent/);
+  for (const other of [base, { ...ark, translate: "chat" }, { ...ark, translate: "anthropic" }]) {
+    assert.throws(() => edit(fixture(other), { modeEfforts: { persistent: "native" } }), /Ultra.*Persistent/);
+    assert.equal(installer.modeEffortsFor(other).persistent, "high");
+  }
+});
+
+test("ARK 確認拒絕原生參數才改用最高檔一次，併發限流及一般請求不重試", async t => {
+  const old = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture";
+  t.after(() => {
+    if (old == null) delete process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+    else process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = old;
+  });
+  const requests = [];
+  const unsupported = JSON.stringify({ error: { code: "invalid_value", param: "reasoning.effort", message: "Invalid value: 'disabled'." } });
+  let status, message;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).endsWith("/models")) return new Response("{}");
+    requests.push(JSON.parse(init.body));
+    if (requests.length > 1) return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    return new Response(message, { status, headers: { "content-type": "application/json" } });
+  });
+  const route = { ...ark, modeEfforts: installer.modeEffortsFor(ark) };
+  const instance = await loadRouterWith({ routes: [route], upstreamWebSocket: false });
+  for (const [code, reason, effort, expected] of [
+    [400, unsupported, "disabled", ["disabled", "max"]],
+    [422, "Unsupported reasoning_effort: disabled", "persistent", ["disabled", "max"]],
+    [400, "Unsupported tool type: clock", "disabled", ["disabled"]],
+    [400, unsupported, "high", ["high"]],
+    [429, "gateway_concurrency_limit", "disabled", ["disabled"]],
+    [503, unsupported, "disabled", ["disabled"]],
+  ]) {
+    requests.length = 0;
+    status = code;
+    message = reason;
+    const input = [{ type: "configuration_update", reasoning: { effort } }, { type: "message", role: "user", content: "test" }];
+    const body = { input, reasoning: { effort, summary: "auto" }, model: route.pickerSlug, stream: true };
+    const res = await instance.fetchModelUpstream({ authorization: "Bearer local", "chatgpt-account-id": "local" },
+      new URL("http://127.0.0.1/v1/responses"), body, Buffer.from(JSON.stringify(body)), new AbortController().signal);
+    assert.equal(res.status, expected.length === 2 ? 200 : code);
+    assert.deepEqual(requests.map(r => r.reasoning.effort), expected);
+    assert.deepEqual(requests.map(r => r.input[0].reasoning.effort), expected);
+    assert.ok(requests.every(r => r.reasoning.summary === "auto"));
   }
 });

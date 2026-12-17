@@ -178,7 +178,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.50.0";
+const INSTALLER_VERSION = "1.50.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3425,8 +3425,10 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const nextRoute = { ...route, ...effortsPatch };
   if (modeEfforts !== undefined) {
     if (!modeEffortsFor(nextRoute) || !modeEfforts || typeof modeEfforts !== "object" || Array.isArray(modeEfforts) ||
-        !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) =>
-          !["ultra", "persistent"].includes(mode) || !EFFORTS.includes(effort) || !nextRoute.efforts.includes(effort))) {
+        !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) => {
+          if (mode === "persistent" && effort === "native") return !canUseNativePersistent(nextRoute);
+          return !["ultra", "persistent"].includes(mode) || !EFFORTS.includes(effort) || !nextRoute.efforts.includes(effort);
+        })) {
       fail("Ultra 和 Persistent 只能選用這個模型已啟用的推理強度。");
     }
     nextRoute.modeEfforts = { ...route.modeEfforts, ...modeEfforts };
@@ -3520,6 +3522,11 @@ export function effortsConfigurable(route) {
     && !fixedReasoningEffort(route?.upstreamModel);
 }
 
+// 只有這條 Responses 路由驗證過 Codex 的 disabled 和用戶端 clock.sleep。
+function canUseNativePersistent(route) {
+  return route.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport;
+}
+
 // 兩種工作模式只在 Codex 選擇器宣告，不能加入探測清單、預設深度或 CLI 的模型 ID。
 // Ultra 在 Codex 端解析為 multi_agent_reasoning_effort，Persistent 在請求端會變成 disabled。
 export function modeEffortsFor(route) {
@@ -3530,9 +3537,11 @@ export function modeEffortsFor(route) {
   if (!available.length) return null;
   const prefer = (...choices) => choices.find(effort => available.includes(effort)) ?? available.at(-1);
   const claude = route.translate === "anthropic" || /claude/i.test(route.upstreamModel);
+  const persistent = route.modeEfforts?.persistent;
   return {
     ultra: prefer(route.modeEfforts?.ultra, claude ? "max" : "xhigh"),
-    persistent: prefer(route.modeEfforts?.persistent, "high", "medium", "low", "xhigh"),
+    persistent: canUseNativePersistent(route) && (persistent == null || persistent === "native")
+      ? "native" : persistent === "native" ? available.at(-1) : prefer(persistent, "high", "medium", "low", "xhigh"),
   };
 }
 
@@ -8516,6 +8525,7 @@ async function managerState() {
       fastManual: route.fastManual === true,
       effortsConfigurable: effortsConfigurable(route),
       modeEfforts: modeEffortsFor(route),
+      nativePersistent: canUseNativePersistent(route),
       fixedEffort: route.transport === "antigravity-cli"
         ? (route.efforts.length ? null : fixedReasoningEffort(route.defaultCliModel)) : fixedReasoningEffort(route.upstreamModel),
       effortsManual: route.effortsManual === true,
@@ -15448,6 +15458,33 @@ function fallbackEffort(efforts) {
   return null;
 }
 
+function nativePersistent(route) {
+  return route?.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport &&
+    route.modeEfforts?.persistent === "native";
+}
+
+function carriesPersistentEffort(body) {
+  return body.reasoning?.effort === "disabled" || (Array.isArray(body.input) &&
+    body.input.some(item => item?.type === "configuration_update" && item.reasoning?.effort === "disabled"));
+}
+
+// 只對明確拒絕 disabled 的參數錯誤重試。限流、權限、工具錯誤及已開始的串流都不重送。
+export function persistentEffortRejected(status, text) {
+  if (status !== 400 && status !== 422) return false;
+  let error;
+  try { error = JSON.parse(text)?.error; } catch { /* 純文字錯誤 */ }
+  const message = String(error?.message ?? text);
+  if (error?.param && error.param !== "reasoning.effort" && error.param !== "reasoning_effort") return false;
+  const identifiesEffort = error?.param || /reasoning[._ ]effort/i.test(message);
+  return Boolean(identifiesEffort && /\bdisabled\b/i.test(message) &&
+    (/invalid|unsupported|not supported|not allowed|not one of|must be|supported values/i.test(message) ||
+      ["invalid_value", "unsupported_value"].includes(error?.code)));
+}
+
+function withHighestPersistent(route) {
+  return { ...route, modeEfforts: { ...route.modeEfforts, persistent: fallbackEffort(route.efforts) } };
+}
+
 // A configuration_update with only reasoning.effort is a Codex control item.
 // Keep other shapes in input for the bridge's normal unsupported-item validation.
 export function resolveReasoningUpdates(body) {
@@ -15495,6 +15532,7 @@ export function rewriteCustomBody(body, route) {
   const modeEffort = (value) => {
     const mapped = value === "ultra" ? route.modeEfforts?.ultra
       : value === "persistent" || value === "disabled" ? route.modeEfforts?.persistent : null;
+    if (mapped === "native") return nativePersistent(route) ? "disabled" : fallbackEffort(route.efforts);
     return mapped && route.efforts.includes(mapped) ? mapped : null;
   };
   // 原生 Responses 保留 configuration_update 及其位置；Chat 和 Claude 已在轉譯前取出最後一筆。
@@ -15502,7 +15540,7 @@ export function rewriteCustomBody(body, route) {
     for (const [index, item] of body.input.entries()) {
       if (item?.type !== "configuration_update") continue;
       const effort = modeEffort(item.reasoning?.effort);
-      if (!effort) continue;
+      if (!effort || effort === item.reasoning.effort) continue;
       if (rewritten.input === body.input) rewritten.input = body.input.slice();
       rewritten.input[index] = { ...item, reasoning: { ...item.reasoning, effort } };
       stats.reasoningRewrites += 1;
@@ -15510,6 +15548,7 @@ export function rewriteCustomBody(body, route) {
   }
   if (requestedEffort && !route.efforts.includes(requestedEffort)) {
     const effort = modeEffort(requestedEffort) || fallbackEffort(route.efforts);
+    if (effort === requestedEffort) return rewritten;
     rewritten.reasoning = effort ? { ...body.reasoning, effort } : undefined;
     stats.reasoningRewrites += 1;
   }
@@ -17383,7 +17422,8 @@ export async function fetchModelUpstream(
       // 只有 /chat/completions 的模型：本機轉譯成 Chat Completions，回應再轉回 Responses 事件。
       // 圖片預算先在 Responses 形狀上做，舊的工具截圖與其他路由用同一套規則縮減。
       const chatBodyInput = chatRoute.chatFallback ? resolveReasoningUpdates(budget.request) : budget.request;
-      const translatedInput = chatBodyInput === budget.request ? chatBodyInput : rewriteCustomBody(chatBodyInput, chatRoute);
+      const translatedInput = chatBodyInput === budget.request && !carriesPersistentEffort(chatBodyInput)
+        ? chatBodyInput : rewriteCustomBody(chatBodyInput, chatRoute);
       const { request: chatRequest, freeform, toolTargets, compaction,
         toolOutputsMerged, lateToolOutputs, placeholderToolResults } = toChatRequest(translatedInput, chatRoute);
       stats.chatToolOutputsMerged += toolOutputsMerged;
@@ -17470,6 +17510,13 @@ export async function fetchModelUpstream(
     const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
     let upstream = await sendNativeResponses(outboundBody);
     stats.lastCustomStatus = upstream.status;
+    if ((upstream.status === 400 || upstream.status === 422) && nativePersistent(route) &&
+        carriesPersistentEffort(nativeReq) && persistentEffortRejected(upstream.status, await upstream.clone().text())) {
+      nativeReq = rewriteCustomBody(nativeReq, withHighestPersistent(route));
+      stats.lastForwardedReasoningEffort = nativeReq.reasoning?.effort ?? null;
+      upstream = await sendNativeResponses(Buffer.from(JSON.stringify(nativeReq)));
+      stats.lastCustomStatus = upstream.status;
+    }
     if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
       if ((upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {
@@ -26466,6 +26513,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "Codex 工作模式": "Codex modes",
 "自動分工": "Delegate tasks",
 "持續執行": "Keep working",
+"Codex 原生（拒絕時改用 {effort}）": "Codex native (fallback to {effort})",
 "分別設定兩種模式送往上游的推理強度。一般對話沿用你在 Codex 選的檔位。": "Choose the reasoning effort sent to the provider for each mode. Regular chats keep the effort you select in Codex.",
 "若選擇器中沒有這兩種模式，請確認桌面版的「設定 → 一般」已啟用對應選項。": "If a mode is missing from the picker, check that it is enabled in Settings → General in the desktop app.",
 "請重新選擇強度": "Choose another effort",
@@ -30684,8 +30732,11 @@ function modeEffortFields(model, boxes) {
     const efforts = available();
     node.hidden = !efforts.length || Boolean(model.fixedEffort);
     for (const field of fields) {
-      const valid = efforts.includes(field.selected);
+      const native = field.key === "persistent" && model.nativePersistent && efforts.length;
+      const valid = efforts.includes(field.selected) || (native && field.selected === "native");
       const options = efforts.map(value => h("option", { value, selected: value === field.selected, text: value }));
+      if (native) options.unshift(h("option", { value: "native", selected: field.selected === "native",
+        text: t("Codex 原生（拒絕時改用 {effort}）", { effort: efforts.at(-1) }) }));
       if (!valid) options.unshift(h("option", { value: "", disabled: true, selected: true, text: t("請重新選擇強度") }));
       field.select.replaceChildren(...options);
     }
