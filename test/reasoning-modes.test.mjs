@@ -4,7 +4,7 @@ import { loadPayloads, loadRouterWith } from "./helpers/payloads.mjs";
 
 const { installer, router } = await loadPayloads();
 const base = {
-  pickerSlug: "custom/test", displayName: "api/test", upstreamModel: "gateway/gpt-6.3-astra",
+  pickerSlug: "custom/test", displayName: "api/test", upstreamModel: "gateway/gpt-6.2-sol",
   providerHost: "gateway.example", efforts: ["low", "medium", "high", "xhigh", "max"], contextWindow: 200000,
 };
 const official = { slug: "gpt-6.3-astra", visibility: "list", display_name: "Astra", supported_reasoning_levels: [],
@@ -165,7 +165,7 @@ test("ARK Astra 可直通 Codex Persistent，手動選擇和一般檔位仍然�
   assert.throws(() => edit(state, { modeEfforts: { ultra: "native" } }), /Ultra.*Persistent/);
   for (const other of [base, { ...ark, translate: "chat" }, { ...ark, translate: "anthropic" }]) {
     assert.throws(() => edit(fixture(other), { modeEfforts: { persistent: "native" } }), /Ultra.*Persistent/);
-    assert.equal(installer.modeEffortsFor(other).persistent, "high");
+    assert.equal(installer.modeEffortsFor(other).persistent, other.translate ? "max" : "high");
   }
 });
 
@@ -207,4 +207,74 @@ test("ARK 確認拒絕原生參數才改用最高檔一次，併發限流及一�
     assert.deepEqual(requests.map(r => r.input[0].reasoning.effort), expected);
     assert.ok(requests.every(r => r.reasoning.summary === "auto"));
   }
+});
+
+test("所有供應商的 Astra 6.3 Responses 預設原生優先，模型名稱、普通檔位及手選值不變", () => {
+  for (const upstreamModel of ["gpt-6.3-astra", "gateway/gpt-6.3-astra", "other/openai/GPT-6.3-Astra", "vendor:gpt-6.3-astra-2026-12-10"]) {
+    const model = { ...base, upstreamModel };
+    const state = fixture(model);
+    const { routes } = installer.planUpdate(state.manifest, state.settings);
+    assert.deepEqual(routes[0].modeEfforts, { ultra: "xhigh", persistent: "native" });
+    assert.deepEqual(levels(state.catalog.models[1]), [...base.efforts, "ultra", "persistent"]);
+    const fixed = edit(state, { modeEfforts: { persistent: "medium" } });
+    const override = installer.planUpdate(fixed.manifest, fixed.settings).routes[0];
+    assert.equal(override.modeEfforts.persistent, "medium");
+    assert.equal(router.rewriteCustomBody({ reasoning: { effort: "disabled" } }, override).reasoning.effort, "medium");
+    assert.equal(edit(fixed, { modeEfforts: { persistent: "native" } }).settings.routes[0].modeEfforts.persistent, "native");
+    assert.equal(installer.modeEffortsFor({ ...model, efforts: ["xhigh", "low"], translate: "chat" }).persistent, "xhigh");
+  }
+  for (const upstreamModel of ["gpt-6.3-sol", "gpt-6.3-astra-mini", "vendor/not-gpt-6.3-astra", "other/gpt-6.2-astra"]) {
+    assert.equal(installer.modeEffortsFor({ ...base, upstreamModel, displayName: "gpt-6.3-astra" }).persistent, "high");
+  }
+});
+
+test("非 ARK 的 Persistent 直接送實際請求，只有明確拒絕才重送一次，不重播已開始的輸出", async t => {
+  const old = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture";
+  t.after(() => {
+    if (old == null) delete process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+    else process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = old;
+  });
+  const model = { ...base, upstreamModel: "another/gpt-6.3-astra", efforts: ["xhigh", "low", "medium"] };
+  const route = { ...model, modeEfforts: installer.modeEffortsFor(model) };
+  const instance = await loadRouterWith({ routes: [route], upstreamWebSocket: false });
+  const requests = [];
+  let respond;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).endsWith("/models")) return new Response("{}");
+    assert.ok(String(url).endsWith("/responses"));
+    requests.push(JSON.parse(init.body));
+    assert.ok(requests.length <= 2, "不能無限重試");
+    return respond(requests.length);
+  });
+  const input = [{ type: "message", role: "user", content: "real request" }];
+  const body = { input, reasoning: { effort: "disabled", context: "all_turns" }, model: route.pickerSlug, stream: true };
+  async function run(reply, expected) {
+    requests.length = 0;
+    respond = reply;
+    const res = await instance.fetchModelUpstream({ authorization: "Bearer local", "chatgpt-account-id": "local" },
+      new URL("http://127.0.0.1/v1/responses"), body, Buffer.from(JSON.stringify(body)), new AbortController().signal);
+    assert.deepEqual(requests, expected.map(effort => ({ ...body, model: route.upstreamModel, reasoning: { ...body.reasoning, effort } })));
+    return res;
+  }
+  const error = { param: "reasoning.effort", code: "unsupported_value", message: "Unsupported value: disabled" };
+  const sse = text => new Response(text, { headers: { "content-type": "text/event-stream" } });
+  const reject = "data: " + JSON.stringify({ type: "response.failed", response: { error } }) + "\n\n";
+  const created = 'data: {"type":"response.created","response":{"id":"r1"}}\n\n';
+  const success = () => sse(created + 'data: {"type":"response.completed","response":{"id":"r1"}}\n\n');
+  assert.match(await (await run(success, ["disabled"])).text(), /response.completed/);
+  for (const fail of [
+    () => Response.json({ error }, { status: 400 }),
+    () => Response.json({ detail: [{ type: "literal_error", loc: ["body", "reasoning", "effort"], input: "disabled" }] }, { status: 422 }),
+    () => Response.json({ error }),
+    () => sse(reject),
+  ]) {
+    const res = await run(n => n === 1 ? fail() : success(), ["disabled", "xhigh"]);
+    assert.match(await res.text(), /response.completed/);
+  }
+  assert.equal((await run(() => Response.json({ error }, { status: 422 }), ["disabled", "xhigh"])).status, 422);
+  assert.match(await (await run(() => sse(created + reject), ["disabled"])).text(), /response.failed/);
+  await run(() => sse('data: {"type":"error","error":{"code":"gateway_concurrency_limit"}}\n\n'), ["disabled"]);
+  await run(() => Response.json({ error: { ...error, param: "tools" } }, { status: 400 }), ["disabled"]);
+  await run(success, ["disabled"]);
 });

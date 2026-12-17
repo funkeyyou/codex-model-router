@@ -968,7 +968,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "Codex 工作模式": "Codex modes",
 "自動分工": "Delegate tasks",
 "持續執行": "Keep working",
-"Codex 原生（拒絕時改用 {effort}）": "Codex native (fallback to {effort})",
+"原生優先（備用 {effort}）": "Native first (fallback to {effort})",
 "分別設定兩種模式送往上游的推理強度。一般對話沿用你在 Codex 選的檔位。": "Choose the reasoning effort sent to the provider for each mode. Regular chats keep the effort you select in Codex.",
 "若選擇器中沒有這兩種模式，請確認桌面版的「設定 → 一般」已啟用對應選項。": "If a mode is missing from the picker, check that it is enabled in Settings → General in the desktop app.",
 "請重新選擇強度": "Choose another effort",
@@ -5191,7 +5191,7 @@ function modeEffortFields(model, boxes) {
       const valid = efforts.includes(field.selected) || (native && field.selected === "native");
       const options = efforts.map(value => h("option", { value, selected: value === field.selected, text: value }));
       if (native) options.unshift(h("option", { value: "native", selected: field.selected === "native",
-        text: t("Codex 原生（拒絕時改用 {effort}）", { effort: efforts.at(-1) }) }));
+        text: t("原生優先（備用 {effort}）", { effort: EFFORTS.filter(value => efforts.includes(value)).at(-1) }) }));
       if (!valid) options.unshift(h("option", { value: "", disabled: true, selected: true, text: t("請重新選擇強度") }));
       field.select.replaceChildren(...options);
     }

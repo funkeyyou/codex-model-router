@@ -3351,8 +3351,9 @@ function fallbackEffort(efforts) {
 }
 
 function nativePersistent(route) {
-  return route?.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport &&
-    route.modeEfforts?.persistent === "native";
+  // 安裝器只對符合條件的 Responses 模型提供 native，轉送時不依賴供應商名稱。
+  return route?.modeEfforts?.persistent === "native" && !route.translate && !route.transport &&
+    !route.fixedReasoning && !route.stripReasoning;
 }
 
 function carriesPersistentEffort(body) {
@@ -3360,17 +3361,59 @@ function carriesPersistentEffort(body) {
     body.input.some(item => item?.type === "configuration_update" && item.reasoning?.effort === "disabled"));
 }
 
-// 只對明確拒絕 disabled 的參數錯誤重試。限流、權限、工具錯誤及已開始的串流都不重送。
+// 不同閘道可能只回傳欄位名稱和合法選項，或用 detail[].loc 指出錯誤欄位。
 export function persistentEffortRejected(status, text) {
   if (status !== 400 && status !== 422) return false;
-  let error;
-  try { error = JSON.parse(text)?.error; } catch { /* 純文字錯誤 */ }
-  const message = String(error?.message ?? text);
-  if (error?.param && error.param !== "reasoning.effort" && error.param !== "reasoning_effort") return false;
-  const identifiesEffort = error?.param || /reasoning[._ ]effort/i.test(message);
-  return Boolean(identifiesEffort && /\bdisabled\b/i.test(message) &&
-    (/invalid|unsupported|not supported|not allowed|not one of|must be|supported values/i.test(message) ||
-      ["invalid_value", "unsupported_value"].includes(error?.code)));
+  let payload;
+  try { payload = JSON.parse(text); } catch { /* 純文字錯誤 */ }
+  const error = payload?.error ?? payload ?? text;
+  const errors = Array.isArray(error?.detail) ? error.detail : [error];
+  return errors.some(item => {
+    const param = item?.param || (Array.isArray(item?.loc) ? item.loc.join(".") : "");
+    const message = String(item?.message ?? item?.msg ?? item?.detail ?? item);
+    if (param ? !/(?:^|\.)reasoning[._]effort$/i.test(param) : !/reasoning[._ ]effort/i.test(message)) return false;
+    const code = item?.code || item?.type;
+    if (param && ["invalid_value", "unsupported_value", "literal_error", "enum"].includes(code)) return true;
+    return (/\bdisabled\b/i.test(message) || item?.input === "disabled" || /supported values|must be one of|expected one of/i.test(message)) &&
+      /invalid|unsupported|not supported|not allowed|not one of|must be|supported values|expected one of|unknown variant|不支[援持]/i.test(message);
+  });
+}
+
+// 部分閘道用 HTTP 200 的第一筆事件回報參數錯誤。只查看開頭，任何正常事件都交回原串流。
+// 不另送偵測請求，不因限流、逾時、部分輸出或工具錯誤重播整輪。
+async function nativePersistentRejected(upstream) {
+  const { status } = upstream;
+  const type = upstream.headers.get("content-type") || "";
+  const stream = type.includes("text/event-stream");
+  if (status !== 400 && status !== 422 && !(status === 200 && (stream || type.includes("application/json")))) return false;
+  const reader = upstream.clone().body?.getReader();
+  if (!reader) return false;
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      if (pending.length > 16384) return false;
+      if (stream) {
+        const blocks = pending.split(/\r?\n\r?\n/);
+        pending = done ? "" : blocks.pop();
+        const data = blocks.map(sseData).find(Boolean);
+        if (!data && !done) continue;
+        pending = data || "";
+      } else if (!done) continue;
+      if (status !== 200) return persistentEffortRejected(status, pending);
+      const event = JSON.parse(pending);
+      if (event?.type && !["error", "response.failed"].includes(event.type)) return false;
+      const failed = event?.response ?? event;
+      if (!failed?.error || failed.output?.length) return false;
+      return persistentEffortRejected(event.status_code ?? failed.error.status ?? 400, JSON.stringify(failed));
+    }
+  } catch {
+    return false;
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
 }
 
 function withHighestPersistent(route) {
@@ -5402,8 +5445,8 @@ export async function fetchModelUpstream(
     const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
     let upstream = await sendNativeResponses(outboundBody);
     stats.lastCustomStatus = upstream.status;
-    if ((upstream.status === 400 || upstream.status === 422) && nativePersistent(route) &&
-        carriesPersistentEffort(nativeReq) && persistentEffortRejected(upstream.status, await upstream.clone().text())) {
+    if (nativePersistent(route) && carriesPersistentEffort(nativeReq) && await nativePersistentRejected(upstream)) {
+      void upstream.body?.cancel().catch(() => {});
       nativeReq = rewriteCustomBody(nativeReq, withHighestPersistent(route));
       stats.lastForwardedReasoningEffort = nativeReq.reasoning?.effort ?? null;
       upstream = await sendNativeResponses(Buffer.from(JSON.stringify(nativeReq)));

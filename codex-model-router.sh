@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.50.1";
+const INSTALLER_VERSION = "1.50.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3453,9 +3453,13 @@ export function effortsConfigurable(route) {
     && !fixedReasoningEffort(route?.upstreamModel);
 }
 
-// 只有這條 Responses 路由驗證過 Codex 的 disabled 和用戶端 clock.sleep。
+// 用上游模型 ID 判斷，允許供應商前綴和日期版。不要以顯示名稱或供應商名稱猜測。
+function isAstra63(route) {
+  return /(?:^|[/:])gpt-6\.3-astra(?:-\d{4}-\d{2}-\d{2})?$/i.test(route?.upstreamModel || "");
+}
+
 function canUseNativePersistent(route) {
-  return route.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport;
+  return isAstra63(route) && !route.translate && !route.transport && !route.fixedReasoning && !route.stripReasoning;
 }
 
 // 兩種工作模式只在 Codex 選擇器宣告，不能加入探測清單、預設深度或 CLI 的模型 ID。
@@ -3468,11 +3472,15 @@ export function modeEffortsFor(route) {
   if (!available.length) return null;
   const prefer = (...choices) => choices.find(effort => available.includes(effort)) ?? available.at(-1);
   const claude = route.translate === "anthropic" || /claude/i.test(route.upstreamModel);
-  const persistent = route.modeEfforts?.persistent;
+  // 只在真實的 Persistent 請求嘗試原生格式。Chat 等轉譯路由直接用最高檔，手選值優先。
+  const saved = route.modeEfforts?.persistent;
+  const persistent = available.includes(saved) ? saved
+    : canUseNativePersistent(route) ? "native"
+    : isAstra63(route) || saved === "native" ? available.at(-1)
+    : prefer("high", "medium", "low", "xhigh");
   return {
     ultra: prefer(route.modeEfforts?.ultra, claude ? "max" : "xhigh"),
-    persistent: canUseNativePersistent(route) && (persistent == null || persistent === "native")
-      ? "native" : persistent === "native" ? available.at(-1) : prefer(persistent, "high", "medium", "low", "xhigh"),
+    persistent,
   };
 }
 
@@ -15390,8 +15398,9 @@ function fallbackEffort(efforts) {
 }
 
 function nativePersistent(route) {
-  return route?.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport &&
-    route.modeEfforts?.persistent === "native";
+  // 安裝器只對符合條件的 Responses 模型提供 native，轉送時不依賴供應商名稱。
+  return route?.modeEfforts?.persistent === "native" && !route.translate && !route.transport &&
+    !route.fixedReasoning && !route.stripReasoning;
 }
 
 function carriesPersistentEffort(body) {
@@ -15399,17 +15408,59 @@ function carriesPersistentEffort(body) {
     body.input.some(item => item?.type === "configuration_update" && item.reasoning?.effort === "disabled"));
 }
 
-// 只對明確拒絕 disabled 的參數錯誤重試。限流、權限、工具錯誤及已開始的串流都不重送。
+// 不同閘道可能只回傳欄位名稱和合法選項，或用 detail[].loc 指出錯誤欄位。
 export function persistentEffortRejected(status, text) {
   if (status !== 400 && status !== 422) return false;
-  let error;
-  try { error = JSON.parse(text)?.error; } catch { /* 純文字錯誤 */ }
-  const message = String(error?.message ?? text);
-  if (error?.param && error.param !== "reasoning.effort" && error.param !== "reasoning_effort") return false;
-  const identifiesEffort = error?.param || /reasoning[._ ]effort/i.test(message);
-  return Boolean(identifiesEffort && /\bdisabled\b/i.test(message) &&
-    (/invalid|unsupported|not supported|not allowed|not one of|must be|supported values/i.test(message) ||
-      ["invalid_value", "unsupported_value"].includes(error?.code)));
+  let payload;
+  try { payload = JSON.parse(text); } catch { /* 純文字錯誤 */ }
+  const error = payload?.error ?? payload ?? text;
+  const errors = Array.isArray(error?.detail) ? error.detail : [error];
+  return errors.some(item => {
+    const param = item?.param || (Array.isArray(item?.loc) ? item.loc.join(".") : "");
+    const message = String(item?.message ?? item?.msg ?? item?.detail ?? item);
+    if (param ? !/(?:^|\.)reasoning[._]effort$/i.test(param) : !/reasoning[._ ]effort/i.test(message)) return false;
+    const code = item?.code || item?.type;
+    if (param && ["invalid_value", "unsupported_value", "literal_error", "enum"].includes(code)) return true;
+    return (/\bdisabled\b/i.test(message) || item?.input === "disabled" || /supported values|must be one of|expected one of/i.test(message)) &&
+      /invalid|unsupported|not supported|not allowed|not one of|must be|supported values|expected one of|unknown variant|不支[援持]/i.test(message);
+  });
+}
+
+// 部分閘道用 HTTP 200 的第一筆事件回報參數錯誤。只查看開頭，任何正常事件都交回原串流。
+// 不另送偵測請求，不因限流、逾時、部分輸出或工具錯誤重播整輪。
+async function nativePersistentRejected(upstream) {
+  const { status } = upstream;
+  const type = upstream.headers.get("content-type") || "";
+  const stream = type.includes("text/event-stream");
+  if (status !== 400 && status !== 422 && !(status === 200 && (stream || type.includes("application/json")))) return false;
+  const reader = upstream.clone().body?.getReader();
+  if (!reader) return false;
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      if (pending.length > 16384) return false;
+      if (stream) {
+        const blocks = pending.split(/\r?\n\r?\n/);
+        pending = done ? "" : blocks.pop();
+        const data = blocks.map(sseData).find(Boolean);
+        if (!data && !done) continue;
+        pending = data || "";
+      } else if (!done) continue;
+      if (status !== 200) return persistentEffortRejected(status, pending);
+      const event = JSON.parse(pending);
+      if (event?.type && !["error", "response.failed"].includes(event.type)) return false;
+      const failed = event?.response ?? event;
+      if (!failed?.error || failed.output?.length) return false;
+      return persistentEffortRejected(event.status_code ?? failed.error.status ?? 400, JSON.stringify(failed));
+    }
+  } catch {
+    return false;
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
 }
 
 function withHighestPersistent(route) {
@@ -17441,8 +17492,8 @@ export async function fetchModelUpstream(
     const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
     let upstream = await sendNativeResponses(outboundBody);
     stats.lastCustomStatus = upstream.status;
-    if ((upstream.status === 400 || upstream.status === 422) && nativePersistent(route) &&
-        carriesPersistentEffort(nativeReq) && persistentEffortRejected(upstream.status, await upstream.clone().text())) {
+    if (nativePersistent(route) && carriesPersistentEffort(nativeReq) && await nativePersistentRejected(upstream)) {
+      void upstream.body?.cancel().catch(() => {});
       nativeReq = rewriteCustomBody(nativeReq, withHighestPersistent(route));
       stats.lastForwardedReasoningEffort = nativeReq.reasoning?.effort ?? null;
       upstream = await sendNativeResponses(Buffer.from(JSON.stringify(nativeReq)));
@@ -26444,7 +26495,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "Codex 工作模式": "Codex modes",
 "自動分工": "Delegate tasks",
 "持續執行": "Keep working",
-"Codex 原生（拒絕時改用 {effort}）": "Codex native (fallback to {effort})",
+"原生優先（備用 {effort}）": "Native first (fallback to {effort})",
 "分別設定兩種模式送往上游的推理強度。一般對話沿用你在 Codex 選的檔位。": "Choose the reasoning effort sent to the provider for each mode. Regular chats keep the effort you select in Codex.",
 "若選擇器中沒有這兩種模式，請確認桌面版的「設定 → 一般」已啟用對應選項。": "If a mode is missing from the picker, check that it is enabled in Settings → General in the desktop app.",
 "請重新選擇強度": "Choose another effort",
@@ -30667,7 +30718,7 @@ function modeEffortFields(model, boxes) {
       const valid = efforts.includes(field.selected) || (native && field.selected === "native");
       const options = efforts.map(value => h("option", { value, selected: value === field.selected, text: value }));
       if (native) options.unshift(h("option", { value: "native", selected: field.selected === "native",
-        text: t("Codex 原生（拒絕時改用 {effort}）", { effort: efforts.at(-1) }) }));
+        text: t("原生優先（備用 {effort}）", { effort: EFFORTS.filter(value => efforts.includes(value)).at(-1) }) }));
       if (!valid) options.unshift(h("option", { value: "", disabled: true, selected: true, text: t("請重新選擇強度") }));
       field.select.replaceChildren(...options);
     }

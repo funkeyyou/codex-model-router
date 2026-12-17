@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.50.1";
+const INSTALLER_VERSION = "1.50.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3375,9 +3375,13 @@ export function effortsConfigurable(route) {
     && !fixedReasoningEffort(route?.upstreamModel);
 }
 
-// 只有這條 Responses 路由驗證過 Codex 的 disabled 和用戶端 clock.sleep。
+// 用上游模型 ID 判斷，允許供應商前綴和日期版。不要以顯示名稱或供應商名稱猜測。
+function isAstra63(route) {
+  return /(?:^|[/:])gpt-6\.3-astra(?:-\d{4}-\d{2}-\d{2})?$/i.test(route?.upstreamModel || "");
+}
+
 function canUseNativePersistent(route) {
-  return route.upstreamModel === "ark/gpt-6.3-astra" && !route.translate && !route.transport;
+  return isAstra63(route) && !route.translate && !route.transport && !route.fixedReasoning && !route.stripReasoning;
 }
 
 // 兩種工作模式只在 Codex 選擇器宣告，不能加入探測清單、預設深度或 CLI 的模型 ID。
@@ -3390,11 +3394,15 @@ export function modeEffortsFor(route) {
   if (!available.length) return null;
   const prefer = (...choices) => choices.find(effort => available.includes(effort)) ?? available.at(-1);
   const claude = route.translate === "anthropic" || /claude/i.test(route.upstreamModel);
-  const persistent = route.modeEfforts?.persistent;
+  // 只在真實的 Persistent 請求嘗試原生格式。Chat 等轉譯路由直接用最高檔，手選值優先。
+  const saved = route.modeEfforts?.persistent;
+  const persistent = available.includes(saved) ? saved
+    : canUseNativePersistent(route) ? "native"
+    : isAstra63(route) || saved === "native" ? available.at(-1)
+    : prefer("high", "medium", "low", "xhigh");
   return {
     ultra: prefer(route.modeEfforts?.ultra, claude ? "max" : "xhigh"),
-    persistent: canUseNativePersistent(route) && (persistent == null || persistent === "native")
-      ? "native" : persistent === "native" ? available.at(-1) : prefer(persistent, "high", "medium", "low", "xhigh"),
+    persistent,
   };
 }
 
