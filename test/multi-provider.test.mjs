@@ -137,7 +137,10 @@ test("新增供應商：舊格式一併遷移，既有模型與目錄項目原�
 
   assert.deepEqual(plan.settings.providers.map((provider) => provider.id), ["default", "openrouter"]);
   for (const field of LEGACY_PROVIDER_FIELDS) assert.equal(field in plan.settings, false, field);
-  assert.deepEqual(plan.settings.routes, [legacyRoute, ...newRoutes]);
+  assert.deepEqual(plan.settings.routes, [legacyRoute, ...newRoutes.map(route => ({
+    ...route, modeEfforts: { ultra: "medium", persistent: "medium" },
+  }))]);
+  assert.deepEqual(plan.settings.routes, plan.manifest.routes);
   assert.deepEqual(plan.manifest.providers, plan.settings.providers);
   const custom = plan.catalog.models.filter((model) => model.slug.startsWith("custom/"));
   assert.deepEqual(custom.map((model) => model.slug),
@@ -187,9 +190,11 @@ test("多家供應商的安裝照常更新：其他家的模型、名稱與供�
   const state = twoProviderState();
   const plan = installer.planUpdate(state.manifest, state.settings, "9.9.9");
   assert.equal(plan.ok, true);
-  assert.deepEqual(plan.settings.routes, state.settings.routes);
+  const routes = [{ ...state.settings.routes[0], modeEfforts: { ultra: "high", persistent: "high" } }, state.settings.routes[1]];
+  assert.deepEqual(plan.settings.routes, routes);
+  assert.deepEqual(plan.manifest.routes, routes);
   assert.deepEqual(plan.settings.providers, state.settings.providers);
-  assert.deepEqual({ ...plan.settings, version: state.settings.version }, state.settings);
+  assert.deepEqual({ ...plan.settings, version: state.settings.version }, { ...state.settings, routes });
 });
 
 test("選單排序：只有一家時與 orderCustomModelsByDiscovery 完全相同", () => {

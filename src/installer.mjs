@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.18";
+const INSTALLER_VERSION = "1.50.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -50,6 +50,8 @@ const EFFORT_DESCRIPTIONS = {
   high: "為複雜任務提供更深入的推理",
   xhigh: "為高難度任務提供超高推理深度",
   max: "最高推理深度",
+  ultra: "由 Codex 主動分派子 Agent 平行工作",
+  persistent: "持續執行長時間任務，等待後自動接續",
 };
 
 const env = process.env;
@@ -2206,6 +2208,7 @@ function normalizeFixedReasoningRoute(route) {
   if (route.transport === "antigravity-cli" || !fixedReasoningEffort(route.upstreamModel)) return route;
   const updated = { ...route, efforts: [], stripReasoning: true, fixedReasoning: true };
   delete updated.effortsManual;
+  delete updated.modeEfforts;
   return updated;
 }
 
@@ -3010,9 +3013,9 @@ export function refreshCustomCatalogCapabilities(catalog, routes) {
     const route = bySlug.get(model.slug);
     if (!route) return model;
     const tiers = customSpeedTiers(route);
-    const effortFields = route.transport === "antigravity-cli"
-      ? { ...catalogEffortFields(route.efforts), input_modalities: ANTIGRAVITY_INPUT_MODALITIES }
-      : fixedReasoningEffort(route.upstreamModel) ? catalogEffortFields([]) : {};
+    const effortFields = Array.isArray(route.efforts) || fixedReasoningEffort(route.upstreamModel)
+      ? catalogEffortFields(route, model.default_reasoning_level) : {};
+    if (route.transport === "antigravity-cli") effortFields.input_modalities = ANTIGRAVITY_INPUT_MODALITIES;
     // 沒有官方模板可對照（獨立模式）時不動既有值；沒有這個欄位等同關閉，需要開啟才補上。
     const template = catalogTemplateFor(officialModels, route);
     const toolSearch = template ? customToolSearch(route, model, template) : false;
@@ -3115,7 +3118,8 @@ export function planAddModels(manifest, settings, catalog, templates, provider, 
   if (newRoutes.some((route) => routeProviderId(route) !== provider.id)) fail("新模型與供應商不一致，配置未改動。");
   const existing = new Set(settings.routes.map((route) => route.pickerSlug));
   // 供應商設了模型前綴時，新模型的自動名稱跟著前綴走，與既有模型一致。
-  const added = applyModelPrefix(newRoutes.filter((route) => !existing.has(route.pickerSlug)), current.modelPrefix, settings.routes);
+  const added = applyModelPrefix(newRoutes.filter((route) => !existing.has(route.pickerSlug)), current.modelPrefix, settings.routes)
+    .map(withModeEfforts);
   if (added.length === 0) fail("所選模型都已配置，配置未改動。");
   const routes = [...settings.routes, ...added];
   const officialModels = applyForcedVisibility(
@@ -3239,10 +3243,8 @@ export function describeRouteLimits(route) {
   return `上下文 ${context ? context.toLocaleString("en-US") : "沿用模板"}，輸出 ${output ? output.toLocaleString("en-US") : "由上游決定"}`;
 }
 
-// 修改選擇器顯示名稱、上下文上限與輸出上限。名稱與上下文只影響模型目錄，路由器轉發時
-// 用不到，不必重啟；輸出上限由路由器在轉送 Claude 請求時套用，改了要重啟路由器才會生效
-// （restartRouter）。上游 ID、選擇器 ID、推理強度與憑證一律不變。
-export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts } = {}) {
+// 名稱與上下文只影響目錄。路由器在轉送時還會讀取輸出上限、Fast 和推理設定。
+export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
   if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
     fail("安裝設定或模型目錄不完整，無法修改模型。");
   }
@@ -3273,6 +3275,17 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
     }
   }
 
+  const nextRoute = { ...route, ...effortsPatch };
+  if (modeEfforts !== undefined) {
+    if (!modeEffortsFor(nextRoute) || !modeEfforts || typeof modeEfforts !== "object" || Array.isArray(modeEfforts) ||
+        !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) =>
+          !["ultra", "persistent"].includes(mode) || !EFFORTS.includes(effort) || !nextRoute.efforts.includes(effort))) {
+      fail("Ultra 和 Persistent 只能選用這個模型已啟用的推理強度。");
+    }
+    nextRoute.modeEfforts = { ...route.modeEfforts, ...modeEfforts };
+  }
+  const modes = modeEffortsFor(nextRoute);
+  const modesChanged = !isDeepStrictEqual(modes, modeEffortsFor(route));
   let name = entry.display_name || route.displayName || route.upstreamModel;
   if (displayName !== undefined && displayName !== null) {
     name = String(displayName).replace(/\s+/g, " ").trim();
@@ -3321,16 +3334,20 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const fastChanged = Boolean(fastPatch) && (route.fast !== fast || route.fastManual !== true);
   const editRoute = (item) => item.pickerSlug !== slug ? item : {
     ...item, displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
-    ...(fastChanged ? fastPatch : {}), ...(effortsPatch || {}),
+    ...(fastChanged ? fastPatch : {}), ...effortsPatch,
+    ...(modes && (modesChanged || effortsPatch) ? { modeEfforts: modes } : {}),
   };
   const routes = settings.routes.map(editRoute);
   const tiers = fastChanged ? customSpeedTiers({ ...route, ...fastPatch }) : {};
-  const effortsChanged = Boolean(effortsPatch);
+  const effortFields = effortsPatch || modesChanged ? catalogEffortFields(nextRoute, entry.default_reasoning_level) : {};
+  // Persistent 的轉換只在路由器發生，只有目錄實際變更才提示使用者重啟桌面版。
+  const catalogEffortsChanged = Object.entries(effortFields).some(([key, value]) => !isDeepStrictEqual(entry[key], value));
+  const effortsChanged = Boolean(effortsPatch) || modesChanged;
   return {
     changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged,
     // 路由器依 route.efforts 夾住請求的檔位，改了要重啟才會套用。
     restartRouter: outputChanged || fastChanged || effortsChanged,
-    restartDesktop: nameChanged || contextChanged || routeContextChanged || fastChanged || effortsChanged,
+    restartDesktop: nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
     settings: { ...settings, routes },
     manifest: { ...manifest, routes: Array.isArray(manifest.routes) ? manifest.routes.map(editRoute) : routes },
     catalog: {
@@ -3345,7 +3362,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
         } : {}),
         ...(outputChanged && outputPatch.maxOutputTokens ? { max_output_tokens: outputPatch.maxOutputTokens } : {}),
         ...tiers,
-        ...(effortsChanged ? catalogEffortFields(effortsPatch.efforts) : {}),
+        ...effortFields,
       }),
     },
   };
@@ -3356,10 +3373,39 @@ export function effortsConfigurable(route) {
     && !fixedReasoningEffort(route?.upstreamModel);
 }
 
-function catalogEffortFields(efforts) {
+// 兩種工作模式只在 Codex 選擇器宣告，不能加入探測清單、預設深度或 CLI 的模型 ID。
+// Ultra 在 Codex 端解析為 multi_agent_reasoning_effort，Persistent 在請求端會變成 disabled。
+export function modeEffortsFor(route) {
+  if (!route || route.transport === "combo" || route.fixedReasoning || route.stripReasoning ||
+      (route.transport !== "antigravity-cli" && fixedReasoningEffort(route.upstreamModel)) ||
+      !Array.isArray(route.efforts)) return null;
+  const available = EFFORTS.filter(effort => route.efforts.includes(effort));
+  if (!available.length) return null;
+  const prefer = (...choices) => choices.find(effort => available.includes(effort)) ?? available.at(-1);
+  const claude = route.translate === "anthropic" || /claude/i.test(route.upstreamModel);
   return {
-    default_reasoning_level: defaultEffort(efforts),
-    supported_reasoning_levels: efforts.map((effort) => ({ effort, description: EFFORT_DESCRIPTIONS[effort] })),
+    ultra: prefer(route.modeEfforts?.ultra, claude ? "max" : "xhigh"),
+    persistent: prefer(route.modeEfforts?.persistent, "high", "medium", "low", "xhigh"),
+  };
+}
+
+function withModeEfforts(route) {
+  const modeEfforts = modeEffortsFor(route);
+  if (modeEfforts) return isDeepStrictEqual(modeEfforts, route.modeEfforts) ? route : { ...route, modeEfforts };
+  if (!route.modeEfforts) return route;
+  const { modeEfforts: _old, ...rest } = route;
+  return rest;
+}
+
+function catalogEffortFields(route, previousDefault) {
+  const fixed = route.transport !== "antigravity-cli" && fixedReasoningEffort(route.upstreamModel);
+  const efforts = fixed || route.fixedReasoning || route.stripReasoning ? [] : route.efforts || [];
+  const modes = modeEffortsFor(route);
+  const levels = modes ? [...efforts, "ultra", "persistent"] : efforts;
+  return {
+    default_reasoning_level: efforts.includes(previousDefault) ? previousDefault : defaultEffort(efforts),
+    supported_reasoning_levels: levels.map((effort) => ({ effort, description: EFFORT_DESCRIPTIONS[effort] })),
+    ...(modes ? { multi_agent_reasoning_effort: modes.ultra } : {}),
   };
 }
 
@@ -3407,7 +3453,7 @@ export function customCatalogEntry(officialModels, route, index) {
   entry.description = `${route.upstreamModel}，由 ${route.providerHost} 提供`;
   if (entry.base_instructions !== undefined) entry.base_instructions = modelIdentityInstructions(entry.base_instructions, route);
   if (entry.model_messages !== undefined) entry.model_messages = modelIdentityMessages(entry.model_messages, route);
-  Object.assign(entry, catalogEffortFields(route.transport !== "antigravity-cli" && fixedReasoningEffort(route.upstreamModel) ? [] : route.efforts));
+  Object.assign(entry, catalogEffortFields(route));
   entry.priority =
     Math.max(0, ...officialModels.map((model) => Number(model.priority || 0))) +
     index +
@@ -4483,8 +4529,11 @@ export function resolveRouteWithPrevious(outcome, previous) {
 // 使用者在管理頁手動改過推理強度的，重新探測時沿用手動設定。
 export function keepManualEfforts(route, previous) {
   if (fixedReasoningEffort(route.upstreamModel)) return normalizeFixedReasoningRoute(route);
-  if (!previous?.effortsManual || route === previous || !Array.isArray(previous.efforts)) return route;
-  return { ...route, efforts: [...previous.efforts], stripReasoning: false, effortsManual: true };
+  if (!previous || route === previous) return route;
+  const next = previous.effortsManual && Array.isArray(previous.efforts)
+    ? { ...route, efforts: [...previous.efforts], stripReasoning: false, effortsManual: true }
+    : route;
+  return previous.modeEfforts ? withModeEfforts({ ...next, modeEfforts: previous.modeEfforts }) : next;
 }
 
 // 重新探測時保留 Fast 設定：使用者手動切過的一律沿用；這次問不到（unknown）時沿用上次結果。
@@ -4891,7 +4940,7 @@ async function install(preset = null) {
     const previousName = previousRoutes.get(model)?.displayName;
     const named = withDefaultModelPrefix(previousName && kept !== "model" ? { ...route, displayName: previousName } : route);
     const cap = lookupModelCapabilities(model, modelsDevIndex);
-    routes.push(preset?.defaults ? applyNewModelDefaults(named, preset.defaults, cap) : named);
+    routes.push(withModeEfforts(preset?.defaults ? applyNewModelDefaults(named, preset.defaults, cap) : named));
   }
   if (routes.length === 0 && !bare) fail("選中的模型均未通過 Responses API 探測。" );
   // 新模型依主要供應商的模型前綴命名；沿用的名稱只有仍是預設規則產生的才會補上前綴。
@@ -5371,7 +5420,7 @@ export function planSaveCombo(manifest, settings, catalog, input = {}) {
     entry.context_window = route.contextWindow;
     entry.max_context_window = route.contextWindow;
   }
-  Object.assign(entry, customSpeedTiers(route), catalogEffortFields(fixedReasoningEffort(route.upstreamModel) ? [] : route.efforts));
+  Object.assign(entry, customSpeedTiers(route), catalogEffortFields(route));
   entry.visibility = "list";
   entry.availability_nux = null;
   entry.upgrade = null;
@@ -5505,7 +5554,7 @@ export function planAddProvider(manifest, settings, catalog, templates, provider
     fail("新模型與供應商不一致，配置未改動。");
   }
   const nextProviders = [...providers, provider];
-  const routes = [...(settings.routes || []), ...newRoutes];
+  const routes = [...(settings.routes || []), ...newRoutes.map(withModeEfforts)];
   const officialModels = applyForcedVisibility(
     templates.models.filter((model) => !String(model.slug).startsWith("custom/")),
     settings.forceListedModels,
@@ -5734,14 +5783,15 @@ export function planClaudeCliModels(state, binary, models, contextWindow = 20000
     if (previous && outputLimit > contextWindow) fail("既有最大輸出超過新的上下文上限，請一併調整輸出設定。");
     // 重新設定時保留使用者手動取的名稱；自動名稱一律依目前的前綴重算。
     const manualName = previous?.displayName && !isAutoDisplayName(previous.displayName, previous, prefix) ? previous.displayName : null;
-    return normalizeFixedReasoningRoute({
+    return withModeEfforts(normalizeFixedReasoningRoute({
       pickerSlug: previous?.pickerSlug || pickerSlug(resolved, "claude-cli"), upstreamModel: resolved,
+      modeEfforts: previous?.modeEfforts,
       requestedModel: requested,
       displayName: manualName || `claude-cli/${resolved}`, providerId: "claude-cli", providerHost: "Claude Code（訂閱帳號）",
       transport: "claude-cli", translate: "anthropic", efforts: [...EFFORTS],
       contextWindow, maxOutputTokens: outputLimit,
       ...(defaultOutput ? { defaultMaxOutputTokens: defaultOutput } : {}),
-    });
+    }));
   }), prefix, state.settings.routes);
   const replaced = new Set(newRoutes.map((route) => route.pickerSlug));
   const routes = [...state.settings.routes.filter((route) => !replaced.has(route.pickerSlug)), ...newRoutes];
@@ -6292,7 +6342,7 @@ export function planUpdate(manifest, settings, installerVersion = INSTALLER_VERS
   if (!settings || typeof settings !== "object") return { ok: false, reason: "missing-settings" };
 
   if (!Array.isArray(settings.routes)) return { ok: false, reason: "no-routes" };
-  const updateRoute = (route) => normalizeFixedReasoningRoute(withDefaultModelPrefix(route));
+  const updateRoute = (route) => withModeEfforts(normalizeFixedReasoningRoute(withDefaultModelPrefix(route)));
   const routes = settings.routes.map(updateRoute);
   const providers = installedProviders(settings, manifest);
   // 只連接 Claude 訂閱時沒有 API 供應商，路由仍完整。
@@ -8318,6 +8368,7 @@ async function managerState() {
       fastProbe: typeof route.fastProbe === "string" ? route.fastProbe : null,
       fastManual: route.fastManual === true,
       effortsConfigurable: effortsConfigurable(route),
+      modeEfforts: modeEffortsFor(route),
       fixedEffort: route.transport === "antigravity-cli"
         ? (route.efforts.length ? null : fixedReasoningEffort(route.defaultCliModel)) : fixedReasoningEffort(route.upstreamModel),
       effortsManual: route.effortsManual === true,
@@ -8930,10 +8981,10 @@ async function managerSaveCombo(params = {}) {
   return { slug: route.pickerSlug, created: plan.created, backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
-async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts } = {}) {
+async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
   assertManagerWritable();
   const { manifest, settings, catalog } = requireInstallation();
-  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts });
+  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts });
   if (!plan.changed) {
     console.log("沒有任何變更。");
     return { changed: false };
@@ -10971,7 +11022,7 @@ async function managerAntigravityAdd({ models, firstInstall = false } = {}) {
       displayName: previous?.displayName || "antigravity-cli/" + id, upstreamModel: id, providerId: "antigravity-cli",
       providerHost: "Antigravity CLI", transport: "antigravity-cli", translate: "chat",
       efforts: efforts.length > 1 ? efforts : [], effortModels, defaultCliModel };
-  });
+  }).map(withModeEfforts);
   const slugs = new Set(added.map(route => route.pickerSlug));
   const routes = [...state.settings.routes.filter(route => !slugs.has(route.pickerSlug)), ...added];
   const official = state.catalog.models.filter(model => !model.slug.startsWith("custom/"));

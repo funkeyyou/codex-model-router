@@ -290,6 +290,10 @@ input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); c
 .panel.compact .compact-summary { color: var(--faint); font-size: 12.5px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel.compact .panel-body { border-top: 1px solid var(--border); }
 .field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.mode-efforts { padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; gap: 9px; }
+.mode-efforts[hidden] { display: none; }
+.mode-efforts .field-row { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
+.mode-efforts .field-row strong { font-weight: 600; color: var(--text); }
 input[type=text], input[type=password], input[type=number], input[type=search], input[type=url], select, textarea { width: 100%; padding: 8px 11px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--input); color: var(--text); font: inherit; }
 textarea { resize: vertical; min-height: 64px; }
 input::placeholder, textarea::placeholder { color: var(--placeholder); }
@@ -774,7 +778,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "選擇器 ID：{slug}": "Picker ID: {slug}",
 "上移": "Move up",
 "下移": "Move down",
-"修改名稱、上下文與輸出": "Edit name, context, and output",
+"修改名稱、推理強度、上下文與輸出": "Edit name, reasoning effort, context, and output",
 "修改": "Edit",
 "儲存模型順序": "Save model order",
 "每家供應商各自保存 API Key；主要供應商另外負責 Codex 內建的生圖請求。": "Each provider keeps its own API Key. The primary provider also handles Codex's built-in image generation requests.",
@@ -961,6 +965,13 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "勾選要在選擇器顯示的推理強度。上游不支援某個檔位時，可能被拒或落回模型預設。": "Select the reasoning efforts to show in the picker. If the provider doesn't support an effort, it may reject it or fall back to the model default.",
 "目前：手動設定，更新或重新探測時不會被覆蓋。": "Currently: set manually; updates and re-tests won't overwrite it.",
 "目前：探測結果。": "Currently: from testing.",
+"Codex 工作模式": "Codex modes",
+"自動分工": "Delegate tasks",
+"持續執行": "Keep working",
+"分別設定兩種模式送往上游的推理強度。一般對話沿用你在 Codex 選的檔位。": "Choose the reasoning effort sent to the provider for each mode. Regular chats keep the effort you select in Codex.",
+"若選擇器中沒有這兩種模式，請確認桌面版的「設定 → 一般」已啟用對應選項。": "If a mode is missing from the picker, check that it is enabled in Settings → General in the desktop app.",
+"請重新選擇強度": "Choose another effort",
+"請為 {mode} 選擇已勾選的推理強度。": "Choose an enabled reasoning effort for {mode}.",
 "固定為 {effort}": "Fixed at {effort}",
 "至少要保留一個推理強度。": "Keep at least one reasoning effort.",
 "選擇器會顯示 Fast（service_tier=priority）": "The picker shows Fast (service_tier=priority)",
@@ -1211,8 +1222,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "由上游決定：這個介面不送出輸出上限，因此不需要設定。": "Decided upstream: this interface doesn't send an output limit, so there's nothing to set.",
 "顯示名稱": "Display name",
 "只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。": "Only changes the name shown in the picker; the upstream model ID and picker ID stay the same.",
-"名稱與上下文不需要重新啟動路由器，重新啟動 {app} 後生效；修改輸出會重新啟動路由器，進行中的回應會短暫重新連線。": "Name and context don't need a router restart and take effect after restarting {app}. Changing output restarts the router, and active responses reconnect briefly.",
-"不重新探測、不重新啟動路由器；重新啟動 {app} 後生效。": "Nothing is re-probed and the router doesn't restart; takes effect after restarting {app}.",
+"修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
 "顯示名稱不能是空白。": "The display name can't be empty.",
 "修改模型：{name}": "Edit model: {name}",
 "查詢模型": "Fetch models",
@@ -1448,6 +1458,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 ["^模型 ID 格式無效：(.+)$", "Invalid model ID: $1"],
 ["^找不到供應商：(.+)$", "Provider not found: $1"],
 ["^所選模型不是已配置的自訂模型：(.+)$", "Not a configured custom model: $1"],
+["^Ultra 和 Persistent 只能選用這個模型已啟用的推理強度。$", "Choose an enabled reasoning effort for Ultra and Persistent."],
 ["^沒有選擇要刪除的模型。$", "No models selected for deletion."],
 ["^請填寫 API Key。$", "Enter an API Key."],
 ["^請填寫新的 API Key。$", "Enter the new API Key."],
@@ -1503,8 +1514,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "Key 只會以 Windows 憑證保護（DPAPI）加密儲存，不會寫進設定檔，也不會再顯示在頁面上。": "Key 只会以 Windows 数据保护（DPAPI）加密保存，不会写进配置文件，也不会再显示在页面上。"
 },
 "t2s": {
-"from": "丟並乾亂佇佈佔併來係倉個們側偵備傳僅價優儲兒內兩冊冪凍別刪則剛剝劃動務勢匯區協卻參員問啟單嗎嘗嚴國圍圖執報場塊壓壞夠夾實寧審寫寬將專尋對導屆層屬帳帶幀幾庫廠廣張強彈後徑從復恆惡態慣憑憶應戶拋捲掃掛採換損搶撐擁擇擊擋擔據擠擬擷擺攏攔攤敗數斂斷於時暫會東條棄極構標樣樹機檔檢檻欄權歡歷歸殘殺殼決沒況洩淨減測湊準溝滾滿潰濾瀏為無熱狀獨現環產畫異當疊發盡監確碼礎禦種稱積穩筆節範篩簡簽籤紀約納純級細紹終組結絕給統綁經維網綴緊緒線編緩縮總織繞繪繼續義聯聲聽脫腦腳臨與舊萬蓋藍處號衝補裝裡製複見規視覽觀觸訂計訊記設許診註詞詢試話該詳誌認語誤說誰調請論謂證識譜譯議護讀變讓負責貴費貼資賠質賴趨蹤軟軸較載輔輕輪輯輸轉迴這連週進運過達遞遠適遲遷選遺還邊邏郵鄰釋針鈕銀銷錄錨錯鍵鎖鏡鐘鑄鑰長門閉開閒間閘閱關陣陸隊階際隨險隱雖雙雜離難雲電靜韓響頁頂項順須預頭頻題額類顧顯風飄餘饋駐驗驟體麼點齊",
-"to": "丢并干乱伫布占并来系仓个们侧侦备传仅价优储儿内两册幂冻别删则刚剥划动务势汇区协却参员问启单吗尝严国围图执报场块压坏够夹实宁审写宽将专寻对导届层属帐带帧几库厂广张强弹后径从复恒恶态惯凭忆应户抛卷扫挂采换损抢撑拥择击挡担据挤拟撷摆拢拦摊败数敛断于时暂会东条弃极构标样树机档检槛栏权欢历归残杀壳决没况泄净减测凑准沟滚满溃滤浏为无热状独现环产画异当叠发尽监确码础御种称积稳笔节范筛简签签纪约纳纯级细绍终组结绝给统绑经维网缀紧绪线编缓缩总织绕绘继续义联声听脱脑脚临与旧万盖蓝处号冲补装里制复见规视览观触订计讯记设许诊注词询试话该详志认语误说谁调请论谓证识谱译议护读变让负责贵费贴资赔质赖趋踪软轴较载辅轻轮辑输转回这连周进运过达递远适迟迁选遗还边逻邮邻释针钮银销录锚错键锁镜钟铸钥长门闭开闲间闸阅关阵陆队阶际随险隐虽双杂离难云电静韩响页顶项顺须预头频题额类顾显风飘余馈驻验骤体么点齐",
+"from": "丟並乾亂佇佈佔併來係倉個們側偵備傳僅價優儲兒內兩冊冪凍別刪則剛剝劃動務勢匯區協卻參員問啟單嗎嘗嚴國圍圖執報場塊壓壞夠夾實寧審寫寬將專尋對導屆層屬帳帶幀幾庫廠廣張強彈後徑從復恆惡態慣憑憶應戶拋捲掃掛採換損搶撐擁擇擊擋擔據擠擬擷擺攏攔攤敗數斂斷於時暫會東條棄極構標樣樹機檔檢檻欄權歡歷歸殘殺殼決沒況洩淨減測湊準溝滾滿潰濾瀏為無熱狀獨現環產畫異當疊發盡監確碼礎禦種稱積穩筆節範篩簡簽籤紀約納純級細紹終組結絕給統綁經維網綴緊緒線編緩縮總織繞繪繼續義聯聲聽脫腦腳臨與舊萬蓋藍處號衝補裝裡製複見規視覽觀觸訂計訊記設許診註詞詢試話該詳誌認語誤說誰調請論謂證識譜譯議護讀變讓負責貴費貼資賠質賴趨蹤軟軸較載輔輕輪輯輸轉迴這連週進運過達遞遠適遲遷選遺還邊邏郵鄰釋針鈕銀銷錄錨錯鍵鎖鏡鐘鑄鑰長門閉開閒間閘閱關陣陸隊階際隨險隱雖雙雜離難雲電靜韓響頁頂項順須預頭頻題額類顧顯風餘饋駐驗驟體麼點齊",
+"to": "丢并干乱伫布占并来系仓个们侧侦备传仅价优储儿内两册幂冻别删则刚剥划动务势汇区协却参员问启单吗尝严国围图执报场块压坏够夹实宁审写宽将专寻对导届层属帐带帧几库厂广张强弹后径从复恒恶态惯凭忆应户抛卷扫挂采换损抢撑拥择击挡担据挤拟撷摆拢拦摊败数敛断于时暂会东条弃极构标样树机档检槛栏权欢历归残杀壳决没况泄净减测凑准沟滚满溃滤浏为无热状独现环产画异当叠发尽监确码础御种称积稳笔节范筛简签签纪约纳纯级细绍终组结绝给统绑经维网缀紧绪线编缓缩总织绕绘继续义联声听脱脑脚临与旧万盖蓝处号冲补装里制复见规视览观触订计讯记设许诊注词询试话该详志认语误说谁调请论谓证识谱译议护读变让负责贵费贴资赔质赖趋踪软轴较载辅轻轮辑输转回这连周进运过达递远适迟迁选遗还边逻邮邻释针钮银销录锚错键锁镜钟铸钥长门闭开闲间闸阅关阵陆队阶际随险隐虽双杂离难云电静韩响页顶项顺须预头频题额类顾显风余馈驻验骤体么点齐",
 "phrases": {
 "程式碼": "代码",
 "原始碼": "源代码",
@@ -2891,6 +2902,9 @@ function limitsCell(model) {
 function modelRow(model, index, count, blocked, { reorder, stats }) {
   const isDefault = state.config && state.config.model === model.slug;
   const reasoning = model.fixedEffort ? t("固定為 {effort}", { effort: model.fixedEffort }) : effortText(model.efforts);
+  const modes = model.modeEfforts;
+  const effortHint = [model.fixedEffort ? reasoning : (model.efforts || []).join(", "),
+    modes && ("Ultra → " + modes.ultra), modes && ("Persistent → " + modes.persistent)].filter(Boolean).join("\n");
   const handle = h("span", {
     class: "drag-handle" + (reorder ? "" : " disabled"), title: reorder ? t("按住拖曳調整順序") : null, "aria-hidden": "true",
   }, icon("grip"));
@@ -2911,15 +2925,15 @@ function modelRow(model, index, count, blocked, { reorder, stats }) {
       h("div", { class: "model-sub", text: sub, title: sub + "\n" + t("選擇器 ID：{slug}", { slug: model.slug }) }),
       h("div", { class: "model-meta" }, transportChip(model.transport),
         model.fast ? h("span", { class: "chip violet", text: "Fast", title: t("選擇器會顯示 Fast（service_tier=priority）") }) : null,
-        h("span", { class: "faint", text: reasoning }))))),
+        h("span", { class: "faint", text: reasoning, title: effortHint }))))),
     h("td", { class: "col-transport" }, transportChip(model.transport),
-      h("div", { class: "cell-sub", text: reasoning, title: model.fixedEffort ? reasoning : (model.efforts || []).join(", ") })),
+      h("div", { class: "cell-sub", text: reasoning, title: effortHint })),
     limitsCell(model),
     ...modelStatCells(stats),
     h("td", { class: "tight" }, h("div", { class: "row-actions" },
       h("button", { type: "button", class: "icon-button nudge", title: t("上移"), "aria-label": t("上移"), disabled: !reorder || index === 0, onclick: () => nudgeModel(model.slug, -1) }, icon("up")),
       h("button", { type: "button", class: "icon-button nudge", title: t("下移"), "aria-label": t("下移"), disabled: !reorder || index === count - 1, onclick: () => nudgeModel(model.slug, 1) }, icon("down")),
-      h("button", { type: "button", class: "icon-button", title: model.combo ? t("修改組合的大腦、雙手與驗收") : t("修改名稱、上下文與輸出"),
+      h("button", { type: "button", class: "icon-button", title: model.combo ? t("修改組合的大腦、雙手與驗收") : t("修改名稱、推理強度、上下文與輸出"),
         "aria-label": t("修改"), disabled: blocked, onclick: () => (model.combo ? openComboEditor(model) : openEditModel(model)) }, icon("edit")))));
   if (reorder) attachDrag(handle, row, model.slug);
   return row;
@@ -5148,6 +5162,54 @@ function fastStatusText(model) {
   }
 }
 
+function modeEffortFields(model, boxes) {
+  const fields = [
+    { key: "ultra", name: "Ultra", note: t("自動分工") },
+    { key: "persistent", name: "Persistent", note: t("持續執行") },
+  ].map(field => ({ ...field, selected: model.modeEfforts?.[field.key],
+    select: h("select", { name: field.key, "aria-label": field.name }) }));
+  const warning = h("span", { class: "hint warn", role: "alert", hidden: true });
+  const node = h("div", { class: "field mode-efforts", role: "group", "aria-label": t("Codex 工作模式") },
+    h("div", { class: "field-row" }, fields.map(({ name, note, select }) =>
+      h("label", { class: "field" }, h("span", {}, h("strong", { text: name }), " · ", note), select))),
+    warning,
+    h("span", { class: "hint", text: t("分別設定兩種模式送往上游的推理強度。一般對話沿用你在 Codex 選的檔位。") }),
+    h("span", { class: "hint", text: t("若選擇器中沒有這兩種模式，請確認桌面版的「設定 → 一般」已啟用對應選項。") }));
+  const available = () => boxes ? boxes.filter(({ box }) => box.checked).map(({ effort }) => effort) : model.efforts || [];
+  const validate = () => {
+    const missing = fields.find(({ select }) => !select.value);
+    warning.hidden = !missing;
+    warning.textContent = missing ? t("請為 {mode} 選擇已勾選的推理強度。", { mode: missing.name }) : "";
+    return missing;
+  };
+  const refresh = () => {
+    const efforts = available();
+    node.hidden = !efforts.length || Boolean(model.fixedEffort);
+    for (const field of fields) {
+      const valid = efforts.includes(field.selected);
+      const options = efforts.map(value => h("option", { value, selected: value === field.selected, text: value }));
+      if (!valid) options.unshift(h("option", { value: "", disabled: true, selected: true, text: t("請重新選擇強度") }));
+      field.select.replaceChildren(...options);
+    }
+    validate();
+  };
+  for (const field of fields) field.select.addEventListener("change", () => {
+    field.selected = field.select.value;
+    validate();
+  });
+  for (const { box } of boxes || []) box.addEventListener("change", refresh);
+  refresh();
+  return { node, available, read(params) {
+    if (node.hidden) return true;
+    const missing = validate();
+    if (missing) { missing.select.focus(); return false; }
+    for (const { key, select } of fields) {
+      if (select.value !== model.modeEfforts?.[key]) (params.modeEfforts ??= {})[key] = select.value;
+    }
+    return true;
+  } };
+}
+
 function openEditModel(model) {
   const maxContext = model.transport === "claude-cli" ? 1000000 : TOKEN_LIMITS.maxContext;
   const name = h("input", { type: "text", value: model.displayName, maxlength: "80" });
@@ -5192,16 +5254,16 @@ function openEditModel(model) {
       ...effortBoxes.map(({ effort, box }) => h("label", { class: "check-line" }, box, h("span", { class: "mono", text: effort })))),
     h("span", { class: "hint", text: model.effortsManual ? t("目前：手動設定，更新或重新探測時不會被覆蓋。") : t("目前：探測結果。") }),
     h("span", { class: "hint", text: t("勾選要在選擇器顯示的推理強度。上游不支援某個檔位時，可能被拒或落回模型預設。") })) : null;
+  const modes = modeEffortFields(model, effortBoxes);
   const body = [
     h("label", { class: "field" }, h("span", { text: t("顯示名稱") }), name, h("span", { class: "hint", text: t("只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。") })),
     limits.nodes,
     effortField,
+    modes.node,
     fastField,
     globalContextBanner(),
     info,
-    paragraph(model.outputConfigurable
-      ? t("名稱與上下文不需要重新啟動路由器，重新啟動 {app} 後生效；修改輸出會重新啟動路由器，進行中的回應會短暫重新連線。", { app: desktopName() })
-      : t("不重新探測、不重新啟動路由器；重新啟動 {app} 後生效。", { app: desktopName() }), "note"),
+    paragraph(t("修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
   ];
   const modal = openModal({ title: t("修改模型"), body });
   modal.setFoot(h("span", { class: "grow" }),
@@ -5212,22 +5274,24 @@ function openEditModel(model) {
       const result = limits.read();
       if (result.error) { toast(result.error, "error"); return; }
       // 只送出有變動的值：沒動過的上下文維持原本的來源，沒動過的輸出也不會重啟路由器。
-      const params = { slug: model.slug, displayName };
+      const params = {};
+      if (displayName !== model.displayName) params.displayName = displayName;
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
       if (effortBoxes) {
-        const efforts = effortBoxes.filter(({ box }) => box.checked).map(({ effort }) => effort);
-        if (efforts.length === 0) { toast(t("至少要保留一個推理強度。"), "error"); return; }
+        const efforts = modes.available();
+        if (!efforts.length && model.efforts?.length) { toast(t("至少要保留一個推理強度。"), "error"); return; }
         if (efforts.join(",") !== (model.efforts || []).join(",")) params.efforts = efforts;
       }
-      if (displayName === model.displayName && !("contextWindow" in params) && !("maxOutputTokens" in params) && !("fast" in params) && !("efforts" in params)) {
+      if (!modes.read(params)) return;
+      if (!Object.keys(params).length) {
         modal.close();
         toast(t("沒有任何變更。"));
         return;
       }
       modal.close();
-      runJob("edit-model", params, { title: t("修改模型：{name}", { name: displayName }) });
+      runJob("edit-model", { slug: model.slug, ...params }, { title: t("修改模型：{name}", { name: displayName }) });
     } }));
 }
 

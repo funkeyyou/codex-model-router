@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.18";
+const INSTALLER_VERSION = "1.50.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -128,6 +128,8 @@ const EFFORT_DESCRIPTIONS = {
   high: "為複雜任務提供更深入的推理",
   xhigh: "為高難度任務提供超高推理深度",
   max: "最高推理深度",
+  ultra: "由 Codex 主動分派子 Agent 平行工作",
+  persistent: "持續執行長時間任務，等待後自動接續",
 };
 
 const env = process.env;
@@ -2284,6 +2286,7 @@ function normalizeFixedReasoningRoute(route) {
   if (route.transport === "antigravity-cli" || !fixedReasoningEffort(route.upstreamModel)) return route;
   const updated = { ...route, efforts: [], stripReasoning: true, fixedReasoning: true };
   delete updated.effortsManual;
+  delete updated.modeEfforts;
   return updated;
 }
 
@@ -3088,9 +3091,9 @@ export function refreshCustomCatalogCapabilities(catalog, routes) {
     const route = bySlug.get(model.slug);
     if (!route) return model;
     const tiers = customSpeedTiers(route);
-    const effortFields = route.transport === "antigravity-cli"
-      ? { ...catalogEffortFields(route.efforts), input_modalities: ANTIGRAVITY_INPUT_MODALITIES }
-      : fixedReasoningEffort(route.upstreamModel) ? catalogEffortFields([]) : {};
+    const effortFields = Array.isArray(route.efforts) || fixedReasoningEffort(route.upstreamModel)
+      ? catalogEffortFields(route, model.default_reasoning_level) : {};
+    if (route.transport === "antigravity-cli") effortFields.input_modalities = ANTIGRAVITY_INPUT_MODALITIES;
     // 沒有官方模板可對照（獨立模式）時不動既有值；沒有這個欄位等同關閉，需要開啟才補上。
     const template = catalogTemplateFor(officialModels, route);
     const toolSearch = template ? customToolSearch(route, model, template) : false;
@@ -3193,7 +3196,8 @@ export function planAddModels(manifest, settings, catalog, templates, provider, 
   if (newRoutes.some((route) => routeProviderId(route) !== provider.id)) fail("新模型與供應商不一致，配置未改動。");
   const existing = new Set(settings.routes.map((route) => route.pickerSlug));
   // 供應商設了模型前綴時，新模型的自動名稱跟著前綴走，與既有模型一致。
-  const added = applyModelPrefix(newRoutes.filter((route) => !existing.has(route.pickerSlug)), current.modelPrefix, settings.routes);
+  const added = applyModelPrefix(newRoutes.filter((route) => !existing.has(route.pickerSlug)), current.modelPrefix, settings.routes)
+    .map(withModeEfforts);
   if (added.length === 0) fail("所選模型都已配置，配置未改動。");
   const routes = [...settings.routes, ...added];
   const officialModels = applyForcedVisibility(
@@ -3317,10 +3321,8 @@ export function describeRouteLimits(route) {
   return `上下文 ${context ? context.toLocaleString("en-US") : "沿用模板"}，輸出 ${output ? output.toLocaleString("en-US") : "由上游決定"}`;
 }
 
-// 修改選擇器顯示名稱、上下文上限與輸出上限。名稱與上下文只影響模型目錄，路由器轉發時
-// 用不到，不必重啟；輸出上限由路由器在轉送 Claude 請求時套用，改了要重啟路由器才會生效
-// （restartRouter）。上游 ID、選擇器 ID、推理強度與憑證一律不變。
-export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts } = {}) {
+// 名稱與上下文只影響目錄。路由器在轉送時還會讀取輸出上限、Fast 和推理設定。
+export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
   if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
     fail("安裝設定或模型目錄不完整，無法修改模型。");
   }
@@ -3351,6 +3353,17 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
     }
   }
 
+  const nextRoute = { ...route, ...effortsPatch };
+  if (modeEfforts !== undefined) {
+    if (!modeEffortsFor(nextRoute) || !modeEfforts || typeof modeEfforts !== "object" || Array.isArray(modeEfforts) ||
+        !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) =>
+          !["ultra", "persistent"].includes(mode) || !EFFORTS.includes(effort) || !nextRoute.efforts.includes(effort))) {
+      fail("Ultra 和 Persistent 只能選用這個模型已啟用的推理強度。");
+    }
+    nextRoute.modeEfforts = { ...route.modeEfforts, ...modeEfforts };
+  }
+  const modes = modeEffortsFor(nextRoute);
+  const modesChanged = !isDeepStrictEqual(modes, modeEffortsFor(route));
   let name = entry.display_name || route.displayName || route.upstreamModel;
   if (displayName !== undefined && displayName !== null) {
     name = String(displayName).replace(/\s+/g, " ").trim();
@@ -3399,16 +3412,20 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const fastChanged = Boolean(fastPatch) && (route.fast !== fast || route.fastManual !== true);
   const editRoute = (item) => item.pickerSlug !== slug ? item : {
     ...item, displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
-    ...(fastChanged ? fastPatch : {}), ...(effortsPatch || {}),
+    ...(fastChanged ? fastPatch : {}), ...effortsPatch,
+    ...(modes && (modesChanged || effortsPatch) ? { modeEfforts: modes } : {}),
   };
   const routes = settings.routes.map(editRoute);
   const tiers = fastChanged ? customSpeedTiers({ ...route, ...fastPatch }) : {};
-  const effortsChanged = Boolean(effortsPatch);
+  const effortFields = effortsPatch || modesChanged ? catalogEffortFields(nextRoute, entry.default_reasoning_level) : {};
+  // Persistent 的轉換只在路由器發生，只有目錄實際變更才提示使用者重啟桌面版。
+  const catalogEffortsChanged = Object.entries(effortFields).some(([key, value]) => !isDeepStrictEqual(entry[key], value));
+  const effortsChanged = Boolean(effortsPatch) || modesChanged;
   return {
     changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged,
     // 路由器依 route.efforts 夾住請求的檔位，改了要重啟才會套用。
     restartRouter: outputChanged || fastChanged || effortsChanged,
-    restartDesktop: nameChanged || contextChanged || routeContextChanged || fastChanged || effortsChanged,
+    restartDesktop: nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
     settings: { ...settings, routes },
     manifest: { ...manifest, routes: Array.isArray(manifest.routes) ? manifest.routes.map(editRoute) : routes },
     catalog: {
@@ -3423,7 +3440,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
         } : {}),
         ...(outputChanged && outputPatch.maxOutputTokens ? { max_output_tokens: outputPatch.maxOutputTokens } : {}),
         ...tiers,
-        ...(effortsChanged ? catalogEffortFields(effortsPatch.efforts) : {}),
+        ...effortFields,
       }),
     },
   };
@@ -3434,10 +3451,39 @@ export function effortsConfigurable(route) {
     && !fixedReasoningEffort(route?.upstreamModel);
 }
 
-function catalogEffortFields(efforts) {
+// 兩種工作模式只在 Codex 選擇器宣告，不能加入探測清單、預設深度或 CLI 的模型 ID。
+// Ultra 在 Codex 端解析為 multi_agent_reasoning_effort，Persistent 在請求端會變成 disabled。
+export function modeEffortsFor(route) {
+  if (!route || route.transport === "combo" || route.fixedReasoning || route.stripReasoning ||
+      (route.transport !== "antigravity-cli" && fixedReasoningEffort(route.upstreamModel)) ||
+      !Array.isArray(route.efforts)) return null;
+  const available = EFFORTS.filter(effort => route.efforts.includes(effort));
+  if (!available.length) return null;
+  const prefer = (...choices) => choices.find(effort => available.includes(effort)) ?? available.at(-1);
+  const claude = route.translate === "anthropic" || /claude/i.test(route.upstreamModel);
   return {
-    default_reasoning_level: defaultEffort(efforts),
-    supported_reasoning_levels: efforts.map((effort) => ({ effort, description: EFFORT_DESCRIPTIONS[effort] })),
+    ultra: prefer(route.modeEfforts?.ultra, claude ? "max" : "xhigh"),
+    persistent: prefer(route.modeEfforts?.persistent, "high", "medium", "low", "xhigh"),
+  };
+}
+
+function withModeEfforts(route) {
+  const modeEfforts = modeEffortsFor(route);
+  if (modeEfforts) return isDeepStrictEqual(modeEfforts, route.modeEfforts) ? route : { ...route, modeEfforts };
+  if (!route.modeEfforts) return route;
+  const { modeEfforts: _old, ...rest } = route;
+  return rest;
+}
+
+function catalogEffortFields(route, previousDefault) {
+  const fixed = route.transport !== "antigravity-cli" && fixedReasoningEffort(route.upstreamModel);
+  const efforts = fixed || route.fixedReasoning || route.stripReasoning ? [] : route.efforts || [];
+  const modes = modeEffortsFor(route);
+  const levels = modes ? [...efforts, "ultra", "persistent"] : efforts;
+  return {
+    default_reasoning_level: efforts.includes(previousDefault) ? previousDefault : defaultEffort(efforts),
+    supported_reasoning_levels: levels.map((effort) => ({ effort, description: EFFORT_DESCRIPTIONS[effort] })),
+    ...(modes ? { multi_agent_reasoning_effort: modes.ultra } : {}),
   };
 }
 
@@ -3485,7 +3531,7 @@ export function customCatalogEntry(officialModels, route, index) {
   entry.description = `${route.upstreamModel}，由 ${route.providerHost} 提供`;
   if (entry.base_instructions !== undefined) entry.base_instructions = modelIdentityInstructions(entry.base_instructions, route);
   if (entry.model_messages !== undefined) entry.model_messages = modelIdentityMessages(entry.model_messages, route);
-  Object.assign(entry, catalogEffortFields(route.transport !== "antigravity-cli" && fixedReasoningEffort(route.upstreamModel) ? [] : route.efforts));
+  Object.assign(entry, catalogEffortFields(route));
   entry.priority =
     Math.max(0, ...officialModels.map((model) => Number(model.priority || 0))) +
     index +
@@ -4561,8 +4607,11 @@ export function resolveRouteWithPrevious(outcome, previous) {
 // 使用者在管理頁手動改過推理強度的，重新探測時沿用手動設定。
 export function keepManualEfforts(route, previous) {
   if (fixedReasoningEffort(route.upstreamModel)) return normalizeFixedReasoningRoute(route);
-  if (!previous?.effortsManual || route === previous || !Array.isArray(previous.efforts)) return route;
-  return { ...route, efforts: [...previous.efforts], stripReasoning: false, effortsManual: true };
+  if (!previous || route === previous) return route;
+  const next = previous.effortsManual && Array.isArray(previous.efforts)
+    ? { ...route, efforts: [...previous.efforts], stripReasoning: false, effortsManual: true }
+    : route;
+  return previous.modeEfforts ? withModeEfforts({ ...next, modeEfforts: previous.modeEfforts }) : next;
 }
 
 // 重新探測時保留 Fast 設定：使用者手動切過的一律沿用；這次問不到（unknown）時沿用上次結果。
@@ -4969,7 +5018,7 @@ async function install(preset = null) {
     const previousName = previousRoutes.get(model)?.displayName;
     const named = withDefaultModelPrefix(previousName && kept !== "model" ? { ...route, displayName: previousName } : route);
     const cap = lookupModelCapabilities(model, modelsDevIndex);
-    routes.push(preset?.defaults ? applyNewModelDefaults(named, preset.defaults, cap) : named);
+    routes.push(withModeEfforts(preset?.defaults ? applyNewModelDefaults(named, preset.defaults, cap) : named));
   }
   if (routes.length === 0 && !bare) fail("選中的模型均未通過 Responses API 探測。" );
   // 新模型依主要供應商的模型前綴命名；沿用的名稱只有仍是預設規則產生的才會補上前綴。
@@ -5449,7 +5498,7 @@ export function planSaveCombo(manifest, settings, catalog, input = {}) {
     entry.context_window = route.contextWindow;
     entry.max_context_window = route.contextWindow;
   }
-  Object.assign(entry, customSpeedTiers(route), catalogEffortFields(fixedReasoningEffort(route.upstreamModel) ? [] : route.efforts));
+  Object.assign(entry, customSpeedTiers(route), catalogEffortFields(route));
   entry.visibility = "list";
   entry.availability_nux = null;
   entry.upgrade = null;
@@ -5583,7 +5632,7 @@ export function planAddProvider(manifest, settings, catalog, templates, provider
     fail("新模型與供應商不一致，配置未改動。");
   }
   const nextProviders = [...providers, provider];
-  const routes = [...(settings.routes || []), ...newRoutes];
+  const routes = [...(settings.routes || []), ...newRoutes.map(withModeEfforts)];
   const officialModels = applyForcedVisibility(
     templates.models.filter((model) => !String(model.slug).startsWith("custom/")),
     settings.forceListedModels,
@@ -5812,14 +5861,15 @@ export function planClaudeCliModels(state, binary, models, contextWindow = 20000
     if (previous && outputLimit > contextWindow) fail("既有最大輸出超過新的上下文上限，請一併調整輸出設定。");
     // 重新設定時保留使用者手動取的名稱；自動名稱一律依目前的前綴重算。
     const manualName = previous?.displayName && !isAutoDisplayName(previous.displayName, previous, prefix) ? previous.displayName : null;
-    return normalizeFixedReasoningRoute({
+    return withModeEfforts(normalizeFixedReasoningRoute({
       pickerSlug: previous?.pickerSlug || pickerSlug(resolved, "claude-cli"), upstreamModel: resolved,
+      modeEfforts: previous?.modeEfforts,
       requestedModel: requested,
       displayName: manualName || `claude-cli/${resolved}`, providerId: "claude-cli", providerHost: "Claude Code（訂閱帳號）",
       transport: "claude-cli", translate: "anthropic", efforts: [...EFFORTS],
       contextWindow, maxOutputTokens: outputLimit,
       ...(defaultOutput ? { defaultMaxOutputTokens: defaultOutput } : {}),
-    });
+    }));
   }), prefix, state.settings.routes);
   const replaced = new Set(newRoutes.map((route) => route.pickerSlug));
   const routes = [...state.settings.routes.filter((route) => !replaced.has(route.pickerSlug)), ...newRoutes];
@@ -6370,7 +6420,7 @@ export function planUpdate(manifest, settings, installerVersion = INSTALLER_VERS
   if (!settings || typeof settings !== "object") return { ok: false, reason: "missing-settings" };
 
   if (!Array.isArray(settings.routes)) return { ok: false, reason: "no-routes" };
-  const updateRoute = (route) => normalizeFixedReasoningRoute(withDefaultModelPrefix(route));
+  const updateRoute = (route) => withModeEfforts(normalizeFixedReasoningRoute(withDefaultModelPrefix(route)));
   const routes = settings.routes.map(updateRoute);
   const providers = installedProviders(settings, manifest);
   // 只連接 Claude 訂閱時沒有 API 供應商，路由仍完整。
@@ -8396,6 +8446,7 @@ async function managerState() {
       fastProbe: typeof route.fastProbe === "string" ? route.fastProbe : null,
       fastManual: route.fastManual === true,
       effortsConfigurable: effortsConfigurable(route),
+      modeEfforts: modeEffortsFor(route),
       fixedEffort: route.transport === "antigravity-cli"
         ? (route.efforts.length ? null : fixedReasoningEffort(route.defaultCliModel)) : fixedReasoningEffort(route.upstreamModel),
       effortsManual: route.effortsManual === true,
@@ -9008,10 +9059,10 @@ async function managerSaveCombo(params = {}) {
   return { slug: route.pickerSlug, created: plan.created, backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
-async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts } = {}) {
+async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
   assertManagerWritable();
   const { manifest, settings, catalog } = requireInstallation();
-  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts });
+  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts });
   if (!plan.changed) {
     console.log("沒有任何變更。");
     return { changed: false };
@@ -11049,7 +11100,7 @@ async function managerAntigravityAdd({ models, firstInstall = false } = {}) {
       displayName: previous?.displayName || "antigravity-cli/" + id, upstreamModel: id, providerId: "antigravity-cli",
       providerHost: "Antigravity CLI", transport: "antigravity-cli", translate: "chat",
       efforts: efforts.length > 1 ? efforts : [], effortModels, defaultCliModel };
-  });
+  }).map(withModeEfforts);
   const slugs = new Set(added.map(route => route.pickerSlug));
   const routes = [...state.settings.routes.filter(route => !slugs.has(route.pickerSlug)), ...added];
   const official = state.catalog.models.filter(model => !model.slug.startsWith("custom/"));
@@ -15370,8 +15421,26 @@ export function rewriteCustomBody(body, route) {
     if (body?.reasoning) stats.reasoningRewrites += 1;
     return rewritten;
   }
+  // Codex 通常已把 Ultra 換成目錄指定的深度，Persistent 則在 Responses 線上使用 disabled。
+  // 也接受直接指定模式的客戶端。一般檔位（包括和 Ultra 同深度的請求）照舊。
+  const modeEffort = (value) => {
+    const mapped = value === "ultra" ? route.modeEfforts?.ultra
+      : value === "persistent" || value === "disabled" ? route.modeEfforts?.persistent : null;
+    return mapped && route.efforts.includes(mapped) ? mapped : null;
+  };
+  // 原生 Responses 保留 configuration_update 及其位置；Chat 和 Claude 已在轉譯前取出最後一筆。
+  if (route.modeEfforts && Array.isArray(body.input)) {
+    for (const [index, item] of body.input.entries()) {
+      if (item?.type !== "configuration_update") continue;
+      const effort = modeEffort(item.reasoning?.effort);
+      if (!effort) continue;
+      if (rewritten.input === body.input) rewritten.input = body.input.slice();
+      rewritten.input[index] = { ...item, reasoning: { ...item.reasoning, effort } };
+      stats.reasoningRewrites += 1;
+    }
+  }
   if (requestedEffort && !route.efforts.includes(requestedEffort)) {
-    const effort = fallbackEffort(route.efforts);
+    const effort = modeEffort(requestedEffort) || fallbackEffort(route.efforts);
     rewritten.reasoning = effort ? { ...body.reasoning, effort } : undefined;
     stats.reasoningRewrites += 1;
   }
@@ -17144,7 +17213,7 @@ export async function fetchModelUpstream(
       // 部分閘道的 Responses 相容層對 Claude 有缺陷，改走原生 /messages 並本機轉譯。
       const { request: anthropicRequest, freeform, toolTargets, compaction, imagesOmitted,
         thinkingTrimmed, toolContext, toolOutputsMerged, lateToolOutputs,
-        toolResultsReordered } = toAnthropicRequest(route.fixedReasoning ? outboundBodyObject : effectiveBody, route);
+        toolResultsReordered } = toAnthropicRequest(outboundBodyObject, route);
       if (imagesOmitted > 0) stats.imagesOmitted += imagesOmitted;
       if (thinkingTrimmed > 0) stats.trailingThinkingTrimmed += thinkingTrimmed;
       // 同一個 call_id 的多筆輸出（例如 Code Mode 的 notify()）如何被收斂成
@@ -19259,8 +19328,7 @@ const EFFORT_BUDGET = {
   xhigh: 24576,
   max: 32768,
   // Codex 的 ultra 帶「自動任務委派」語意，Claude 這側無對應概念。
-  // 路由不對外宣告 ultra，但全域 model_reasoning_effort 可能飄進來，
-  // 因此仍需對應一個預算，否則會靜默地完全不送 thinking。
+  // 路由器已將模式換成選定的深度。保留舊客戶端單獨使用轉譯器時的預算。
   ultra: 49152,
 };
 const DEFAULT_MAX_TOKENS = 32000;
@@ -25651,6 +25719,10 @@ input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); c
 .panel.compact .compact-summary { color: var(--faint); font-size: 12.5px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel.compact .panel-body { border-top: 1px solid var(--border); }
 .field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.mode-efforts { padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; gap: 9px; }
+.mode-efforts[hidden] { display: none; }
+.mode-efforts .field-row { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
+.mode-efforts .field-row strong { font-weight: 600; color: var(--text); }
 input[type=text], input[type=password], input[type=number], input[type=search], input[type=url], select, textarea { width: 100%; padding: 8px 11px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--input); color: var(--text); font: inherit; }
 textarea { resize: vertical; min-height: 64px; }
 input::placeholder, textarea::placeholder { color: var(--placeholder); }
@@ -26135,7 +26207,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "選擇器 ID：{slug}": "Picker ID: {slug}",
 "上移": "Move up",
 "下移": "Move down",
-"修改名稱、上下文與輸出": "Edit name, context, and output",
+"修改名稱、推理強度、上下文與輸出": "Edit name, reasoning effort, context, and output",
 "修改": "Edit",
 "儲存模型順序": "Save model order",
 "每家供應商各自保存 API Key；主要供應商另外負責 Codex 內建的生圖請求。": "Each provider keeps its own API Key. The primary provider also handles Codex's built-in image generation requests.",
@@ -26322,6 +26394,13 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "勾選要在選擇器顯示的推理強度。上游不支援某個檔位時，可能被拒或落回模型預設。": "Select the reasoning efforts to show in the picker. If the provider doesn't support an effort, it may reject it or fall back to the model default.",
 "目前：手動設定，更新或重新探測時不會被覆蓋。": "Currently: set manually; updates and re-tests won't overwrite it.",
 "目前：探測結果。": "Currently: from testing.",
+"Codex 工作模式": "Codex modes",
+"自動分工": "Delegate tasks",
+"持續執行": "Keep working",
+"分別設定兩種模式送往上游的推理強度。一般對話沿用你在 Codex 選的檔位。": "Choose the reasoning effort sent to the provider for each mode. Regular chats keep the effort you select in Codex.",
+"若選擇器中沒有這兩種模式，請確認桌面版的「設定 → 一般」已啟用對應選項。": "If a mode is missing from the picker, check that it is enabled in Settings → General in the desktop app.",
+"請重新選擇強度": "Choose another effort",
+"請為 {mode} 選擇已勾選的推理強度。": "Choose an enabled reasoning effort for {mode}.",
 "固定為 {effort}": "Fixed at {effort}",
 "至少要保留一個推理強度。": "Keep at least one reasoning effort.",
 "選擇器會顯示 Fast（service_tier=priority）": "The picker shows Fast (service_tier=priority)",
@@ -26572,8 +26651,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "由上游決定：這個介面不送出輸出上限，因此不需要設定。": "Decided upstream: this interface doesn't send an output limit, so there's nothing to set.",
 "顯示名稱": "Display name",
 "只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。": "Only changes the name shown in the picker; the upstream model ID and picker ID stay the same.",
-"名稱與上下文不需要重新啟動路由器，重新啟動 {app} 後生效；修改輸出會重新啟動路由器，進行中的回應會短暫重新連線。": "Name and context don't need a router restart and take effect after restarting {app}. Changing output restarts the router, and active responses reconnect briefly.",
-"不重新探測、不重新啟動路由器；重新啟動 {app} 後生效。": "Nothing is re-probed and the router doesn't restart; takes effect after restarting {app}.",
+"修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
 "顯示名稱不能是空白。": "The display name can't be empty.",
 "修改模型：{name}": "Edit model: {name}",
 "查詢模型": "Fetch models",
@@ -26809,6 +26887,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 ["^模型 ID 格式無效：(.+)$", "Invalid model ID: $1"],
 ["^找不到供應商：(.+)$", "Provider not found: $1"],
 ["^所選模型不是已配置的自訂模型：(.+)$", "Not a configured custom model: $1"],
+["^Ultra 和 Persistent 只能選用這個模型已啟用的推理強度。$", "Choose an enabled reasoning effort for Ultra and Persistent."],
 ["^沒有選擇要刪除的模型。$", "No models selected for deletion."],
 ["^請填寫 API Key。$", "Enter an API Key."],
 ["^請填寫新的 API Key。$", "Enter the new API Key."],
@@ -26864,8 +26943,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "Key 只會以 Windows 憑證保護（DPAPI）加密儲存，不會寫進設定檔，也不會再顯示在頁面上。": "Key 只会以 Windows 数据保护（DPAPI）加密保存，不会写进配置文件，也不会再显示在页面上。"
 },
 "t2s": {
-"from": "丟並乾亂佇佈佔併來係倉個們側偵備傳僅價優儲兒內兩冊冪凍別刪則剛剝劃動務勢匯區協卻參員問啟單嗎嘗嚴國圍圖執報場塊壓壞夠夾實寧審寫寬將專尋對導屆層屬帳帶幀幾庫廠廣張強彈後徑從復恆惡態慣憑憶應戶拋捲掃掛採換損搶撐擁擇擊擋擔據擠擬擷擺攏攔攤敗數斂斷於時暫會東條棄極構標樣樹機檔檢檻欄權歡歷歸殘殺殼決沒況洩淨減測湊準溝滾滿潰濾瀏為無熱狀獨現環產畫異當疊發盡監確碼礎禦種稱積穩筆節範篩簡簽籤紀約納純級細紹終組結絕給統綁經維網綴緊緒線編緩縮總織繞繪繼續義聯聲聽脫腦腳臨與舊萬蓋藍處號衝補裝裡製複見規視覽觀觸訂計訊記設許診註詞詢試話該詳誌認語誤說誰調請論謂證識譜譯議護讀變讓負責貴費貼資賠質賴趨蹤軟軸較載輔輕輪輯輸轉迴這連週進運過達遞遠適遲遷選遺還邊邏郵鄰釋針鈕銀銷錄錨錯鍵鎖鏡鐘鑄鑰長門閉開閒間閘閱關陣陸隊階際隨險隱雖雙雜離難雲電靜韓響頁頂項順須預頭頻題額類顧顯風飄餘饋駐驗驟體麼點齊",
-"to": "丢并干乱伫布占并来系仓个们侧侦备传仅价优储儿内两册幂冻别删则刚剥划动务势汇区协却参员问启单吗尝严国围图执报场块压坏够夹实宁审写宽将专寻对导届层属帐带帧几库厂广张强弹后径从复恒恶态惯凭忆应户抛卷扫挂采换损抢撑拥择击挡担据挤拟撷摆拢拦摊败数敛断于时暂会东条弃极构标样树机档检槛栏权欢历归残杀壳决没况泄净减测凑准沟滚满溃滤浏为无热状独现环产画异当叠发尽监确码础御种称积稳笔节范筛简签签纪约纳纯级细绍终组结绝给统绑经维网缀紧绪线编缓缩总织绕绘继续义联声听脱脑脚临与旧万盖蓝处号冲补装里制复见规视览观触订计讯记设许诊注词询试话该详志认语误说谁调请论谓证识谱译议护读变让负责贵费贴资赔质赖趋踪软轴较载辅轻轮辑输转回这连周进运过达递远适迟迁选遗还边逻邮邻释针钮银销录锚错键锁镜钟铸钥长门闭开闲间闸阅关阵陆队阶际随险隐虽双杂离难云电静韩响页顶项顺须预头频题额类顾显风飘余馈驻验骤体么点齐",
+"from": "丟並乾亂佇佈佔併來係倉個們側偵備傳僅價優儲兒內兩冊冪凍別刪則剛剝劃動務勢匯區協卻參員問啟單嗎嘗嚴國圍圖執報場塊壓壞夠夾實寧審寫寬將專尋對導屆層屬帳帶幀幾庫廠廣張強彈後徑從復恆惡態慣憑憶應戶拋捲掃掛採換損搶撐擁擇擊擋擔據擠擬擷擺攏攔攤敗數斂斷於時暫會東條棄極構標樣樹機檔檢檻欄權歡歷歸殘殺殼決沒況洩淨減測湊準溝滾滿潰濾瀏為無熱狀獨現環產畫異當疊發盡監確碼礎禦種稱積穩筆節範篩簡簽籤紀約納純級細紹終組結絕給統綁經維網綴緊緒線編緩縮總織繞繪繼續義聯聲聽脫腦腳臨與舊萬蓋藍處號衝補裝裡製複見規視覽觀觸訂計訊記設許診註詞詢試話該詳誌認語誤說誰調請論謂證識譜譯議護讀變讓負責貴費貼資賠質賴趨蹤軟軸較載輔輕輪輯輸轉迴這連週進運過達遞遠適遲遷選遺還邊邏郵鄰釋針鈕銀銷錄錨錯鍵鎖鏡鐘鑄鑰長門閉開閒間閘閱關陣陸隊階際隨險隱雖雙雜離難雲電靜韓響頁頂項順須預頭頻題額類顧顯風餘饋駐驗驟體麼點齊",
+"to": "丢并干乱伫布占并来系仓个们侧侦备传仅价优储儿内两册幂冻别删则刚剥划动务势汇区协却参员问启单吗尝严国围图执报场块压坏够夹实宁审写宽将专寻对导届层属帐带帧几库厂广张强弹后径从复恒恶态惯凭忆应户抛卷扫挂采换损抢撑拥择击挡担据挤拟撷摆拢拦摊败数敛断于时暂会东条弃极构标样树机档检槛栏权欢历归残杀壳决没况泄净减测凑准沟滚满溃滤浏为无热状独现环产画异当叠发尽监确码础御种称积稳笔节范筛简签签纪约纳纯级细绍终组结绝给统绑经维网缀紧绪线编缓缩总织绕绘继续义联声听脱脑脚临与旧万盖蓝处号冲补装里制复见规视览观触订计讯记设许诊注词询试话该详志认语误说谁调请论谓证识谱译议护读变让负责贵费贴资赔质赖趋踪软轴较载辅轻轮辑输转回这连周进运过达递远适迟迁选遗还边逻邮邻释针钮银销录锚错键锁镜钟铸钥长门闭开闲间闸阅关阵陆队阶际随险隐虽双杂离难云电静韩响页顶项顺须预头频题额类顾显风余馈驻验骤体么点齐",
 "phrases": {
 "程式碼": "代码",
 "原始碼": "源代码",
@@ -28252,6 +28331,9 @@ function limitsCell(model) {
 function modelRow(model, index, count, blocked, { reorder, stats }) {
   const isDefault = state.config && state.config.model === model.slug;
   const reasoning = model.fixedEffort ? t("固定為 {effort}", { effort: model.fixedEffort }) : effortText(model.efforts);
+  const modes = model.modeEfforts;
+  const effortHint = [model.fixedEffort ? reasoning : (model.efforts || []).join(", "),
+    modes && ("Ultra → " + modes.ultra), modes && ("Persistent → " + modes.persistent)].filter(Boolean).join("\n");
   const handle = h("span", {
     class: "drag-handle" + (reorder ? "" : " disabled"), title: reorder ? t("按住拖曳調整順序") : null, "aria-hidden": "true",
   }, icon("grip"));
@@ -28272,15 +28354,15 @@ function modelRow(model, index, count, blocked, { reorder, stats }) {
       h("div", { class: "model-sub", text: sub, title: sub + "\n" + t("選擇器 ID：{slug}", { slug: model.slug }) }),
       h("div", { class: "model-meta" }, transportChip(model.transport),
         model.fast ? h("span", { class: "chip violet", text: "Fast", title: t("選擇器會顯示 Fast（service_tier=priority）") }) : null,
-        h("span", { class: "faint", text: reasoning }))))),
+        h("span", { class: "faint", text: reasoning, title: effortHint }))))),
     h("td", { class: "col-transport" }, transportChip(model.transport),
-      h("div", { class: "cell-sub", text: reasoning, title: model.fixedEffort ? reasoning : (model.efforts || []).join(", ") })),
+      h("div", { class: "cell-sub", text: reasoning, title: effortHint })),
     limitsCell(model),
     ...modelStatCells(stats),
     h("td", { class: "tight" }, h("div", { class: "row-actions" },
       h("button", { type: "button", class: "icon-button nudge", title: t("上移"), "aria-label": t("上移"), disabled: !reorder || index === 0, onclick: () => nudgeModel(model.slug, -1) }, icon("up")),
       h("button", { type: "button", class: "icon-button nudge", title: t("下移"), "aria-label": t("下移"), disabled: !reorder || index === count - 1, onclick: () => nudgeModel(model.slug, 1) }, icon("down")),
-      h("button", { type: "button", class: "icon-button", title: model.combo ? t("修改組合的大腦、雙手與驗收") : t("修改名稱、上下文與輸出"),
+      h("button", { type: "button", class: "icon-button", title: model.combo ? t("修改組合的大腦、雙手與驗收") : t("修改名稱、推理強度、上下文與輸出"),
         "aria-label": t("修改"), disabled: blocked, onclick: () => (model.combo ? openComboEditor(model) : openEditModel(model)) }, icon("edit")))));
   if (reorder) attachDrag(handle, row, model.slug);
   return row;
@@ -30509,6 +30591,54 @@ function fastStatusText(model) {
   }
 }
 
+function modeEffortFields(model, boxes) {
+  const fields = [
+    { key: "ultra", name: "Ultra", note: t("自動分工") },
+    { key: "persistent", name: "Persistent", note: t("持續執行") },
+  ].map(field => ({ ...field, selected: model.modeEfforts?.[field.key],
+    select: h("select", { name: field.key, "aria-label": field.name }) }));
+  const warning = h("span", { class: "hint warn", role: "alert", hidden: true });
+  const node = h("div", { class: "field mode-efforts", role: "group", "aria-label": t("Codex 工作模式") },
+    h("div", { class: "field-row" }, fields.map(({ name, note, select }) =>
+      h("label", { class: "field" }, h("span", {}, h("strong", { text: name }), " · ", note), select))),
+    warning,
+    h("span", { class: "hint", text: t("分別設定兩種模式送往上游的推理強度。一般對話沿用你在 Codex 選的檔位。") }),
+    h("span", { class: "hint", text: t("若選擇器中沒有這兩種模式，請確認桌面版的「設定 → 一般」已啟用對應選項。") }));
+  const available = () => boxes ? boxes.filter(({ box }) => box.checked).map(({ effort }) => effort) : model.efforts || [];
+  const validate = () => {
+    const missing = fields.find(({ select }) => !select.value);
+    warning.hidden = !missing;
+    warning.textContent = missing ? t("請為 {mode} 選擇已勾選的推理強度。", { mode: missing.name }) : "";
+    return missing;
+  };
+  const refresh = () => {
+    const efforts = available();
+    node.hidden = !efforts.length || Boolean(model.fixedEffort);
+    for (const field of fields) {
+      const valid = efforts.includes(field.selected);
+      const options = efforts.map(value => h("option", { value, selected: value === field.selected, text: value }));
+      if (!valid) options.unshift(h("option", { value: "", disabled: true, selected: true, text: t("請重新選擇強度") }));
+      field.select.replaceChildren(...options);
+    }
+    validate();
+  };
+  for (const field of fields) field.select.addEventListener("change", () => {
+    field.selected = field.select.value;
+    validate();
+  });
+  for (const { box } of boxes || []) box.addEventListener("change", refresh);
+  refresh();
+  return { node, available, read(params) {
+    if (node.hidden) return true;
+    const missing = validate();
+    if (missing) { missing.select.focus(); return false; }
+    for (const { key, select } of fields) {
+      if (select.value !== model.modeEfforts?.[key]) (params.modeEfforts ??= {})[key] = select.value;
+    }
+    return true;
+  } };
+}
+
 function openEditModel(model) {
   const maxContext = model.transport === "claude-cli" ? 1000000 : TOKEN_LIMITS.maxContext;
   const name = h("input", { type: "text", value: model.displayName, maxlength: "80" });
@@ -30553,16 +30683,16 @@ function openEditModel(model) {
       ...effortBoxes.map(({ effort, box }) => h("label", { class: "check-line" }, box, h("span", { class: "mono", text: effort })))),
     h("span", { class: "hint", text: model.effortsManual ? t("目前：手動設定，更新或重新探測時不會被覆蓋。") : t("目前：探測結果。") }),
     h("span", { class: "hint", text: t("勾選要在選擇器顯示的推理強度。上游不支援某個檔位時，可能被拒或落回模型預設。") })) : null;
+  const modes = modeEffortFields(model, effortBoxes);
   const body = [
     h("label", { class: "field" }, h("span", { text: t("顯示名稱") }), name, h("span", { class: "hint", text: t("只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。") })),
     limits.nodes,
     effortField,
+    modes.node,
     fastField,
     globalContextBanner(),
     info,
-    paragraph(model.outputConfigurable
-      ? t("名稱與上下文不需要重新啟動路由器，重新啟動 {app} 後生效；修改輸出會重新啟動路由器，進行中的回應會短暫重新連線。", { app: desktopName() })
-      : t("不重新探測、不重新啟動路由器；重新啟動 {app} 後生效。", { app: desktopName() }), "note"),
+    paragraph(t("修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
   ];
   const modal = openModal({ title: t("修改模型"), body });
   modal.setFoot(h("span", { class: "grow" }),
@@ -30573,22 +30703,24 @@ function openEditModel(model) {
       const result = limits.read();
       if (result.error) { toast(result.error, "error"); return; }
       // 只送出有變動的值：沒動過的上下文維持原本的來源，沒動過的輸出也不會重啟路由器。
-      const params = { slug: model.slug, displayName };
+      const params = {};
+      if (displayName !== model.displayName) params.displayName = displayName;
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
       if (effortBoxes) {
-        const efforts = effortBoxes.filter(({ box }) => box.checked).map(({ effort }) => effort);
-        if (efforts.length === 0) { toast(t("至少要保留一個推理強度。"), "error"); return; }
+        const efforts = modes.available();
+        if (!efforts.length && model.efforts?.length) { toast(t("至少要保留一個推理強度。"), "error"); return; }
         if (efforts.join(",") !== (model.efforts || []).join(",")) params.efforts = efforts;
       }
-      if (displayName === model.displayName && !("contextWindow" in params) && !("maxOutputTokens" in params) && !("fast" in params) && !("efforts" in params)) {
+      if (!modes.read(params)) return;
+      if (!Object.keys(params).length) {
         modal.close();
         toast(t("沒有任何變更。"));
         return;
       }
       modal.close();
-      runJob("edit-model", params, { title: t("修改模型：{name}", { name: displayName }) });
+      runJob("edit-model", { slug: model.slug, ...params }, { title: t("修改模型：{name}", { name: displayName }) });
     } }));
 }
 

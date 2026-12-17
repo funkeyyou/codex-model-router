@@ -116,7 +116,8 @@ test("修改模型：手動調整推理強度會寫進路由與目錄，重新�
   const edited = plan.settings.routes[0];
   assert.deepEqual(edited.efforts, ["low", "xhigh", "max"], "依標準順序排列");
   assert.equal(edited.effortsManual, true);
-  assert.deepEqual(plan.catalog.models[0].supported_reasoning_levels.map((level) => level.effort), ["low", "xhigh", "max"]);
+  assert.deepEqual(plan.catalog.models[0].supported_reasoning_levels.map((level) => level.effort), ["low", "xhigh", "max", "ultra", "persistent"]);
+  assert.equal(plan.catalog.models[0].multi_agent_reasoning_effort, "xhigh");
   assert.equal(plan.catalog.models[0].default_reasoning_level, "low");
 
   assert.equal(installer.planEditModel({ routes: [route] }, settings, catalog, "custom/m", { efforts: ["low", "medium", "high"] }).changed, false);

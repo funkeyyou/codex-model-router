@@ -65,7 +65,9 @@ test("Claude CLI model planning preserves API settings, adds isolated routes, su
   assert.equal(plan.catalog.models[1].display_name, "claude-cli/opus");
   assert.deepEqual(plan.settings.routes[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(plan.catalog.models[1].supported_reasoning_levels.map((level) => level.effort),
-    ["low", "medium", "high", "xhigh", "max"]);
+    ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+  assert.equal(plan.catalog.models[1].multi_agent_reasoning_effort, "max");
+  assert.deepEqual(plan.settings.routes[0].modeEfforts, { ultra: "max", persistent: "high" });
   const update = installer.planUpdate(plan.manifest, plan.settings);
   assert.equal(update.ok, true);
   assert.deepEqual(update.settings.claudeCli, plan.settings.claudeCli);

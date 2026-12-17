@@ -3392,8 +3392,26 @@ export function rewriteCustomBody(body, route) {
     if (body?.reasoning) stats.reasoningRewrites += 1;
     return rewritten;
   }
+  // Codex 通常已把 Ultra 換成目錄指定的深度，Persistent 則在 Responses 線上使用 disabled。
+  // 也接受直接指定模式的客戶端。一般檔位（包括和 Ultra 同深度的請求）照舊。
+  const modeEffort = (value) => {
+    const mapped = value === "ultra" ? route.modeEfforts?.ultra
+      : value === "persistent" || value === "disabled" ? route.modeEfforts?.persistent : null;
+    return mapped && route.efforts.includes(mapped) ? mapped : null;
+  };
+  // 原生 Responses 保留 configuration_update 及其位置；Chat 和 Claude 已在轉譯前取出最後一筆。
+  if (route.modeEfforts && Array.isArray(body.input)) {
+    for (const [index, item] of body.input.entries()) {
+      if (item?.type !== "configuration_update") continue;
+      const effort = modeEffort(item.reasoning?.effort);
+      if (!effort) continue;
+      if (rewritten.input === body.input) rewritten.input = body.input.slice();
+      rewritten.input[index] = { ...item, reasoning: { ...item.reasoning, effort } };
+      stats.reasoningRewrites += 1;
+    }
+  }
   if (requestedEffort && !route.efforts.includes(requestedEffort)) {
-    const effort = fallbackEffort(route.efforts);
+    const effort = modeEffort(requestedEffort) || fallbackEffort(route.efforts);
     rewritten.reasoning = effort ? { ...body.reasoning, effort } : undefined;
     stats.reasoningRewrites += 1;
   }
@@ -5166,7 +5184,7 @@ export async function fetchModelUpstream(
       // 部分閘道的 Responses 相容層對 Claude 有缺陷，改走原生 /messages 並本機轉譯。
       const { request: anthropicRequest, freeform, toolTargets, compaction, imagesOmitted,
         thinkingTrimmed, toolContext, toolOutputsMerged, lateToolOutputs,
-        toolResultsReordered } = toAnthropicRequest(route.fixedReasoning ? outboundBodyObject : effectiveBody, route);
+        toolResultsReordered } = toAnthropicRequest(outboundBodyObject, route);
       if (imagesOmitted > 0) stats.imagesOmitted += imagesOmitted;
       if (thinkingTrimmed > 0) stats.trailingThinkingTrimmed += thinkingTrimmed;
       // 同一個 call_id 的多筆輸出（例如 Code Mode 的 notify()）如何被收斂成

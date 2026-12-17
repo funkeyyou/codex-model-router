@@ -1,6 +1,13 @@
 {
-  "latest": "1.49.18",
+  "latest": "1.50.0",
   "releases": [
+    {
+      "version": "1.50.0",
+      "date": "2026-12-17",
+      "changes": [
+        "在「修改模型」中，可分別設定 Ultra 自動分工和 Persistent 持續執行時使用的推理強度。支援可調整推理強度的 API、Claude CLI 和 Antigravity CLI 模型。一般對話沿用原本的檔位。"
+      ]
+    },
     {
       "version": "1.49.18",
       "date": "2026-12-17",

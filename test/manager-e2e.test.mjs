@@ -518,6 +518,7 @@ test("網頁管理介面：排序與修改只改模型目錄，Codex 模型清�
   assert.doesNotMatch(JSON.stringify(diagnostics.report.account), /fake|fixture@example/);
   assert.equal(state.json.versions.installed, releases.latest);
   assert.deepEqual(state.json.models.map((model) => model.slug), ["custom/e2e-a", "custom/e2e-b"]);
+  assert.deepEqual(state.json.models[1].modeEfforts, { ultra: "high", persistent: "high" });
   assert.deepEqual(state.json.providers.map((item) => [item.id, item.primary, item.keyStored, item.modelCount]), [["default", true, true, 2]]);
   assert.equal(state.json.models[0].contextSource, "configured");
   assert.equal(state.json.models[1].contextSource, "template");
@@ -558,6 +559,9 @@ test("網頁管理介面：排序與修改只改模型目錄，Codex 模型清�
   assert.equal(JSON.parse(readFileSync(join(runtime, "install.json"), "utf8")).routes[0].displayName, "我的 A");
 
   const before = readFileSync(catalogPath, "utf8");
+  const badMode = await ui.runJob("edit-model", { slug: "custom/e2e-b", modeEfforts: { persistent: "max" } });
+  assert.equal(badMode.status, "failed");
+  assert.match(badMode.error, /Ultra.*Persistent/);
   const invalid = await ui.runJob("edit-model", { slug: "custom/e2e-a", contextWindow: 5 });
   assert.equal(invalid.status, "failed");
   assert.match(invalid.error, /上下文上限必須是/);

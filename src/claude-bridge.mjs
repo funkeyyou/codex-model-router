@@ -18,8 +18,7 @@ const EFFORT_BUDGET = {
   xhigh: 24576,
   max: 32768,
   // Codex 的 ultra 帶「自動任務委派」語意，Claude 這側無對應概念。
-  // 路由不對外宣告 ultra，但全域 model_reasoning_effort 可能飄進來，
-  // 因此仍需對應一個預算，否則會靜默地完全不送 thinking。
+  // 路由器已將模式換成選定的深度。保留舊客戶端單獨使用轉譯器時的預算。
   ultra: 49152,
 };
 const DEFAULT_MAX_TOKENS = 32000;
