@@ -434,10 +434,6 @@ export function formatCorrection(kind, error, raw, request) {
     "Keep the same text and the same intended calls; only correct the format. Do not invoke native tools.";
 }
 
-const usageFields = ["inputTokens", "cachedReadTokens", "outputTokens", "thoughtTokens"];
-const addUsage = (total, next) => !next ? total : !total ? next
-  : Object.fromEntries(usageFields.map(field => [field, (total[field] || 0) + (next[field] || 0)]));
-
 // Only decode the text field at the beginning of the envelope. Calls remain buffered
 // until the entire response has been validated, so partial arguments never execute.
 export function envelopeText(buffer) {
@@ -534,7 +530,7 @@ export function createAcpTrace() {
     },
     begin(rpcId) {
       const attempt = { ...identity, rpcId, sentAt: timestamp(), completedAt: null,
-        upstreamRequestId: null, input: null, cached: null };
+        upstreamRequestId: null, input: null, cached: null, output: null, reasoning: null };
       attempts.push(attempt);
       return attempt;
     },
@@ -548,11 +544,13 @@ export function createAcpTrace() {
     },
     snapshot() {
       const first = attempts[0], last = attempts.at(-1);
+      // Local consumption includes all RPCs, even rejected replies that needed a format retry.
+      const sum = field => attempts.reduce((total, a) => total + (a[field] ?? 0), 0);
       // Never turn a missing counter into a measured miss, including on partial retries.
-      const cached = attempts.length && attempts.every(a => a.cached !== null)
-        ? attempts.reduce((total, a) => total + a.cached, 0) : null;
-      const input = attempts.reduce((total, a) => total + (a.input ?? 0), 0);
-      return { requestId, upstreamModel: identity.model, input, cached,
+      const cached = attempts.length && attempts.every(a => a.cached !== null) ? sum("cached") : null;
+      return { requestId, upstreamModel: identity.model, input: sum("input"), cached,
+        output: sum("output"), reasoning: sum("reasoning"),
+        hasUsage: attempts.some(a => a.input !== null || a.output !== null || a.reasoning !== null),
         acp: { ...identity, rpcId: last?.rpcId ?? null, upstreamRequestId: last?.upstreamRequestId ?? null,
           sentAt: first?.sentAt ?? null, completedAt: last?.completedAt ?? null, events,
           ...(attempts.length > 1 ? { attempts } : {}) } };
@@ -567,6 +565,8 @@ function finishAttempt(attempt, result, error, message) {
     upstreamRequestId(error?.data) ?? upstreamRequestId(message) ?? attempt.upstreamRequestId;
   const input = tokenCount(result?.usage?.inputTokens);
   attempt.cached = tokenCount(result?.usage?.cachedReadTokens);
+  attempt.output = tokenCount(result?.usage?.outputTokens);
+  attempt.reasoning = tokenCount(result?.usage?.thoughtTokens);
   attempt.input = input === null && attempt.cached === null ? null : (input ?? 0) + (attempt.cached ?? 0);
   attempt.status = result?.stopReason === "end_turn" ? "completed" : "failed";
 }
@@ -964,7 +964,6 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
         stage = "prompt";
         idleTimeout.refresh();
         let result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: blocks }, trace);
-        let usage = result?.usage || null;
         for (;;) {
           stage = "stop_reason";
           stopReason = ["end_turn", "cancelled", "error", "max_turns"].includes(result?.stopReason) ? result.stopReason : "other";
@@ -972,7 +971,8 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
           if (result?.stopReason !== "end_turn") throw Error("Antigravity turn ended early: " + result?.stopReason);
           stage = "parse_response";
           try {
-            return { ...chatMessage(raw, request), usage };
+            // Codex uses this as the current context size. A retry already includes the shared history.
+            return { ...chatMessage(raw, request), usage: result.usage };
           } catch (error) {
             const kind = antigravityFailureKind(error, { stage });
             if (formatRetries >= maxFormatRetries || !correctableKinds.has(kind) || abortReason || session.closed) throw error;
@@ -985,7 +985,6 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
             stage = "prompt";
             idleTimeout.refresh();
             result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: correction }] }, trace);
-            usage = addUsage(usage, result?.usage);
           }
         }
       })();

@@ -1660,20 +1660,22 @@ export function usageRecord(context, event, now = Date.now()) {
   const firstOutputMs = Number.isFinite(firstOutputAt)
     ? Math.min(durationMs, Math.max(0, firstOutputAt - context.startedAt))
     : null;
-  const output = usageNumber(usage?.output_tokens);
-  const reasoning = usageNumber(usage?.output_tokens_details?.reasoning_tokens);
+  // 結束事件可補足只在完整回應中提供文字的上游。
+  const finalOutput = event.response?.output;
+  if (context.acpTrace && Array.isArray(finalOutput) && finalOutput.some(isCompactionItem)) {
+    context.acpTrace.event("compaction-completed");
+  }
+  // Use the same local attempt totals for generation speed and consumption.
+  const acp = context.acpTrace?.snapshot();
+  const output = acp?.output ?? usageNumber(usage?.output_tokens);
+  const reasoning = acp?.reasoning ?? usageNumber(usage?.output_tokens_details?.reasoning_tokens);
   const generationMs = firstOutputMs !== null && Number.isFinite(context.lastOutputAt)
     ? Math.min(durationMs - firstOutputMs, Math.max(0, context.lastOutputAt - firstOutputAt))
     : null;
   const windowTokens = context.reasoningStreamed ? output : Math.max(0, output - reasoning);
-  // 結束事件可補足只在完整回應中提供文字的上游。
-  const finalOutput = event.response?.output;
   const hasText = firstTextMs !== null || (Array.isArray(finalOutput) && finalOutput.some(hasOutputText));
   const measurable = !context.bufferedOutput && hasText && status !== "failed" && windowTokens >= 2 &&
     (context.outputChunks || 0) >= 2 && generationMs >= usageMinGenerationMs;
-  if (context.acpTrace && Array.isArray(finalOutput) && finalOutput.some(isCompactionItem)) {
-    context.acpTrace.event("compaction-completed");
-  }
   return {
     at: new Date(now).toISOString(),
     model: context.model,
@@ -1691,7 +1693,7 @@ export function usageRecord(context, event, now = Date.now()) {
     reasoning,
     hasUsage: Boolean(usage),
     // ACP metadata stays local. The chat bridge normalizes missing cache counts to zero on the wire.
-    ...(context.acpTrace ? context.acpTrace.snapshot() : {}),
+    ...acp,
     ...(status === "failed" && event.response?.error?.code ? { error: String(event.response.error.code).slice(0, 80) } : {}),
   };
 }

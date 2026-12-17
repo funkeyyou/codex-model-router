@@ -218,6 +218,8 @@ test("Antigravity ACP recovery and error codes reach Codex Responses events, log
     quota: quotaFailure, quota_progress: progress + quotaFailure,
     quota_executor: "\n⚠ agent executor error: RESOURCE_EXHAUSTED (code 429): PRIVATE_FIXTURE\n",
     location: locationFailure,
+    final: "Ready.", final_fixed: JSON.stringify({ text: "Ready.", calls: [] }),
+    missing: "Ready.", missing_fixed: JSON.stringify({ text: "Ready.", calls: [] }),
     escape: escapeTool, escape_fixed: escapeFixed, prose: proseOnly, prose_fixed: proseFixed, extra_brace: extraBrace };
   await writeFile(join(workspace, "acp"), `
 const replies = ${JSON.stringify(replies)};
@@ -282,7 +284,13 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   if (typeof raw !== "string") return send({id, error: {code: -32603, message: "unknown fixture input"}});
   update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "checking fixture"}});
   chunk(raw.slice(0, 15));
-  const usage = key === "escape" ? {inputTokens: 12, outputTokens: 5, ...(fixing ? {} : {cachedReadTokens: 9})} : {outputTokens: 5};
+  let usage = {outputTokens: 5};
+  if (key === "escape") usage = {inputTokens: 12, outputTokens: 5, ...(fixing ? {} : {cachedReadTokens: 9})};
+  if (key === "final" || key === "missing") {
+    usage = fixing ? {inputTokens: 1000, cachedReadTokens: 350000, outputTokens: 400, thoughtTokens: 20}
+      : {inputTokens: 10000, cachedReadTokens: 340000, outputTokens: 500, thoughtTokens: 50};
+    if (fixing && key === "missing") usage = undefined;
+  }
   setTimeout(() => { chunk(raw.slice(15)); result({stopReason: "end_turn", usage}); }, 10);
 });
 `);
@@ -358,10 +366,14 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   assert.equal(textOf(escaped), "先檢查設定。");
   assert.equal(functionCalls(escaped).length, 1);
   assert.deepEqual(JSON.parse(functionCalls(escaped)[0].arguments), { pattern: windowsPath });
-  assert.equal(escaped.at(-1).response.usage.output_tokens, 10, "both attempts are counted");
+  assert.deepEqual(escaped.at(-1).response.usage, {
+    input_tokens: 12, input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 17,
+  });
   const correction = await lastRecord();
   assert.equal(correction.cached, null);
   assert.equal(correction.input, 33);
+  assert.equal(correction.output, 10, "both attempts are counted locally");
   assert.deepEqual(correction.acp.attempts.map(a => a.cached), [9, null]);
   assert.deepEqual(correction.acp.events.map(e => e.type), ["new", "format-retry"]);
   assert.deepEqual(correction.acp.attempts.map(a => a.rpcId), [4, 5]);
@@ -417,6 +429,27 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
   const expected = rejected.map(([, code]) => code);
   const recentErrors = installer.parseRouterLog(diagnostic).filter(row => row.kind === "error");
   assert.deepEqual(recentErrors.map(row => row.code).sort(), expected.toSorted());
+
+  await t.test("Neon format retry reports the final context to Codex and both attempts to usage.jsonl", async () => {
+    const events = await ask("FIXTURE_REPLY_final", { model: neonSlug });
+    assert.equal(events.at(-1).type, "response.completed");
+    assert.equal(textOf(events), "Ready.");
+    assert.deepEqual(events.at(-1).response.usage, {
+      input_tokens: 351000, input_tokens_details: { cached_tokens: 350000 },
+      output_tokens: 400, output_tokens_details: { reasoning_tokens: 20 }, total_tokens: 351400,
+    });
+    const row = await lastRecord();
+    assert.deepEqual([row.input, row.cached, row.output, row.reasoning], [701000, 690000, 900, 70]);
+    assert.deepEqual(row.acp.attempts.map(a => [a.input, a.output, a.reasoning]), [[350000, 500, 50], [351000, 400, 20]]);
+
+    const missing = await ask("FIXTURE_REPLY_missing", { model: neonSlug });
+    assert.equal(missing.at(-1).type, "response.completed");
+    assert.equal(missing.at(-1).response.usage, null, "never substitute a rejected attempt for missing final usage");
+    const partial = await lastRecord();
+    assert.deepEqual([partial.input, partial.cached, partial.output, partial.reasoning, partial.hasUsage],
+      [350000, null, 500, 50, true]);
+  });
+
   const usage = (await readFile(join(dir, "usage.jsonl"), "utf8")).trim().split(/\r?\n/).map(JSON.parse);
   assert.deepEqual(usage.filter(row => row.status === "failed").map(row => row.error), expected);
 

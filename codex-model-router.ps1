@@ -178,7 +178,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.49.17";
+const INSTALLER_VERSION = "1.49.18";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -13707,20 +13707,22 @@ export function usageRecord(context, event, now = Date.now()) {
   const firstOutputMs = Number.isFinite(firstOutputAt)
     ? Math.min(durationMs, Math.max(0, firstOutputAt - context.startedAt))
     : null;
-  const output = usageNumber(usage?.output_tokens);
-  const reasoning = usageNumber(usage?.output_tokens_details?.reasoning_tokens);
+  // 結束事件可補足只在完整回應中提供文字的上游。
+  const finalOutput = event.response?.output;
+  if (context.acpTrace && Array.isArray(finalOutput) && finalOutput.some(isCompactionItem)) {
+    context.acpTrace.event("compaction-completed");
+  }
+  // Use the same local attempt totals for generation speed and consumption.
+  const acp = context.acpTrace?.snapshot();
+  const output = acp?.output ?? usageNumber(usage?.output_tokens);
+  const reasoning = acp?.reasoning ?? usageNumber(usage?.output_tokens_details?.reasoning_tokens);
   const generationMs = firstOutputMs !== null && Number.isFinite(context.lastOutputAt)
     ? Math.min(durationMs - firstOutputMs, Math.max(0, context.lastOutputAt - firstOutputAt))
     : null;
   const windowTokens = context.reasoningStreamed ? output : Math.max(0, output - reasoning);
-  // 結束事件可補足只在完整回應中提供文字的上游。
-  const finalOutput = event.response?.output;
   const hasText = firstTextMs !== null || (Array.isArray(finalOutput) && finalOutput.some(hasOutputText));
   const measurable = !context.bufferedOutput && hasText && status !== "failed" && windowTokens >= 2 &&
     (context.outputChunks || 0) >= 2 && generationMs >= usageMinGenerationMs;
-  if (context.acpTrace && Array.isArray(finalOutput) && finalOutput.some(isCompactionItem)) {
-    context.acpTrace.event("compaction-completed");
-  }
   return {
     at: new Date(now).toISOString(),
     model: context.model,
@@ -13738,7 +13740,7 @@ export function usageRecord(context, event, now = Date.now()) {
     reasoning,
     hasUsage: Boolean(usage),
     // ACP metadata stays local. The chat bridge normalizes missing cache counts to zero on the wire.
-    ...(context.acpTrace ? context.acpTrace.snapshot() : {}),
+    ...acp,
     ...(status === "failed" && event.response?.error?.code ? { error: String(event.response.error.code).slice(0, 80) } : {}),
   };
 }
@@ -24278,10 +24280,6 @@ export function formatCorrection(kind, error, raw, request) {
     "Keep the same text and the same intended calls; only correct the format. Do not invoke native tools.";
 }
 
-const usageFields = ["inputTokens", "cachedReadTokens", "outputTokens", "thoughtTokens"];
-const addUsage = (total, next) => !next ? total : !total ? next
-  : Object.fromEntries(usageFields.map(field => [field, (total[field] || 0) + (next[field] || 0)]));
-
 // Only decode the text field at the beginning of the envelope. Calls remain buffered
 // until the entire response has been validated, so partial arguments never execute.
 export function envelopeText(buffer) {
@@ -24378,7 +24376,7 @@ export function createAcpTrace() {
     },
     begin(rpcId) {
       const attempt = { ...identity, rpcId, sentAt: timestamp(), completedAt: null,
-        upstreamRequestId: null, input: null, cached: null };
+        upstreamRequestId: null, input: null, cached: null, output: null, reasoning: null };
       attempts.push(attempt);
       return attempt;
     },
@@ -24392,11 +24390,13 @@ export function createAcpTrace() {
     },
     snapshot() {
       const first = attempts[0], last = attempts.at(-1);
+      // Local consumption includes all RPCs, even rejected replies that needed a format retry.
+      const sum = field => attempts.reduce((total, a) => total + (a[field] ?? 0), 0);
       // Never turn a missing counter into a measured miss, including on partial retries.
-      const cached = attempts.length && attempts.every(a => a.cached !== null)
-        ? attempts.reduce((total, a) => total + a.cached, 0) : null;
-      const input = attempts.reduce((total, a) => total + (a.input ?? 0), 0);
-      return { requestId, upstreamModel: identity.model, input, cached,
+      const cached = attempts.length && attempts.every(a => a.cached !== null) ? sum("cached") : null;
+      return { requestId, upstreamModel: identity.model, input: sum("input"), cached,
+        output: sum("output"), reasoning: sum("reasoning"),
+        hasUsage: attempts.some(a => a.input !== null || a.output !== null || a.reasoning !== null),
         acp: { ...identity, rpcId: last?.rpcId ?? null, upstreamRequestId: last?.upstreamRequestId ?? null,
           sentAt: first?.sentAt ?? null, completedAt: last?.completedAt ?? null, events,
           ...(attempts.length > 1 ? { attempts } : {}) } };
@@ -24411,6 +24411,8 @@ function finishAttempt(attempt, result, error, message) {
     upstreamRequestId(error?.data) ?? upstreamRequestId(message) ?? attempt.upstreamRequestId;
   const input = tokenCount(result?.usage?.inputTokens);
   attempt.cached = tokenCount(result?.usage?.cachedReadTokens);
+  attempt.output = tokenCount(result?.usage?.outputTokens);
+  attempt.reasoning = tokenCount(result?.usage?.thoughtTokens);
   attempt.input = input === null && attempt.cached === null ? null : (input ?? 0) + (attempt.cached ?? 0);
   attempt.status = result?.stopReason === "end_turn" ? "completed" : "failed";
 }
@@ -24808,7 +24810,6 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
         stage = "prompt";
         idleTimeout.refresh();
         let result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: blocks }, trace);
-        let usage = result?.usage || null;
         for (;;) {
           stage = "stop_reason";
           stopReason = ["end_turn", "cancelled", "error", "max_turns"].includes(result?.stopReason) ? result.stopReason : "other";
@@ -24816,7 +24817,8 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
           if (result?.stopReason !== "end_turn") throw Error("Antigravity turn ended early: " + result?.stopReason);
           stage = "parse_response";
           try {
-            return { ...chatMessage(raw, request), usage };
+            // Codex uses this as the current context size. A retry already includes the shared history.
+            return { ...chatMessage(raw, request), usage: result.usage };
           } catch (error) {
             const kind = antigravityFailureKind(error, { stage });
             if (formatRetries >= maxFormatRetries || !correctableKinds.has(kind) || abortReason || session.closed) throw error;
@@ -24829,7 +24831,6 @@ async function antigravityTurn(request, route, binary, effort, signal, { session
             stage = "prompt";
             idleTimeout.refresh();
             result = await client.call("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: correction }] }, trace);
-            usage = addUsage(usage, result?.usage);
           }
         }
       })();
