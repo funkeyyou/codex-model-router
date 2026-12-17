@@ -1311,6 +1311,8 @@ const stats = {
   official: 0,
   custom: 0,
   reasoningRewrites: 0,
+  persistentFallbackRetries: 0,
+  persistentFallbackCacheHits: 0,
   failures: 0,
   lastOfficialStatus: null,
   lastCustomStatus: null,
@@ -3361,6 +3363,41 @@ function carriesPersistentEffort(body) {
     body.input.some(item => item?.type === "configuration_update" && item.reasoning?.effort === "disabled"));
 }
 
+// 只記住原生被拒、改用一般檔位成功的組合。命中不延長期限，到期由下一筆實際請求再試。
+// 檔案只存雜湊與到期時間，換 Key（含備用 Key）、端點或上游模型就各自判斷。
+const persistentFallbackPath = join(routerDirectory, "persistent-fallback.json");
+const persistentFallbackTtlMs = 24 * 60 * 60 * 1000;
+const maxPersistentFallbacks = 256;
+const persistentFallbacks = new Map();
+
+function persistentFallbackValid(until, now = Date.now()) {
+  return Number.isSafeInteger(until) && now < until && until <= now + persistentFallbackTtlMs;
+}
+
+try {
+  const entries = JSON.parse(readSettingFile(persistentFallbackPath) || "{}");
+  for (const [key, until] of Object.entries(entries).slice(-maxPersistentFallbacks)) {
+    if (/^[0-9a-f]{64}$/.test(key) && persistentFallbackValid(until)) persistentFallbacks.set(key, until);
+  }
+} catch { /* 快取損壞時重新嘗試原生請求。 */ }
+
+function rememberPersistentFallback(key) {
+  const now = Date.now();
+  if (persistentFallbackValid(persistentFallbacks.get(key), now)) return;
+  for (const [id, until] of persistentFallbacks) {
+    if (!persistentFallbackValid(until, now)) persistentFallbacks.delete(id);
+  }
+  persistentFallbacks.set(key, now + persistentFallbackTtlMs);
+  if (persistentFallbacks.size > maxPersistentFallbacks) persistentFallbacks.delete(persistentFallbacks.keys().next().value);
+  const temporary = persistentFallbackPath + "." + randomBytes(8).toString("hex");
+  try {
+    writeFileSync(temporary, JSON.stringify(Object.fromEntries(persistentFallbacks)), { mode: 0o600, flag: "wx" });
+    renameSync(temporary, persistentFallbackPath);
+  } catch {
+    try { unlinkSync(temporary); } catch { /* 檔案不可寫時仍沿用記憶體快取。 */ }
+  }
+}
+
 // 不同閘道可能只回傳欄位名稱和合法選項，或用 detail[].loc 指出錯誤欄位。
 export function persistentEffortRejected(status, text) {
   if (status !== 400 && status !== 422) return false;
@@ -3416,8 +3453,28 @@ async function nativePersistentRejected(upstream) {
   }
 }
 
-function withHighestPersistent(route) {
-  return { ...route, modeEfforts: { ...route.modeEfforts, persistent: fallbackEffort(route.efforts) } };
+// 每次換 Key 都從原始請求重新判斷。後續的歷史修復必須看最後一把 Key 實際送出的內容。
+async function sendPersistentRequest(key, send, route, attempt) {
+  const cached = persistentFallbackValid(persistentFallbacks.get(key));
+  if (cached) {
+    stats.persistentFallbackCacheHits += 1;
+  } else {
+    attempt.sent = attempt.original;
+    stats.lastForwardedReasoningEffort = attempt.sent.reasoning?.effort ?? null;
+    const upstream = await send();
+    if (!await nativePersistentRejected(upstream)) return upstream;
+    void upstream.body?.cancel().catch(() => {});
+    stats.persistentFallbackRetries += 1;
+  }
+  const modeEfforts = { ...route.modeEfforts, persistent: fallbackEffort(route.efforts) };
+  attempt.sent = rewriteCustomReasoning(attempt.original, { ...route, modeEfforts });
+  stats.lastForwardedReasoningEffort = attempt.sent.reasoning?.effort ?? null;
+  const buffer = Buffer.from(JSON.stringify(attempt.sent));
+  if (upstreamRequestTooLarge(buffer.length)) return oversizeResponse(buffer.length);
+  const fallback = await send(buffer);
+  // 200 仍可能是錯誤串流。沿用下游解析器，只在完整回應成功時記住，不延遲首段輸出。
+  if (!cached && fallback.ok) attempt.onCompleted = () => rememberPersistentFallback(key);
+  return fallback;
 }
 
 // A configuration_update with only reasoning.effort is a Codex control item.
@@ -3438,7 +3495,8 @@ export function resolveReasoningUpdates(body) {
 }
 
 export function rewriteCustomBody(body, route) {
-  const rewritten = { ...body, model: route.upstreamModel };
+  const rewritten = rewriteCustomReasoning(body, route);
+  rewritten.model = route.upstreamModel;
   // service_tier 只轉送給確認支援 Fast 的路由（Claude CLI 另外在轉送時讀取）。其他上游
   // 可能直接拒收不認得的等級，例如 Codex 全域設定了 service_tier 時。
   if (rewritten.service_tier !== undefined && route.transport !== "claude-cli") {
@@ -3449,6 +3507,11 @@ export function rewriteCustomBody(body, route) {
       stats.serviceTierStripped += 1;
     }
   }
+  return rewritten;
+}
+
+function rewriteCustomReasoning(body, route) {
+  const rewritten = { ...body };
   const requestedEffort = body?.reasoning?.effort;
   if (route.fixedReasoning && body?.reasoning && typeof body.reasoning === "object") {
     const { effort: _effort, ...reasoning } = body.reasoning;
@@ -3650,8 +3713,17 @@ export async function streamUpstream(upstream, response, history = null, respons
 
 // 單把 Key 的一次請求。上游回 401／403 時重讀這把 Key（可能剛在管理頁換過）；
 // 只有內容真的變了才重送，Key 本身無效時不會白白多打一次。
-async function fetchWithKeySlot(provider, slot, target, headers, body, signal, headerBuilder, usage) {
-  const send = (apiKey, builder = headerBuilder) => sendCustomRequest(usage, target, builder(headers, apiKey, target), body, signal);
+async function fetchWithKeySlot(provider, slot, target, headers, body, signal, {
+  route, headerBuilder = buildCustomHeaders, usage, persistent,
+}) {
+  const send = (apiKey, builder = headerBuilder) => {
+    const submit = (payload = body) => sendCustomRequest(usage, target, builder(headers, apiKey, target), payload, signal);
+    if (!persistent) return submit();
+    const key = createHash("sha256").update(JSON.stringify([
+      provider.id, provider.apiRoot, target.pathname, route.upstreamModel, apiKey,
+    ])).digest("hex");
+    return sendPersistentRequest(key, submit, route, persistent);
+  };
   let apiKey;
   try {
     apiKey = await getApiKey(provider, false, slot);
@@ -3698,12 +3770,14 @@ async function rejectsUpstreamModel(upstream) {
   }
 }
 
-async function fetchCustom(provider, target, headers, body, signal, { route, headerBuilder = buildCustomHeaders, usage } = {}) {
+async function fetchCustom(provider, target, headers, body, signal, options = {}) {
+  const { route } = options;
+  const send = slot => fetchWithKeySlot(provider, slot, target, headers, body, signal, options);
   const model = route?.upstreamModel;
   const slots = keySlotsForModel(keySlotsFor(provider), model, route?.preferredKeyId);
   const preferred = slots.find((slot) => slot.id === route?.preferredKeyId);
   if (model && (preferred || slots[0]?.id !== PRIMARY_KEY_SLOT)) stats.keyModelRoutes += 1;
-  if (slots.length === 1) return fetchWithKeySlot(provider, slots[0], target, headers, body, signal, headerBuilder, usage);
+  if (slots.length === 1) return send(slots[0]);
   const bySlot = new Map(slots.map((slot) => [slot.id, slot]));
   const order = keyRotation.order(provider.id, slots.map((slot) => slot.id), preferred?.id);
   let modelRejected = false;
@@ -3712,7 +3786,7 @@ async function fetchCustom(provider, target, headers, body, signal, { route, hea
     const hasNext = index + 1 < order.length;
     let upstream;
     try {
-      upstream = await fetchWithKeySlot(provider, slot, target, headers, body, signal, headerBuilder, usage);
+      upstream = await send(slot);
     } catch (error) {
       // 讀不到這把 Key（被刪掉、密文檔損壞）：當作被拒，換下一把；連線錯誤照常往外拋。
       if (!error?.keyReadFailed || !hasNext) throw error;
@@ -4574,7 +4648,7 @@ export function restoreXaiResponsesEvent(event, restoreMap) {
 //   - MiniMax 長歷史先發空 arguments 的 function_call_arguments.done / output_item.done，再發完整 delta；
 //   - Xiaomi MiMo 在 output_item.done / response.completed 把 name 與 call_id 吐成空字串（僅 added 正常）。
 // 順序正常的流零改動透傳原始位元組。
-export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize = false } = {}) {
+export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize = false, onCompleted } = {}) {
   const argumentsById = new Map();
   const identityById = new Map();
   const held = [];
@@ -4684,6 +4758,7 @@ export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize
         return [];
       }
       const completed = event?.type === "response.completed" ? event : null;
+      if (completed?.response && !completed.response.error) onCompleted?.();
       return [...flushHeld(completed), emitBlock(block)];
     },
     finish() {
@@ -4692,11 +4767,11 @@ export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize
   };
 }
 
-async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xaiNormalize = false } = {}) {
+async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xaiNormalize = false, onCompleted } = {}) {
   if (!upstream?.ok || !upstream.body) return upstream;
   const contentType = upstream.headers.get("content-type") || "";
   if (contentType.includes("text/event-stream")) {
-    const repair = createResponsesStreamRepair({ xaiRestoreMap, xaiNormalize });
+    const repair = createResponsesStreamRepair({ xaiRestoreMap, xaiNormalize, onCompleted });
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     const reader = upstream.body.getReader();
@@ -4738,12 +4813,14 @@ async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xai
     headers.delete("content-length");
     return new Response(stream, { status: upstream.status, statusText: upstream.statusText, headers });
   }
-  if ((xaiNormalize || xaiRestoreMap?.size) && contentType.includes("application/json")) {
+  const restoreXai = xaiNormalize || xaiRestoreMap?.size;
+  if ((restoreXai || onCompleted) && contentType.includes("application/json")) {
     const text = await upstream.text();
     try {
       const parsed = JSON.parse(text);
-      const restored = restoreXaiResponsesEvent({ type: "response.completed", response: parsed }, xaiRestoreMap);
-      const bodyText = restored.changed ? JSON.stringify(restored.event.response) : text;
+      if (parsed?.status === "completed" && !parsed.error) onCompleted?.();
+      const restored = restoreXai && restoreXaiResponsesEvent({ type: "response.completed", response: parsed }, xaiRestoreMap);
+      const bodyText = restored?.changed ? JSON.stringify(restored.event.response) : text;
       const headers = new Headers(upstream.headers);
       headers.delete("content-encoding");
       headers.delete("content-length");
@@ -5431,7 +5508,7 @@ export async function fetchModelUpstream(
       }
       if (sanitized.restoreMap.size > 0) xaiRestoreMap = sanitized.restoreMap;
     }
-    const sendNativeResponses = async (reqBuf) => {
+    const sendNativeResponses = async (reqBuf, persistent) => {
       if (upstreamRequestTooLarge(reqBuf.length)) return oversizeResponse(reqBuf.length);
       return fetchCustom(
         provider,
@@ -5439,19 +5516,14 @@ export async function fetchModelUpstream(
         requestHeaders,
         reqBuf,
         signal,
-        { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage },
+        { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage, persistent },
       );
     };
     const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
-    let upstream = await sendNativeResponses(outboundBody);
+    const persistent = nativePersistent(route) && carriesPersistentEffort(nativeReq) ? { original: nativeReq } : null;
+    const upstream = await sendNativeResponses(outboundBody, persistent);
+    nativeReq = persistent?.sent ?? nativeReq;
     stats.lastCustomStatus = upstream.status;
-    if (nativePersistent(route) && carriesPersistentEffort(nativeReq) && await nativePersistentRejected(upstream)) {
-      void upstream.body?.cancel().catch(() => {});
-      nativeReq = rewriteCustomBody(nativeReq, withHighestPersistent(route));
-      stats.lastForwardedReasoningEffort = nativeReq.reasoning?.effort ?? null;
-      upstream = await sendNativeResponses(Buffer.from(JSON.stringify(nativeReq)));
-      stats.lastCustomStatus = upstream.status;
-    }
     if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
       if ((upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {
@@ -5495,7 +5567,9 @@ export async function fetchModelUpstream(
       return rebuilt;
     }
     recordUpstreamFailure(upstream, { transport: meta.transport, route: "custom", model: body?.model, provider });
-    return upstream.ok ? wrapNativeResponsesUpstream(upstream, { xaiRestoreMap, xaiNormalize: isXai }) : upstream;
+    return upstream.ok ? wrapNativeResponsesUpstream(upstream, {
+      xaiRestoreMap, xaiNormalize: isXai, onCompleted: persistent?.onCompleted,
+    }) : upstream;
   }
 
   if (!authDigest(requestHeaders)) {

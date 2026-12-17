@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadPayloads, loadRouterWith } from "./helpers/payloads.mjs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { loadPayloads, loadRouterInDir, loadRouterWith } from "./helpers/payloads.mjs";
 
 const { installer, router } = await loadPayloads();
 const base = {
@@ -186,7 +189,6 @@ test("ARK 確認拒絕原生參數才改用最高檔一次，併發限流及一�
     return new Response(message, { status, headers: { "content-type": "application/json" } });
   });
   const route = { ...ark, modeEfforts: installer.modeEffortsFor(ark) };
-  const instance = await loadRouterWith({ routes: [route], upstreamWebSocket: false });
   for (const [code, reason, effort, expected] of [
     [400, unsupported, "disabled", ["disabled", "max"]],
     [422, "Unsupported reasoning_effort: disabled", "persistent", ["disabled", "max"]],
@@ -195,6 +197,7 @@ test("ARK 確認拒絕原生參數才改用最高檔一次，併發限流及一�
     [429, "gateway_concurrency_limit", "disabled", ["disabled"]],
     [503, unsupported, "disabled", ["disabled"]],
   ]) {
+    const instance = await loadRouterWith({ routes: [route], upstreamWebSocket: false });
     requests.length = 0;
     status = code;
     message = reason;
@@ -229,6 +232,8 @@ test("所有供應商的 Astra 6.3 Responses 預設原生優先，模型名稱�
 });
 
 test("非 ARK 的 Persistent 直接送實際請求，只有明確拒絕才重送一次，不重播已開始的輸出", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   const old = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
   process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture";
   t.after(() => {
@@ -271,10 +276,112 @@ test("非 ARK 的 Persistent 直接送實際請求，只有明確拒絕才重送
   ]) {
     const res = await run(n => n === 1 ? fail() : success(), ["disabled", "xhigh"]);
     assert.match(await res.text(), /response.completed/);
+    assert.match(await (await run(success, ["xhigh"])).text(), /response.completed/);
+    now += 24 * 60 * 60 * 1000;
   }
   assert.equal((await run(() => Response.json({ error }, { status: 422 }), ["disabled", "xhigh"])).status, 422);
   assert.match(await (await run(() => sse(created + reject), ["disabled"])).text(), /response.failed/);
   await run(() => sse('data: {"type":"error","error":{"code":"gateway_concurrency_limit"}}\n\n'), ["disabled"]);
   await run(() => Response.json({ error: { ...error, param: "tools" } }, { status: 400 }), ["disabled"]);
   await run(success, ["disabled"]);
+});
+
+async function persistentGateway(t, routes) {
+  const previous = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture-secret";
+  t.after(() => {
+    if (previous == null) delete process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+    else process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = previous;
+  });
+  const { dir, router } = await loadRouterInDir({
+    routes, upstreamWebSocket: false,
+    providers: ["default", "other"].map(id => ({ id, apiRoot: "https://gateway.example/v1" })),
+  });
+  const requests = [];
+  let reply;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).endsWith("/models")) return new Response("{}");
+    const body = JSON.parse(init.body);
+    const request = { key: init.headers.get("authorization"), body };
+    requests.push(request);
+    return reply(request);
+  });
+  const completed = () => Response.json({ status: "completed", output: [] });
+  const rejected = () => Response.json({ error: { param: "reasoning.effort", code: "unsupported_value",
+    message: "Unsupported value: disabled" } }, { status: 400 });
+  const send = async (respond, { instance = router, model = routes[0].pickerSlug, effort = "disabled", path = "responses" } = {}) => {
+    requests.length = 0;
+    reply = respond;
+    const body = { model, input: [{ type: "configuration_update", reasoning: { effort } },
+      { type: "message", role: "user", content: "private prompt" }], reasoning: { effort, summary: "auto" } };
+    const res = await instance.fetchModelUpstream({ authorization: "Bearer local", "chatgpt-account-id": "local" },
+      new URL("http://127.0.0.1/v1/" + path), body, Buffer.from(JSON.stringify(body)), new AbortController().signal);
+    await res.text();
+    for (const { body: sent } of requests) {
+      assert.equal(sent.input[0].reasoning.effort, sent.reasoning.effort);
+      assert.equal(sent.reasoning.summary, "auto");
+    }
+    assert.equal(body.input[0].reasoning.effort, effort);
+    return requests.map(r => r.body.reasoning.effort);
+  };
+  return { dir, router, requests, send, completed, rejected, cache: join(dir, "persistent-fallback.json") };
+}
+
+const nativeRoute = { ...ark, modeEfforts: installer.modeEffortsFor(ark) };
+test("Persistent 快取在重啟後仍有效，用現在的最高檔，命中不延長 24 小時期限", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { send, cache, dir, completed, rejected } = await persistentGateway(t, [nativeRoute]);
+  const unsupported = ({ body }) => body.reasoning.effort === "disabled" ? rejected() : completed();
+  assert.deepEqual(await send(unsupported), ["disabled", "max"]);
+  const saved = JSON.parse(readFileSync(cache, "utf8"));
+  assert.deepEqual(Object.values(saved), [now + 86400000]);
+  assert.match(Object.keys(saved)[0], /^[a-f0-9]{64}$/);
+  assert.deepEqual(await send(unsupported, { effort: "persistent" }), ["max"]);
+  const settings = join(dir, "settings.json");
+  const next = JSON.parse(readFileSync(settings, "utf8"));
+  next.routes[0].efforts = ["xhigh", "low"];
+  writeFileSync(settings, JSON.stringify(next));
+  const instance = await import(pathToFileURL(join(dir, "router.mjs")).href + "?restart");
+  now += 86400000 - 1;
+  assert.deepEqual(await send(completed, { instance }), ["xhigh"]);
+  now += 1;
+  assert.deepEqual(await send(completed, { instance }), ["disabled"]);
+  assert.deepEqual(await send(completed, { instance }), ["disabled"]);
+});
+
+test("快取依供應商、端點、上游模型與實際 Key 分開，手選值、Ultra 和一般檔位不受影響", async t => {
+  const routes = [nativeRoute, { ...nativeRoute, pickerSlug: "custom/other", providerId: "other" },
+    { ...nativeRoute, pickerSlug: "custom/version", upstreamModel: "ark/gpt-6.3-astra-2026-12-10" },
+    { ...nativeRoute, pickerSlug: "custom/manual", modeEfforts: choices }];
+  const { send, completed, rejected, router, requests } = await persistentGateway(t, routes);
+  assert.deepEqual(await send(({ body }) => body.reasoning.effort === "disabled" ? rejected() : completed()), ["disabled", "max"]);
+  assert.deepEqual(await send(completed, { model: routes[1].pickerSlug }), ["disabled"]);
+  assert.deepEqual(await send(completed, { model: routes[2].pickerSlug }), ["disabled"]);
+  assert.deepEqual(await send(completed, { path: "responses/compact" }), ["disabled"]);
+  assert.deepEqual(await send(completed, { model: routes[3].pickerSlug }), ["low"]);
+  assert.deepEqual(await send(completed, { effort: "ultra" }), ["xhigh"]);
+  assert.deepEqual(await send(completed, { effort: "medium" }), ["medium"]);
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "replacement";
+  assert.deepEqual(await send(completed), ["disabled"]);
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture-secret";
+  writeFileSync(router.KEY_POOL_FILE, JSON.stringify({ providers: { default: [{ id: "backup", keychainService: "test" }] } }));
+  const rotate = ({ key }) => key.endsWith("-backup") ? completed() : new Response("busy", { status: 429 });
+  assert.deepEqual(await send(rotate), ["max", "disabled"]);
+  assert.deepEqual(requests.map(r => r.key), ["Bearer fixture-secret", "Bearer fixture-secret-backup"]);
+  assert.deepEqual(await send(completed), ["disabled"]);
+});
+
+test("Persistent 最高檔也失敗、限流、串流中斷或回傳錯誤時不快取", async t => {
+  const { send, cache, completed, rejected } = await persistentGateway(t, [nativeRoute]);
+  const sse = data => new Response(data, { headers: { "content-type": "text/event-stream" } });
+  const started = 'data: {"type":"response.created","response":{"id":"r1"}}\n\n';
+  const failed = 'data: {"type":"response.failed","response":{"error":{"code":"busy"}}}\n\n';
+  for (const fail of [rejected, () => new Response("busy", { status: 429 }), () => Response.json({ error: { code: "busy" } }),
+    () => sse(failed), () => sse(started), () => sse(started + failed)]) {
+    assert.deepEqual(await send(({ body }) => body.reasoning.effort === "disabled" ? rejected() : fail()), ["disabled", "max"]);
+    assert.equal(existsSync(cache), false);
+  }
+  assert.deepEqual(await send(completed), ["disabled"]);
+  assert.equal(existsSync(cache), false);
 });
