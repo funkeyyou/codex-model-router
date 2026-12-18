@@ -265,6 +265,8 @@ test("不帶指令執行：先只裝管理頁再開啟，網頁可查詢模型�
   const state = (await ui.call("/api/state")).json;
   assert.equal(state.installed, false);
   assert.equal(state.managerOnly, true);
+  assert.equal(state.edition, "standard");
+  assert.equal(JSON.parse(readFileSync(join(runtime, "manager-install.json"), "utf8")).edition, "standard");
   assert.equal(state.versions.installed, releases.latest);
   assert.equal(state.setupBlocked, null);
   assert.ok(state.providerPresets.length > 0, "首次設定也能選常用供應商");
@@ -290,6 +292,63 @@ test("不帶指令執行：先只裝管理頁再開啟，網頁可查詢模型�
   assert.equal((await once(removed, "exit"))[0], 0, removedOutput);
   assert.match(removedOutput, /移除網頁管理頁/);
   assert.equal(existsSync(runtime), false, "回退後管理頁檔案已封存");
+});
+
+test("管理頁安裝與更新保留 Plus，涵蓋首次指定與分版前的紀錄", { timeout: 60000 }, async (t) => {
+  const defer = cleanupStack(t);
+  for (const legacy of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "router-edition-"));
+    defer(() => removeTree(root));
+    const runtime = join(root, "model-router");
+    mkdirSync(runtime);
+    const path = join(runtime, "manager-install.json");
+    if (legacy) writeFileSync(path, JSON.stringify({ version: "1.50.3", installedAt: "before" }));
+    const env = baseEnv(root, runtime, { CODEX_MODEL_ROUTER_TEST_NO_CODEX: "1" });
+    const ui = await startManager(defer, env, { foreground: false, args: legacy ? [] : ["--plus"] });
+    assert.equal((await ui.waitExit())[0], 0, ui.output());
+    assert.equal((await ui.call("/api/state")).json.edition, "plus");
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(record.edition, "plus");
+    if (legacy) assert.equal(record.installedAt, "before");
+    execFileSync(process.execPath, [join(payloadDir, "installer.mjs"), "update"], { env, timeout: 15000 });
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).edition, "plus");
+  }
+});
+
+test("Standard 隱藏指令狀態並拒絕直接呼叫，指定 Plus 後重開仍保留原有設定", { timeout: 60000 }, async (t) => {
+  const defer = cleanupStack(t);
+  const root = mkdtempSync(join(tmpdir(), "router-edition-api-"));
+  defer(() => removeTree(root));
+  const runtime = join(root, "model-router");
+  mkdirSync(runtime);
+  const env = baseEnv(root, runtime, { CODEX_MODEL_ROUTER_TEST_NO_CODEX: "1" });
+  const path = join(runtime, "install.json");
+  const original = { version: releases.latest, port: 9, routes: [], providers: [], edition: "standard" };
+  writeFileSync(path, JSON.stringify(original));
+  writeFileSync(join(runtime, "settings.json"), JSON.stringify(original));
+  writeFileSync(join(runtime, "models.json"), JSON.stringify({ models: [] }));
+  const ui = await startManager(defer, env, { foreground: false, args: [] });
+  assert.equal((await ui.waitExit())[0], 0, ui.output());
+  const state = (await ui.call("/api/state")).json;
+  assert.equal(state.edition, "standard");
+  assert.equal("keysmith" in state || "gptInstruct" in state, false);
+  for (const type of ["set-keysmith", "set-gpt-instruct"]) {
+    const result = await ui.runJob(type, { enabled: true, edition: "plus" });
+    assert.equal(result.status, "failed");
+    assert.match(JSON.stringify(result), /Standard/);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), original);
+  // 實際由 Bash / Windows PowerShell 5.1 傳入旗標，再執行一次預設安裝指令。
+  const [command, ...prefix] = process.platform === "win32"
+    ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", powershellPath]
+    : ["bash", shellPath];
+  for (const args of [["--plus"], []]) {
+    execFileSync(command, [...prefix, ...args], { env, timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ...original, edition: "plus" });
+    const updated = (await ui.call("/api/state")).json;
+    assert.equal(updated.edition, "plus");
+    assert.ok("keysmith" in updated && "gptInstruct" in updated);
+  }
 });
 
 test("沒有 Codex 的首次啟動：背景管理頁、供應商查詢與解除安裝皆可用，Codex設定回報使用條件", { timeout: 60000 }, async (t) => {

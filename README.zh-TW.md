@@ -4,6 +4,8 @@
 
 **讓 Codex Desktop 和 Claude Desktop 都能用上 Claude 與第三方 API 模型。** 在 Codex 的模型選單裡加入自訂模型，官方 GPT 照常使用；也能一鍵把第三方 Claude API 接入 Claude Desktop。兩者擇一安裝即可，支援 macOS 與 Windows。
 
+首次安裝預設使用標準版（Standard）。重新執行安裝指令或更新時，會保留已安裝的版本類型和設定。
+
 **交給 AI 安裝**：把下面這段話複製給 Codex 或 Claude（Claude Code），它會替你下載並執行安裝器。
 
 ```text

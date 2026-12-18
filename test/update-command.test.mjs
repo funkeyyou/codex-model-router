@@ -40,6 +40,20 @@ const manifest = () => ({
 
 const LEGACY_PROVIDER_FIELDS = ["apiRoot", "baseUrl", "keychainService", "keychainAccount", "credentialPath"];
 
+test("全新安裝使用 Standard，分版前的安裝保留 Plus，更新與重裝不改變選擇", () => {
+  assert.equal(installer.resolveEdition(null), "standard");
+  assert.equal(installer.resolveEdition(null, true), "plus");
+  assert.equal(installer.resolveEdition({ version: "1.50.3", edition: "unknown" }), "standard");
+  assert.equal(installer.resolveEdition({ edition: "standard" }, true), "plus");
+  for (const [record, expected] of [[manifest(), "plus"], [{ ...manifest(), edition: "standard" }, "standard"],
+    [{ ...manifest(), edition: "plus" }, "plus"]]) {
+    const first = planUpdate(record, settings(), "1.51.0");
+    assert.equal(first.manifest.edition, expected);
+    assert.equal(planUpdate(first.manifest, first.settings, "1.51.1").manifest.edition, expected);
+    assert.equal(installer.resolveEdition(first.manifest), expected);
+  }
+});
+
 test("舊版單一供應商的欄位搬進 providers，其餘設定逐欄位保持不變", () => {
   const before = settings();
   const plan = planUpdate(manifest(), before, "1.17.0");

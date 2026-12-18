@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.50.3";
+const INSTALLER_VERSION = "1.51.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -55,7 +55,9 @@ const EFFORT_DESCRIPTIONS = {
 };
 
 const env = process.env;
-const requestedAction = process.argv[2]?.toLowerCase() ?? null;
+const cliArgs = process.argv.slice(2);
+const plusRequested = cliArgs.includes("--plus");
+const requestedAction = cliArgs.find(arg => arg !== "--plus")?.toLowerCase() ?? null;
 // 外殼傳來的是 $0，照 README 執行 `bash codex-model-router.sh` 時只是相對路徑；背景管理程序
 // 由 launchd 啟動，工作目錄不同，相對路徑會找不到檔案。一開始就轉成絕對路徑。
 const scriptPath = env.CODEX_MODEL_ROUTER_SCRIPT_PATH ? resolve(env.CODEX_MODEL_ROUTER_SCRIPT_PATH) : undefined;
@@ -601,6 +603,14 @@ const managerRecordPath = join(installRoot, "manager-install.json");
 function readManagerRecord() {
   if (!existsSync(managerRecordPath)) return null;
   try { return JSON.parse(readFileSync(managerRecordPath, "utf8")); } catch { return null; }
+}
+
+// 首次啟動可能只安裝管理頁。兩種紀錄都以缺少 edition 辨認分版前的安裝，
+// 不依賴全域指令的開關狀態。已明確選定的 Standard 只在指定 Plus 時升級。
+export function resolveEdition(record, requestPlus = false) {
+  if (requestPlus || record?.edition === "plus") return "plus";
+  if (record?.version && !Object.hasOwn(record, "edition")) return "plus";
+  return "standard";
 }
 
 function extractRouterSource() {
@@ -1358,7 +1368,7 @@ export function releasesBetween(catalog, installedVersion) {
 }
 
 async function printVersionSummary() {
-  const manifest = readManifest();
+  const manifest = readManifest() || readManagerRecord();
   const installedVersion = terminalSafeText(manifest?.version, 32) || null;
   printHeading("版本信息");
   console.log(`已安裝版本：${installedVersion || "尚未安裝"}`);
@@ -5084,6 +5094,7 @@ async function install(preset = null) {
 
     const manifest = manifestWithProviders({
       version: INSTALLER_VERSION,
+      edition: resolveEdition(entrySource, plusRequested),
       installedAt: new Date().toISOString(),
       providerId: "openai",
       legacyProviderId: PROVIDER_ID,
@@ -6399,7 +6410,7 @@ export function planUpdate(manifest, settings, installerVersion = INSTALLER_VERS
     // 舊版放在頂層的單一供應商欄位搬進 providers（見 installedProviders）。
     settings: withProviders({ ...settings, routes, version: installerVersion }, providers),
     manifest: manifestWithProviders({
-      ...manifest, version: installerVersion,
+      ...manifest, version: installerVersion, edition: resolveEdition(manifest),
       ...(Array.isArray(manifest.routes) ? { routes: manifest.routes.map(updateRoute) } : {}),
     }, providers),
   };
@@ -6432,7 +6443,7 @@ async function update() {
   const settings = existsSync(settingsPath)
     ? JSON.parse(readFileSync(settingsPath, "utf8"))
     : null;
-  const plan = planUpdate(manifest, settings);
+  const plan = planUpdate(plusRequested && manifest ? { ...manifest, edition: "plus" } : manifest, settings);
   if (!plan.ok) {
     if (plan.reason === "installer-older") {
       fail(
@@ -6583,8 +6594,10 @@ async function update() {
   else if (previousCatalogPath) console.log("注意：保留了您自行設定的 model_catalog_json；該設定會停用啟動時同步模型清單。");
   console.log(`備份：${backupDir}`);
   if (serviceWarning) console.log(`\n注意：${serviceWarning}`);
-  try { migrateKeysmithGptOnly(); } catch (error) {
-    console.error(`Keysmith GPT-only migration: ${error.message}`);
+  if (plan.manifest.edition === "plus") {
+    try { migrateKeysmithGptOnly(); } catch (error) {
+      console.error(`Keysmith GPT-only migration: ${error.message}`);
+    }
   }
   try { refreshRelayImagegen(); } catch (error) {
     console.error(`路由器已更新，中轉生圖技能保持原狀：${error.message}`);
@@ -7453,8 +7466,9 @@ async function uninstallManagerOnly({ deferArchive = false } = {}) {
 // 只裝管理頁時第一次執行安裝器：放好管理頁、捷徑與 Codex 入口，不安裝路由器、不改模型設定。
 async function installManagerOnly() {
   ensureDirectory(installRoot);
-  writeJsonAtomic(managerRecordPath, { ...(readManagerRecord() || {}), version: INSTALLER_VERSION,
-    installedAt: readManagerRecord()?.installedAt || new Date().toISOString() });
+  const record = readManagerRecord();
+  writeJsonAtomic(managerRecordPath, { ...record, version: INSTALLER_VERSION,
+    edition: resolveEdition(record, plusRequested), installedAt: record?.installedAt || new Date().toISOString() });
   const result = await installManagerLauncher();
   printManagerLauncher(result);
   return result;
@@ -8333,7 +8347,7 @@ async function managerState() {
     const desktop = desktopApp();
     const record = readManagerRecord();
     return {
-      installed: false, managerOnly: Boolean(record), platform: process.platform,
+      installed: false, managerOnly: Boolean(record), edition: resolveEdition(record), platform: process.platform,
       versions: { manager: INSTALLER_VERSION, installed: terminalSafeText(record?.version, 32) || null },
       setupBlocked: null,
       codex: { available: Boolean(codexBin), connected: false },
@@ -8411,8 +8425,9 @@ async function managerState() {
   }
   const desktop = desktopApp();
   const shortcut = managerShortcutPath();
+  const edition = resolveEdition(manifest);
   return {
-    installed: true,
+    installed: true, edition,
     codex: { available: Boolean(codexBin), connected: codexIntegrationEnabled(manifest) },
     platform: process.platform,
     versions: {
@@ -8444,7 +8459,7 @@ async function managerState() {
     privacyFilter: normalizePrivacyFilterSetting(settings.privacyFilter),
     loopbackProxy: health.ok ? loopbackProxy : null,
     account: codexIntegrationEnabled() ? safeAccountPlan() : null,
-    ...await managerInstructionStatuses(),
+    ...(edition === "plus" ? await managerInstructionStatuses() : {}),
     backgroundModels: readBackgroundModels(),
     searchModel: searchModelState(settings, catalogModels),
     config: hints === undefined ? null : hints,
@@ -10912,6 +10927,8 @@ export function setGptInstructEnabled(enabled, options) {
 }
 
 async function managerSetInstructions(id, { enabled, version } = {}) {
+  // 以磁碟上的紀錄為準，不能相信頁面傳來的版本或已開啟的舊分頁。
+  if (resolveEdition(readManifest()) !== "plus") fail("Standard 不支援此功能。");
   requireCodexIntegration();
   assertManagerWritable();
   requireInstallation();
@@ -11870,18 +11887,22 @@ async function chooseAction() {
 // 不帶指令執行：直接開啟網頁管理頁。什麼都沒裝時先只裝管理頁（捷徑與 Codex 入口），
 // 不安裝路由器、不加模型；連接供應商或調整全域上下文都在網頁上做。終端選單（menu）作為備用。
 async function startManager() {
-  const installed = Boolean(readManifest());
-  if (!installed) {
-    if (isWindows && !testMode) assertScriptHostAvailable();
-  }
-  if (!installed && !readManagerRecord()) {
+  const installed = readManifest();
+  const record = installed || readManagerRecord();
+  if (!installed && isWindows && !testMode) assertScriptHostAvailable();
+  if (!record) {
     printHeading("安裝網頁管理頁");
     console.log("只安裝管理頁與捷徑；偵測到 Codex 時另外建立入口。之後可在管理頁連接供應商，不需要先安裝 Codex。");
     await installManagerOnly();
-  } else if (!installed) {
-    const record = readManagerRecord();
-    // 用較新的安裝器開啟時順便更新管理頁副本與入口。
-    if (compareVersions(INSTALLER_VERSION, record.version) === 1) await installManagerOnly();
+  } else if (!installed && compareVersions(INSTALLER_VERSION, record.version) === 1) {
+    await installManagerOnly();
+  } else {
+    // 開啟既有安裝時僅記錄版本選擇，不重裝服務或改動使用者設定。
+    const edition = resolveEdition(record, plusRequested);
+    if (record.edition !== edition) {
+      if (record.version) assertInstallerNotOlder(record.version);
+      writeJsonAtomic(installed ? manifestPath : managerRecordPath, { ...record, edition });
+    }
   }
   printHeading("開啟網頁管理介面");
   if (!installed) console.log("尚未連接供應商：可以在管理頁連接 API 供應商，或先只調整全域上下文。");
@@ -11895,6 +11916,10 @@ async function startManager() {
 // 測試會 import 本檔以驗證版本比較等純函式，此時不能真的執行安裝流程。
 if (!process.env.CODEX_MODEL_ROUTER_IMPORT_ONLY) {
   try {
+    if (plusRequested && (cliArgs.length !== (requestedAction ? 2 : 1) ||
+        ![null, "start", "install", "setup", "update", "upgrade"].includes(requestedAction))) {
+      fail("此參數僅適用於安裝或更新。");
+    }
     const versionAwareActions = new Set([
       "install",
       "setup",

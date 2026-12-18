@@ -2129,7 +2129,8 @@ function renderSidebar() {
   const version = (versionInfo && versionInfo.installed) || (state && state.versions && (state.versions.installed || state.versions.manager));
   const hasUpdate = Boolean(versionInfo && (versionInfo.status === "update-available" || versionInfo.localNewer));
   // replaceChildren 會把 null 印成文字 "null"，可有可無的節點要先濾掉。
-  badge.replaceChildren(...["v" + (version || "—"), hasUpdate ? h("span", { class: "dot", title: t("有新版本") }) : null].filter(Boolean));
+  const edition = state?.edition === "plus" ? "Plus" : "Standard";
+  badge.replaceChildren(...["v" + (version || "—") + (state ? " · " + edition : ""), hasUpdate ? h("span", { class: "dot", title: t("有新版本") }) : null].filter(Boolean));
   badge.classList.toggle("has-update", hasUpdate);
   badge.title = hasUpdate ? t("有新版本，點擊查看") : t("版本資訊");
 
@@ -3959,7 +3960,8 @@ function renderSettings() {
     settingGroup(t("帳號"), renderQuotaModePanel(blocked), renderQuotaProtectionPanel(blocked)),
     settingGroup(t("上下文與歷史"), renderGlobalContextPanel(blocked), renderToolOutputBudgetPanel(blocked)),
     settingGroup(t("其他"), renderSubagentSettingsPanel(blocked), renderClaudeRefusalAutoContinuePanel(blocked),
-      renderPrivacyFilterPanel(blocked), renderKeysmithPanel(blocked), renderGptInstructPanel(blocked)),
+      renderPrivacyFilterPanel(blocked),
+      ...(state.edition === "plus" ? [renderKeysmithPanel(blocked), renderGptInstructPanel(blocked)] : [])),
     settingGroup(t("模型選單"), renderOfficialModelVisibilityPanel(blocked), renderHiddenModelsPanel(blocked)),
   ];
 }

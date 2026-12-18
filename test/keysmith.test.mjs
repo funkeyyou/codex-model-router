@@ -220,3 +220,16 @@ test("gpt-instruct and Keysmith exclude each other and disabling restores baseli
   await assert.rejects(installer.setGptInstructEnabled(true, offline), /Keysmith/);
   await installer.setKeysmithEnabled(false, offline);
 });
+
+test("僅 Plus 管理頁建立兩個全域指令面板，其他設定維持可用", () => {
+  const code = managerPage.slice(managerPage.indexOf("function renderSettings("), managerPage.indexOf("function renderCodexConnection("));
+  for (const edition of ["standard", "plus", undefined]) {
+    const context = { state: { installed: true, edition }, codexAvailable: () => true, codexConnected: () => true,
+      writeBlocked: () => false, t: text => text, sectionTitle: text => text, pageHead: () => null,
+      settingGroup: (title, ...rows) => rows };
+    for (const [, name] of code.matchAll(/(render\w+Panel)\(blocked\)/g)) context[name] = () => name;
+    const rows = vm.runInNewContext(code + "\nrenderSettings().flat()", context);
+    assert.ok(rows.includes("renderPrivacyFilterPanel"));
+    for (const name of ["renderKeysmithPanel", "renderGptInstructPanel"]) assert.equal(rows.includes(name), edition === "plus");
+  }
+});

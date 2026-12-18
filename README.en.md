@@ -4,6 +4,8 @@
 
 **Use Claude and third-party API models in Codex Desktop and Claude Desktop.** Add custom models to the Codex model picker alongside the official GPT models, or connect third-party Claude APIs to Claude Desktop in one click. Either app is enough; works on macOS and Windows.
 
+New installations use Standard by default. Running the installer again or updating preserves your current edition and settings.
+
 **Install with an AI agent**: copy the prompt below into Codex or Claude (Claude Code) and it will download and run the installer for you.
 
 ```text
