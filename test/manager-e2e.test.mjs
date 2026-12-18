@@ -338,10 +338,10 @@ test("Standard 隱藏指令狀態並拒絕直接呼叫，指定 Plus 後重開�
     assert.match(JSON.stringify(result), /Standard/);
   }
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), original);
-  // 實際由 Bash / Windows PowerShell 5.1 傳入旗標，再執行一次預設安裝指令。
+  // macOS / Windows 以實際安裝器傳入旗標。Linux 沒有對應的外殼，直接執行相同的內嵌程式。
   const [command, ...prefix] = process.platform === "win32"
     ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", powershellPath]
-    : ["bash", shellPath];
+    : process.platform === "darwin" ? ["bash", shellPath] : [process.execPath, join(payloadDir, "installer.mjs")];
   for (const args of [["--plus"], []]) {
     execFileSync(command, [...prefix, ...args], { env, timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ...original, edition: "plus" });
