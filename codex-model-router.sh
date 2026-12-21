@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.51.0";
+const INSTALLER_VERSION = "1.51.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3622,14 +3622,14 @@ export function catalogTemplateFor(officialModels, route) {
 // 完成，上游不必支援 Responses 原生的 tool_search：
 //   - Code Mode：exec 說明只寫核心工具，其他工具改列命名空間清單，模型用到時從 ALL_TOOLS 查。
 //   - 一般函式工具模式：Codex 改送一個 execution:"client" 的 tool_search 工具，由 Codex 執行搜尋。
-//     chat-bridge.mjs 會把它轉成函式並把模型的呼叫改回 tool_search_call；目前只對 Antigravity CLI
-//     開啟，其他 Chat Completions 上游的模型能否照著先搜再用尚未驗證，維持關閉。
+//     chat-bridge.mjs 會把它轉成函式並把模型的呼叫改回 tool_search_call；支援 Antigravity CLI 與 DeepSeek Chat。
 // 組合模型的大腦與雙手可能分屬兩種模式，也先關閉。router.mjs 的 customToolSearch 是同一條規則，
 // 兩邊要一起改。
 export function customToolSearch(route, entry, template) {
   if (template?.supports_search_tool !== true || route?.transport === "combo") return false;
   if (entry?.tool_mode === "code_mode_only") return route?.translate !== "chat";
-  return route?.transport === "antigravity-cli";
+  return route?.transport === "antigravity-cli" ||
+    (route?.translate === "chat" && /(?:^|\/)deepseek(?:[-/]|$)/i.test(route.upstreamModel || ""));
 }
 
 function deepGet(object, path) {
@@ -12541,11 +12541,12 @@ export function syncCustomInstructions(catalog, routes) {
 
 // 與 installer.mjs 的 customToolSearch 相同：沿用官方模板的 supports_search_tool。Code Mode 只靠
 // Codex 本機的 ALL_TOOLS；一般函式工具模式靠 chat-bridge.mjs 轉譯 Codex 本機執行的 tool_search，
-// 目前只開 Antigravity CLI。組合模型維持關閉。
+// 支援 Antigravity CLI 與 DeepSeek Chat。組合模型維持關閉。
 export function customToolSearch(route, entry, template) {
   if (template?.supports_search_tool !== true || route?.transport === "combo") return false;
   if (entry?.tool_mode === "code_mode_only") return route?.translate !== "chat";
-  return route?.transport === "antigravity-cli";
+  return route?.transport === "antigravity-cli" ||
+    (route?.translate === "chat" && /(?:^|\/)deepseek(?:[-/]|$)/i.test(route.upstreamModel || ""));
 }
 
 // 只合併同帳號、同 client_version 同時進行的查詢；完成後立刻移除，不會讓下一次

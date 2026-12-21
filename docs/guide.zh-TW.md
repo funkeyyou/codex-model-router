@@ -445,7 +445,7 @@ Ark 不支援指定尺寸／品質或透明背景，`--size`、`--quality` 須�
 **1.48.4 起，自訂模型沿用官方的工具延後載入。** 官方模型的目錄項目開啟 `supports_search_tool` 時，
 Codex 只送核心工具，插件與 MCP 工具改列一份命名空間清單，用到時才取得完整定義；整個過程在 Codex 本機完成，
 上游不必支援 Responses 原生 `tool_search`。Code Mode 的模型（Responses 轉送與 Claude 轉譯）從 `ALL_TOOLS`
-查完整定義再呼叫。一般函式工具模式的 Antigravity CLI 則會收到一個 `execution:"client"` 的 `tool_search`
+查完整定義再呼叫。一般函式工具模式的 Antigravity CLI 與 DeepSeek Chat 則會收到一個 `execution:"client"` 的 `tool_search`
 工具，路由器把它轉成同名函式；模型呼叫時改回 `tool_search_call` 交給 Codex 搜尋，下一輪 Codex 帶回的完整定義
 併進工具清單。這些模型沿用同名官方模型（沒有同名時用 gpt-5.6-sol）的設定，安裝、更新與每次同步官方清單時
 自動對齊。其他 Chat Completions 上游與組合模型尚未驗證先搜再用，維持關閉。實測同一份工具組合，第一輪輸入

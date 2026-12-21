@@ -18,7 +18,7 @@ const route = (upstreamModel, extra = {}) => ({ pickerSlug: "custom/" + upstream
   displayName: upstreamModel, providerHost: "gateway.example", efforts: ["low", "high"], ...extra });
 const neonRoute = route("gemini-4-neon", { translate: "chat", transport: "antigravity-cli", efforts: [] });
 
-test("Code Mode 與 Antigravity CLI 的自訂模型沿用官方的延後載入；其他 Chat 轉譯與組合模型維持關閉", () => {
+test("Code Mode、DeepSeek Chat 與 Antigravity CLI 的自訂模型沿用官方的延後載入；其他 Chat 轉譯與組合模型維持關閉", () => {
   const entry = (value) => installer.customCatalogEntry(templates, value, 0);
   assert.equal(entry(route("gpt-6.2-sol")).supports_search_tool, true);
   assert.equal(entry(route("claude-opus-5-5", { translate: "anthropic" })).supports_search_tool, true,
@@ -27,7 +27,8 @@ test("Code Mode 與 Antigravity CLI 的自訂模型沿用官方的延後載入�
   const neon = entry(neonRoute);
   assert.equal(neon.tool_mode, undefined);
   assert.equal(neon.supports_search_tool, true, "一般函式工具模式改由路由器轉譯 Codex 的 tool_search");
-  assert.equal(entry(route("deepseek-chat", { translate: "chat" })).supports_search_tool, false);
+  assert.equal(entry(route("deepseek-chat", { translate: "chat" })).supports_search_tool, true);
+  assert.equal(entry(route("kimi-k2", { translate: "chat" })).supports_search_tool, false);
   assert.equal(entry(route("gemini-4-hydrogen", { transport: "combo", combo: {} })).supports_search_tool, false);
   assert.equal(installer.customCatalogEntry([], route("gpt-6.2-sol"), 0).supports_search_tool, false, "獨立模式沒有模板");
 });
@@ -280,4 +281,18 @@ test("轉譯層替工具搜尋鑄的 id 在送往其他上游前拿掉，Codex �
   assert.equal("id" in input[0], false);
   assert.equal(input[0].call_id, "call_search");
   assert.equal(input[1], codexOutput);
+});
+
+test("DeepSeek Chat 同步既有目錄時啟用搜尋，保留一般函式模式", () => {
+  for (const name of ["deepseek-flash", "i2pp/deepseek-v4.1-flash-abliterated"]) {
+    const ds = route(name, { translate: "chat" });
+    const original = { ...installer.customCatalogEntry(templates, ds, 0), supports_search_tool: false };
+    for (const sync of [installer.refreshCustomCatalogCapabilities, router.syncCustomInstructions]) {
+      const model = sync({ models: [...templates, original] }, [ds]).models.at(-1);
+      assert.equal(model.supports_search_tool, true);
+      assert.equal(model.tool_mode, undefined);
+    }
+    assert.equal(router.customToolSearch(ds, original, { supports_search_tool: false }), false);
+    assert.equal(router.customToolSearch({ ...ds, transport: "combo" }, original, templates[0]), false);
+  }
 });
