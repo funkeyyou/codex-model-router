@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.51.1";
+const INSTALLER_VERSION = "1.51.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -21786,7 +21786,15 @@ export function toChatRequest(body, route) {
       case "message": {
         if (item.role === "developer" || item.role === "system") {
           const text = textOf(item.content);
-          if (text) systemParts.push(text);
+          // DeepSeek 依前綴快取。命令狀態是緊接工具輸出的快照，不能每次都插回開頭。
+          const last = messages.at(-1);
+          if (item.role === "developer" && last?.role === "tool" &&
+              /(?:^|\/)deepseek(?:[-/]|$)/i.test(route.upstreamModel || "") &&
+              /^\s*<command_sessions>[^<>]*<\/command_sessions>\s*$/.test(text) &&
+              ["function_call_output", "custom_tool_call_output", "local_shell_call_output"].includes(inputItems[index - 1]?.type) &&
+              last.tool_call_id === (inputItems[index - 1].call_id || inputItems[index - 1].id)) {
+            last.content += "\n\n" + text;
+          } else if (text) systemParts.push(text);
           break;
         }
         if (item.role === "assistant") {

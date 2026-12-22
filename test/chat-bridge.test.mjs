@@ -421,3 +421,23 @@ test("壓縮回合只輸出一個 compaction 項目，內容是模型寫的摘�
   assert.equal(decoded.compaction, "摘要內容");
   assert.equal(events.some((event) => event.type === "response.output_text.delta"), false, "壓縮回合的內容不能外送");
 });
+
+test("DeepSeek 命令狀態跟著工具結果，不改寫前輪快取前綴或拆散平行工具", () => {
+  const status = value => ({ ...user(`<command_sessions>${value}</command_sessions>`), role: "developer" });
+  const base = [{ ...user("rule"), role: "developer" }, user("run")];
+  const batch = [...base, call("a"), call("b"), output("a"), status("running 4813"), output("b")];
+  const next = [...batch, call("c", "write_stdin"), output("c"), status("none")];
+  for (const upstreamModel of ["deepseek-flash", "i2pp/deepseek-v4.1-flash-abliterated"]) {
+    const convert = input => translate({ input }, { upstreamModel }).messages;
+    const first = convert(batch);
+    const second = convert(next);
+    assert.deepEqual(first.slice(0, 2), convert(base));
+    assert.deepEqual(second.slice(0, first.length), first);
+    assert.deepEqual(second.map(m => m.role), ["system", "user", "assistant", "tool", "tool", "assistant", "tool"]);
+    assert.equal(first[3].content, "result\n\n<command_sessions>running 4813</command_sessions>");
+    assert.equal(second.at(-1).content, "result\n\n<command_sessions>none</command_sessions>");
+    assert.match(convert([...next, { ...user("new rule"), role: "developer" }])[0].content, /new rule/);
+    assert.match(convert([status("none"), user("run")])[0].content, /command_sessions/);
+  }
+  assert.match(translate({ input: next }, { upstreamModel: "kimi-k2" }).messages[0].content, /command_sessions/);
+});
