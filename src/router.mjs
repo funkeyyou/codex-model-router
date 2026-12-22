@@ -467,11 +467,14 @@ export function syncCustomInstructions(catalog, routes) {
   return changed || searchChanged ? { ...catalog, models } : catalog;
 }
 
-// 與 installer.mjs 的 customToolSearch 相同：沿用官方模板的 supports_search_tool。Code Mode 只靠
-// Codex 本機的 ALL_TOOLS；一般函式工具模式靠 chat-bridge.mjs 轉譯 Codex 本機執行的 tool_search，
-// 支援 Antigravity CLI 與 DeepSeek Chat。組合模型維持關閉。
+// 與 installer.mjs 的 customToolSearch 相同。Code Mode 依官方模板的 supports_search_tool，
+// 一般函式工具模式靠 chat-bridge.mjs 轉譯 Codex 本機執行的 tool_search，
+// 支援函式工具的 Chat Completions API 路由預設開啟。組合模型維持關閉。
 export function customToolSearch(route, entry, template) {
-  if (template?.supports_search_tool !== true || route?.transport === "combo") return false;
+  if (route?.transport === "combo") return false;
+  if (route?.deferTools === false) return false;
+  if (route?.translate === "chat" && route?.chatTools !== false) return true;
+  if (template?.supports_search_tool !== true) return false;
   if (entry?.tool_mode === "code_mode_only") return route?.translate !== "chat";
   return route?.transport === "antigravity-cli" ||
     (route?.translate === "chat" && /(?:^|\/)deepseek(?:[-/]|$)/i.test(route.upstreamModel || ""));

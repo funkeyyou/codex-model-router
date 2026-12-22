@@ -1,6 +1,13 @@
 {
-  "latest": "1.51.2",
+  "latest": "1.51.3",
   "releases": [
+    {
+      "version": "1.51.3",
+      "date": "2026-12-22",
+      "changes": [
+        "Chat Completions API Key 模型預設啟用外掛與 MCP 工具的按需載入，Gemini 等模型不再一開始送出完整工具定義。個別上游可用 deferTools=false 關閉按需載入並保留一般工具呼叫。"
+      ]
+    },
     {
       "version": "1.51.2",
       "date": "2026-12-22",

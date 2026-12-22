@@ -17,8 +17,10 @@ const templates = [official("gpt-5.6-sol"), official("gpt-6.2-sol"), official("g
 const route = (upstreamModel, extra = {}) => ({ pickerSlug: "custom/" + upstreamModel, upstreamModel,
   displayName: upstreamModel, providerHost: "gateway.example", efforts: ["low", "high"], ...extra });
 const neonRoute = route("gemini-4-neon", { translate: "chat", transport: "antigravity-cli", efforts: [] });
+const geminiApiRoute = route("gemini-4-neon", { translate: "chat", efforts: [] });
+const hydrogenApiRoute = route("gemini-4-hydrogen", { translate: "chat", efforts: [] });
 
-test("Code Mode、DeepSeek Chat 與 Antigravity CLI 的自訂模型沿用官方的延後載入；其他 Chat 轉譯與組合模型維持關閉", () => {
+test("Code Mode 與 Chat Completions 自訂模型使用延後載入；組合模型維持關閉", () => {
   const entry = (value) => installer.customCatalogEntry(templates, value, 0);
   assert.equal(entry(route("gpt-6.2-sol")).supports_search_tool, true);
   assert.equal(entry(route("claude-opus-5-5", { translate: "anthropic" })).supports_search_tool, true,
@@ -27,14 +29,24 @@ test("Code Mode、DeepSeek Chat 與 Antigravity CLI 的自訂模型沿用官方�
   const neon = entry(neonRoute);
   assert.equal(neon.tool_mode, undefined);
   assert.equal(neon.supports_search_tool, true, "一般函式工具模式改由路由器轉譯 Codex 的 tool_search");
-  assert.equal(entry(route("deepseek-chat", { translate: "chat" })).supports_search_tool, true);
-  assert.equal(entry(route("kimi-k2", { translate: "chat" })).supports_search_tool, false);
+  assert.equal(entry(geminiApiRoute).supports_search_tool, true, "已驗證的 Gemini 4 API 路由開啟 tool_search");
+  assert.equal(entry(hydrogenApiRoute).supports_search_tool, true, "已驗證的 Gemini 4 API 路由開啟 tool_search");
+  assert.equal(entry(route("deepseek-chat", { translate: "chat", chatTools: true })).supports_search_tool, true,
+    "Chat Completions API 路由預設開啟 tool_search");
+  assert.equal(entry(route("gpt-6.1-terra", { translate: "chat", chatTools: true })).supports_search_tool, true,
+    "Chat 路由即使沒有官方搜尋能力標記也預設開啟");
+  assert.equal(entry(route("text-only", { translate: "chat", chatTools: false })).supports_search_tool, false,
+    "不支援函式工具的 Chat 路由維持關閉");
+  assert.equal(entry(route("known-bad-chat", { translate: "chat", deferTools: false })).supports_search_tool, false,
+    "個別路由可關閉延後載入但保留一般工具呼叫");
+  assert.equal(entry(route("kimi-k2", { translate: "chat" })).supports_search_tool, true,
+    "其他 Chat Completions API 路由預設開啟 tool_search");
   assert.equal(entry(route("gemini-4-hydrogen", { transport: "combo", combo: {} })).supports_search_tool, false);
   assert.equal(installer.customCatalogEntry([], route("gpt-6.2-sol"), 0).supports_search_tool, false, "獨立模式沒有模板");
 });
 
 test("安裝器與路由器的延後載入規則一致", () => {
-  const routes = [route("gpt-6.2-sol"), route("claude-opus-5-5", { translate: "anthropic" }), neonRoute,
+  const routes = [route("gpt-6.2-sol"), route("claude-opus-5-5", { translate: "anthropic" }), neonRoute, geminiApiRoute, hydrogenApiRoute,
     route("combo", { transport: "combo" }), route("cli-opus", { transport: "claude-cli", translate: "anthropic" })];
   for (const value of routes) {
     for (const toolMode of ["code_mode_only", undefined]) {
@@ -292,7 +304,7 @@ test("DeepSeek Chat 同步既有目錄時啟用搜尋，保留一般函式模式
       assert.equal(model.supports_search_tool, true);
       assert.equal(model.tool_mode, undefined);
     }
-    assert.equal(router.customToolSearch(ds, original, { supports_search_tool: false }), false);
+    assert.equal(router.customToolSearch(ds, original, { supports_search_tool: false }), true);
     assert.equal(router.customToolSearch({ ...ds, transport: "combo" }, original, templates[0]), false);
   }
 });
