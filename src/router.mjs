@@ -1774,12 +1774,10 @@ export function recordUsageEvent(context, event) {
   }
 }
 
-// --- 背景任務改用第三方模型 ---------------------------------------------------
+// --- 背景任務模型 ---------------------------------------------------------------
 //
-// 不論使用者選了哪個模型，Codex 都會固定用官方小模型跑幾種背景任務（任務標題、後續建議、
-// 分支描述、記憶整理），因此第三方模型使用者仍在消耗 ChatGPT 額度，API Key 模式下則直接被擋。
-// 使用者在管理頁選了代答模型時，路由器只辨認這些背景任務固定的開頭提示詞，把它們改送該模型；
-// 使用者手動選官方模型的一般對話不受影響。background-model.json 每次比對內容，不必重新啟動。
+// 未設定時保留 Codex 的選擇。輕量任務可指定官方 Luna 或自訂路由，記憶整理獨立設定。
+const OFFICIAL_LIGHT_MODEL = "gpt-6-luna";
 const backgroundModelPath = join(routerDirectory, "background-model.json");
 let backgroundModelCache = { raw: null, light: null, memory: null };
 
@@ -1791,7 +1789,7 @@ export const BACKGROUND_TASK_PATTERNS = [
   ["memory", /^Consolidate the supplied rollout summaries into `memory_summary\.md`/],
 ];
 
-// background-model.json：light 處理任務標題、後續建議與分支描述；memory 處理記憶整理。
+// background-model.json：light 處理任務標題、後續建議、Tab 預測與分支描述；memory 處理記憶整理。
 // 兩者分開設定，記憶整理會呼叫工具、內容長，適合選另一個模型。舊格式 { model } 視為 light。
 function backgroundModelSetting() {
   const raw = readSettingFile(backgroundModelPath);
@@ -1802,7 +1800,7 @@ function backgroundModelSetting() {
     let memory = null;
     try {
       const value = JSON.parse(raw) || {};
-      light = valid(value.light ?? value.model);
+      light = value.light === "official" ? "official" : valid(value.light ?? value.model);
       memory = valid(value.memory);
     } catch { /* 損壞或寫到一半：當成未設定。 */ }
     backgroundModelCache = { raw, light, memory };
@@ -1835,23 +1833,34 @@ function firstPromptTexts(body) {
   return texts.map((text) => text.trimStart());
 }
 
-// 選了自訂模型的聊天，Codex 也會用同一個自訂模型跑這些背景任務，同樣辨識、記錄與改送。
-export function backgroundTaskKind(body) {
+// thread/sample 複製聊天歷史，裡面可能有其他任務的提示詞。優先看本輪的來源標記。
+// WebSocket 把每輪的 metadata 放在訊息內，HTTP 則可能只帶同名標頭。
+function isComposerPrediction(body, headers) {
+  const client = body.client_metadata;
+  let turn = client?.["x-codex-turn-metadata"] ?? headers?.["x-codex-turn-metadata"];
+  if (typeof turn === "string") {
+    try { turn = JSON.parse(turn); } catch { return false; }
+  }
+  const source = turn ?? client;
+  return source?.thread_source === "composer_predictions" || source?.turn_trigger === "composer_predictions";
+}
+
+export function backgroundTaskKind(body, headers) {
   if (typeof body?.model !== "string") return null;
+  if (isComposerPrediction(body, headers)) return "prediction";
   for (const text of firstPromptTexts(body)) {
     for (const [kind, pattern] of BACKGROUND_TASK_PATTERNS) if (pattern.test(text)) return kind;
   }
   return null;
 }
 
-// 回傳要使用的請求內容：背景任務且已選代答模型（路由仍存在）時換成該模型，其他原樣回傳。
-// 改送後的請求以 Symbol 標記原本的背景任務種類（JSON 序列化不會帶出），供使用記錄辨識。
+// Symbol 不會送給上游。由 WebSocket 轉送 HTTP 時沿用已選的路由。
 const BACKGROUND_KIND = Symbol("backgroundKind");
-export function applyBackgroundModel(body) {
-  const kind = backgroundTaskKind(body);
-  if (!kind) return body;
-  const target = backgroundModelFor(kind);
-  if (!target || target === body.model || !routeMap.has(target)) return body;
+export function applyBackgroundModel(body, kind = backgroundTaskKind(body)) {
+  if (!kind || body[BACKGROUND_KIND]) return body;
+  const selected = backgroundModelFor(kind);
+  const target = selected === "official" ? OFFICIAL_LIGHT_MODEL : selected;
+  if (!target || target === body.model || (selected !== "official" && !routeMap.has(target))) return body;
   stats.backgroundRerouted += 1;
   stats.backgroundReroutedByKind[kind] = (stats.backgroundReroutedByKind[kind] || 0) + 1;
   return { ...body, model: target, [BACKGROUND_KIND]: kind };
@@ -5259,8 +5268,13 @@ export async function fetchModelUpstream(
   const startedAt = meta.startedAt ?? Date.now();
   // 組合模型送回自己的內部請求：不保存歷史（外層才是 Codex 看到的回應）、不覆寫記住的路由。
   const comboRole = comboInternalRole(requestHeaders);
-  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body);
-  body = applyBackgroundModel(body);
+  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body, requestHeaders);
+  if (!comboRole) {
+    const routed = applyBackgroundModel(body, meta.backgroundKind);
+    // 官方 HTTP 直通原本會重用未改寫的請求位元組。
+    if (routed !== body) bodyBuffer = null;
+    body = routed;
+  }
   const selected = chooseRoute(requestHeaders, body);
   const pinned = selected?.protocol === "responses" && !isLocalCli(selected) && selected.translate !== "anthropic";
   const forceChat = selected?.protocol === "chat" && !isLocalCli(selected) && selected.translate !== "anthropic";
@@ -5272,7 +5286,7 @@ export async function fetchModelUpstream(
     if (!isCustom) throw rejectQuotaModeOfficial();
   }
   const provider = isCustom && !isLocalCli(route) ? providerForRoute(route) : null;
-  if (!comboRole) rememberRoute(requestHeaders, route);
+  if (!comboRole && !meta.backgroundKind) rememberRoute(requestHeaders, route);
 
   // HTTP 回退與第三方上游不保證支援 previous_response_id，從對應的成功回合重播。
   // 組合的內部請求依角色分開：大腦與雙手若都是 Antigravity CLI，各自續接自己的對話。
@@ -6868,7 +6882,8 @@ async function tryUpstreamWebSocketTurn(
     history.recoveryIds = historyRecoveryCandidates(probe, request.headers);
     history.usage = usageContext({
       requestHeaders: request.headers, model: message?.model, route: "official", provider: null,
-      transport: "upstream-websocket", backgroundKind: null, startedAt,
+      transport: "upstream-websocket", startedAt,
+      backgroundKind: message[BACKGROUND_KIND] ?? backgroundTaskKind(message, request.headers),
     });
     if (chain) {
       stats.upstreamWebSocketIncremental += 1;
@@ -6987,7 +7002,7 @@ export async function handleWebSocketResponseInner(
   connectionState = null,
 ) {
   const startedAt = Date.now();
-  message = applyBackgroundModel(message);
+  message = applyBackgroundModel(message, backgroundTaskKind(message, request.headers));
   const prewarm = isPrewarmRequest(message);
   let route;
   try {

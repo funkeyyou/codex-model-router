@@ -738,6 +738,21 @@ test("網頁管理介面：排序與修改只改模型目錄，Codex 模型清�
   assert.equal(readFileSync(join(root, "auth.json"), "utf8"), originalAuth);
   assert.equal(readFileSync(join(root, "config.toml"), "utf8"), originalConfig);
 
+  // 輕量背景任務與記憶整理可獨立儲存，清除設定時恢復 Codex 預設。
+  const background = (kind, model) => ui.runJob("set-background-model", { kind, model });
+  const readBackground = async () => (await ui.call("/api/state")).json.backgroundModels;
+  assert.deepEqual(await readBackground(), { light: null, memory: null });
+  assert.equal((await background("light", "custom/e2e-a")).status, "succeeded");
+  assert.deepEqual(await readBackground(), { light: "custom/e2e-a", memory: null });
+  assert.equal((await background("memory", "custom/e2e-b")).status, "succeeded");
+  assert.equal((await background("light", "official")).status, "succeeded");
+  assert.deepEqual(await readBackground(), { light: "official", memory: "custom/e2e-b" });
+  assert.equal((await background("memory", "official")).status, "failed");
+  assert.equal((await background("light", null)).status, "succeeded");
+  assert.deepEqual(await readBackground(), { light: null, memory: "custom/e2e-b" });
+  assert.equal((await background("memory", null)).status, "succeeded");
+  assert.equal(existsSync(join(runtime, "background-model.json")), false);
+
   // 網頁搜尋模型：只能選官方模型，寫入 settings.json 的 searchModel；改回自動時移除欄位。
   const searchState = (await ui.call("/api/state")).json.searchModel;
   assert.equal(searchState.configured, null);

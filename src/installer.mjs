@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.52.0";
+const INSTALLER_VERSION = "1.53.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10021,9 +10021,7 @@ export async function disableQuotaMode({ quiet = false } = {}) {
 
 // --- 背景任務模型 ----------------------------------------------------------------
 //
-// Codex 固定用官方小模型跑背景任務；選了代答模型時，路由器把它們改送第三方模型，不再消耗
-// ChatGPT 額度，API Key 模式下也能照常運作。分兩組設定：light（任務標題、後續建議、分支描述）
-// 與 memory（記憶整理，會呼叫工具、內容長）。路由器依修改時間重讀，不必重新啟動。
+// light 可選 Codex 預設、官方 Luna 或自訂模型。記憶整理沿用原有的獨立設定。
 const backgroundModelPath = join(installRoot, "background-model.json");
 export const BACKGROUND_MODEL_KINDS = ["light", "memory"];
 
@@ -10031,7 +10029,7 @@ function readBackgroundModels() {
   const valid = (value) => (typeof value === "string" && value.startsWith("custom/") ? value : null);
   try {
     const value = readJsonIfExists(backgroundModelPath) || {};
-    return { light: valid(value.light ?? value.model), memory: valid(value.memory) };
+    return { light: value.light === "official" ? "official" : valid(value.light ?? value.model), memory: valid(value.memory) };
   } catch { return { light: null, memory: null }; }
 }
 
@@ -10041,7 +10039,8 @@ async function managerSetBackgroundModel({ kind, model } = {}) {
   const { settings } = requireInstallation();
   if (!BACKGROUND_MODEL_KINDS.includes(kind)) fail("未知的背景任務種類。");
   const target = model === null || model === "" || model === undefined ? null : String(model);
-  if (target && !settings.routes.some((route) => route.pickerSlug === target)) {
+  const official = kind === "light" && target === "official";
+  if (target && !official && !settings.routes.some((route) => route.pickerSlug === target)) {
     fail("找不到這個自訂模型，請重新整理管理頁。");
   }
   const current = readBackgroundModels();
@@ -10050,13 +10049,13 @@ async function managerSetBackgroundModel({ kind, model } = {}) {
     return { changed: false, ...current };
   }
   const next = { ...current, [kind]: target };
-  const label = kind === "memory" ? "記憶整理" : "任務標題、後續建議與分支描述";
+  const label = kind === "memory" ? "記憶整理" : "任務標題、後續建議、Tab 預測與分支描述";
   if (next.light || next.memory) {
     writeJsonAtomic(backgroundModelPath, { light: next.light, memory: next.memory, updatedAt: new Date().toISOString() });
   } else {
     rmSync(backgroundModelPath, { force: true });
   }
-  console.log(target ? `${label}改用 ${target}，不必重新啟動。` : `${label}改回 Codex 預設的官方模型。`);
+  console.log(target ? `${label}改用 ${official ? "GPT-6-Luna" : target}，不必重新啟動。` : `${label}改回跟隨 Codex 預設。`);
   return { changed: true, ...next };
 }
 

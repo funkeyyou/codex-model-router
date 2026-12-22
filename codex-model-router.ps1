@@ -178,7 +178,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.52.0";
+const INSTALLER_VERSION = "1.53.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10168,9 +10168,7 @@ export async function disableQuotaMode({ quiet = false } = {}) {
 
 // --- 背景任務模型 ----------------------------------------------------------------
 //
-// Codex 固定用官方小模型跑背景任務；選了代答模型時，路由器把它們改送第三方模型，不再消耗
-// ChatGPT 額度，API Key 模式下也能照常運作。分兩組設定：light（任務標題、後續建議、分支描述）
-// 與 memory（記憶整理，會呼叫工具、內容長）。路由器依修改時間重讀，不必重新啟動。
+// light 可選 Codex 預設、官方 Luna 或自訂模型。記憶整理沿用原有的獨立設定。
 const backgroundModelPath = join(installRoot, "background-model.json");
 export const BACKGROUND_MODEL_KINDS = ["light", "memory"];
 
@@ -10178,7 +10176,7 @@ function readBackgroundModels() {
   const valid = (value) => (typeof value === "string" && value.startsWith("custom/") ? value : null);
   try {
     const value = readJsonIfExists(backgroundModelPath) || {};
-    return { light: valid(value.light ?? value.model), memory: valid(value.memory) };
+    return { light: value.light === "official" ? "official" : valid(value.light ?? value.model), memory: valid(value.memory) };
   } catch { return { light: null, memory: null }; }
 }
 
@@ -10188,7 +10186,8 @@ async function managerSetBackgroundModel({ kind, model } = {}) {
   const { settings } = requireInstallation();
   if (!BACKGROUND_MODEL_KINDS.includes(kind)) fail("未知的背景任務種類。");
   const target = model === null || model === "" || model === undefined ? null : String(model);
-  if (target && !settings.routes.some((route) => route.pickerSlug === target)) {
+  const official = kind === "light" && target === "official";
+  if (target && !official && !settings.routes.some((route) => route.pickerSlug === target)) {
     fail("找不到這個自訂模型，請重新整理管理頁。");
   }
   const current = readBackgroundModels();
@@ -10197,13 +10196,13 @@ async function managerSetBackgroundModel({ kind, model } = {}) {
     return { changed: false, ...current };
   }
   const next = { ...current, [kind]: target };
-  const label = kind === "memory" ? "記憶整理" : "任務標題、後續建議與分支描述";
+  const label = kind === "memory" ? "記憶整理" : "任務標題、後續建議、Tab 預測與分支描述";
   if (next.light || next.memory) {
     writeJsonAtomic(backgroundModelPath, { light: next.light, memory: next.memory, updatedAt: new Date().toISOString() });
   } else {
     rmSync(backgroundModelPath, { force: true });
   }
-  console.log(target ? `${label}改用 ${target}，不必重新啟動。` : `${label}改回 Codex 預設的官方模型。`);
+  console.log(target ? `${label}改用 ${official ? "GPT-6-Luna" : target}，不必重新啟動。` : `${label}改回跟隨 Codex 預設。`);
   return { changed: true, ...next };
 }
 
@@ -13981,12 +13980,10 @@ export function recordUsageEvent(context, event) {
   }
 }
 
-// --- 背景任務改用第三方模型 ---------------------------------------------------
+// --- 背景任務模型 ---------------------------------------------------------------
 //
-// 不論使用者選了哪個模型，Codex 都會固定用官方小模型跑幾種背景任務（任務標題、後續建議、
-// 分支描述、記憶整理），因此第三方模型使用者仍在消耗 ChatGPT 額度，API Key 模式下則直接被擋。
-// 使用者在管理頁選了代答模型時，路由器只辨認這些背景任務固定的開頭提示詞，把它們改送該模型；
-// 使用者手動選官方模型的一般對話不受影響。background-model.json 每次比對內容，不必重新啟動。
+// 未設定時保留 Codex 的選擇。輕量任務可指定官方 Luna 或自訂路由，記憶整理獨立設定。
+const OFFICIAL_LIGHT_MODEL = "gpt-6-luna";
 const backgroundModelPath = join(routerDirectory, "background-model.json");
 let backgroundModelCache = { raw: null, light: null, memory: null };
 
@@ -13998,7 +13995,7 @@ export const BACKGROUND_TASK_PATTERNS = [
   ["memory", /^Consolidate the supplied rollout summaries into `memory_summary\.md`/],
 ];
 
-// background-model.json：light 處理任務標題、後續建議與分支描述；memory 處理記憶整理。
+// background-model.json：light 處理任務標題、後續建議、Tab 預測與分支描述；memory 處理記憶整理。
 // 兩者分開設定，記憶整理會呼叫工具、內容長，適合選另一個模型。舊格式 { model } 視為 light。
 function backgroundModelSetting() {
   const raw = readSettingFile(backgroundModelPath);
@@ -14009,7 +14006,7 @@ function backgroundModelSetting() {
     let memory = null;
     try {
       const value = JSON.parse(raw) || {};
-      light = valid(value.light ?? value.model);
+      light = value.light === "official" ? "official" : valid(value.light ?? value.model);
       memory = valid(value.memory);
     } catch { /* 損壞或寫到一半：當成未設定。 */ }
     backgroundModelCache = { raw, light, memory };
@@ -14042,23 +14039,34 @@ function firstPromptTexts(body) {
   return texts.map((text) => text.trimStart());
 }
 
-// 選了自訂模型的聊天，Codex 也會用同一個自訂模型跑這些背景任務，同樣辨識、記錄與改送。
-export function backgroundTaskKind(body) {
+// thread/sample 複製聊天歷史，裡面可能有其他任務的提示詞。優先看本輪的來源標記。
+// WebSocket 把每輪的 metadata 放在訊息內，HTTP 則可能只帶同名標頭。
+function isComposerPrediction(body, headers) {
+  const client = body.client_metadata;
+  let turn = client?.["x-codex-turn-metadata"] ?? headers?.["x-codex-turn-metadata"];
+  if (typeof turn === "string") {
+    try { turn = JSON.parse(turn); } catch { return false; }
+  }
+  const source = turn ?? client;
+  return source?.thread_source === "composer_predictions" || source?.turn_trigger === "composer_predictions";
+}
+
+export function backgroundTaskKind(body, headers) {
   if (typeof body?.model !== "string") return null;
+  if (isComposerPrediction(body, headers)) return "prediction";
   for (const text of firstPromptTexts(body)) {
     for (const [kind, pattern] of BACKGROUND_TASK_PATTERNS) if (pattern.test(text)) return kind;
   }
   return null;
 }
 
-// 回傳要使用的請求內容：背景任務且已選代答模型（路由仍存在）時換成該模型，其他原樣回傳。
-// 改送後的請求以 Symbol 標記原本的背景任務種類（JSON 序列化不會帶出），供使用記錄辨識。
+// Symbol 不會送給上游。由 WebSocket 轉送 HTTP 時沿用已選的路由。
 const BACKGROUND_KIND = Symbol("backgroundKind");
-export function applyBackgroundModel(body) {
-  const kind = backgroundTaskKind(body);
-  if (!kind) return body;
-  const target = backgroundModelFor(kind);
-  if (!target || target === body.model || !routeMap.has(target)) return body;
+export function applyBackgroundModel(body, kind = backgroundTaskKind(body)) {
+  if (!kind || body[BACKGROUND_KIND]) return body;
+  const selected = backgroundModelFor(kind);
+  const target = selected === "official" ? OFFICIAL_LIGHT_MODEL : selected;
+  if (!target || target === body.model || (selected !== "official" && !routeMap.has(target))) return body;
   stats.backgroundRerouted += 1;
   stats.backgroundReroutedByKind[kind] = (stats.backgroundReroutedByKind[kind] || 0) + 1;
   return { ...body, model: target, [BACKGROUND_KIND]: kind };
@@ -17466,8 +17474,13 @@ export async function fetchModelUpstream(
   const startedAt = meta.startedAt ?? Date.now();
   // 組合模型送回自己的內部請求：不保存歷史（外層才是 Codex 看到的回應）、不覆寫記住的路由。
   const comboRole = comboInternalRole(requestHeaders);
-  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body);
-  body = applyBackgroundModel(body);
+  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body, requestHeaders);
+  if (!comboRole) {
+    const routed = applyBackgroundModel(body, meta.backgroundKind);
+    // 官方 HTTP 直通原本會重用未改寫的請求位元組。
+    if (routed !== body) bodyBuffer = null;
+    body = routed;
+  }
   const selected = chooseRoute(requestHeaders, body);
   const pinned = selected?.protocol === "responses" && !isLocalCli(selected) && selected.translate !== "anthropic";
   const forceChat = selected?.protocol === "chat" && !isLocalCli(selected) && selected.translate !== "anthropic";
@@ -17479,7 +17492,7 @@ export async function fetchModelUpstream(
     if (!isCustom) throw rejectQuotaModeOfficial();
   }
   const provider = isCustom && !isLocalCli(route) ? providerForRoute(route) : null;
-  if (!comboRole) rememberRoute(requestHeaders, route);
+  if (!comboRole && !meta.backgroundKind) rememberRoute(requestHeaders, route);
 
   // HTTP 回退與第三方上游不保證支援 previous_response_id，從對應的成功回合重播。
   // 組合的內部請求依角色分開：大腦與雙手若都是 Antigravity CLI，各自續接自己的對話。
@@ -19075,7 +19088,8 @@ async function tryUpstreamWebSocketTurn(
     history.recoveryIds = historyRecoveryCandidates(probe, request.headers);
     history.usage = usageContext({
       requestHeaders: request.headers, model: message?.model, route: "official", provider: null,
-      transport: "upstream-websocket", backgroundKind: null, startedAt,
+      transport: "upstream-websocket", startedAt,
+      backgroundKind: message[BACKGROUND_KIND] ?? backgroundTaskKind(message, request.headers),
     });
     if (chain) {
       stats.upstreamWebSocketIncremental += 1;
@@ -19194,7 +19208,7 @@ export async function handleWebSocketResponseInner(
   connectionState = null,
 ) {
   const startedAt = Date.now();
-  message = applyBackgroundModel(message);
+  message = applyBackgroundModel(message, backgroundTaskKind(message, request.headers));
   const prewarm = isPrewarmRequest(message);
   let route;
   try {
@@ -27067,7 +27081,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "API Key 模式已開啟：官方模型暫停使用，第三方模型可以照常發送。": "API key mode is on: official models are paused, third-party models send as usual.",
 "前往設定": "Open settings",
 "背景任務模型": "Background task model",
-"標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}": "Titles etc.: {light} · Memory: {memory} · Web search: {search}",
+"標題與 Tab 等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}": "Titles, Tab and more: {light} · Memory: {memory} · Web search: {search}",
 "收合": "Collapse",
 "任務標題": "Task title",
 "後續建議": "Follow-up suggestions",
@@ -27122,14 +27136,16 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "第 {page} / {pages} 頁 · 共 {total} 筆": "Page {page} of {pages} · {total} total",
 "近 30 天沒有請求記錄。": "No requests in the last 30 days.",
 "未完成": "Incomplete",
-"原本選的模型已刪除，目前使用官方模型。": "The previously selected model was deleted; official models are used for now.",
-"Codex 會用官方小模型，或你目前聊天選的模型，跑標題、後續建議、分支描述和記憶整理等背景任務。官方模型會消耗 ChatGPT 額度，API Key 模式下則會被擋下；聊天選了自訂模型時，這些任務也會用同一個模型，帶著整段聊天跑。選第三方模型代答後，改由它處理。": "Codex runs background tasks such as titles, follow-up suggestions, fork descriptions and memory consolidation on small official models or on the model your chat uses. Official models use your ChatGPT usage and are blocked in API key mode; with a custom model, these tasks run on that model with the whole chat attached. Pick a third-party model to handle them instead.",
-"任務標題、後續建議、分支描述": "Task titles, follow-up suggestions, fork descriptions",
+"原本選的模型已刪除，目前跟隨 Codex 預設。": "The selected model was removed. Codex now chooses the model.",
+"跟隨 Codex 預設時，背景任務可能使用官方模型或目前的聊天模型。Tab 預測會帶入對話歷史，請留意所選模型的用量及資料傳送對象。": "By default, Codex may use an official model or the current chat model. Tab predictions include conversation history. Consider usage and which provider will receive that history.",
+"任務標題、後續建議、Tab 預測、分支描述": "Task titles, follow-up suggestions, Tab predictions and fork descriptions",
 "記憶整理（會呼叫工具、內容較長，用量較多）": "Memory consolidation (calls tools and is longer, so it uses more)",
-"只辨認這幾種背景任務固定的提示詞；你在選擇器手動選的模型，一般對話不受影響。變更立即生效，不必重新啟動。": "Only these background tasks' fixed prompts are recognized; regular conversations keep the model you pick. Changes apply immediately, no restart needed.",
-"官方模型（Codex 預設）": "Official models (Codex default)",
-"已改由第三方模型處理 {count} 個背景任務。": "{count} background tasks handled by the third-party model so far.",
+"官方模型需要 ChatGPT 帳號，API Key 模式無法使用。設定立即生效，只套用到辨識出的背景任務，一般對話維持原模型。": "Official models require a ChatGPT account and are unavailable in API key mode. Changes apply immediately to recognized background tasks. Regular chats keep their selected model.",
+"跟隨 Codex 預設": "Follow Codex default",
+"已改送 {count} 個背景任務。": "Rerouted {count} background tasks.",
 "設定背景任務模型": "Set background task model",
+"官方模型（GPT-6-Luna）": "Official model (GPT-6-Luna)",
+"Tab 預測": "Tab prediction",
 "網頁搜尋（聊天選自訂模型時改用的官方模型）": "Web search (official model used when the chat uses a custom model)",
 "自動": "Auto",
 "自動（{model}）": "Auto ({model})",
@@ -28660,7 +28676,7 @@ let usageHours = 24;
 let usageLoading = false;
 
 function backgroundKindLabel(kind) {
-  const labels = { title: t("任務標題"), suggestions: t("後續建議"), "fork-description": t("分支描述"), memory: t("記憶整理") };
+  const labels = { title: t("任務標題"), suggestions: t("後續建議"), prediction: t("Tab 預測"), "fork-description": t("分支描述"), memory: t("記憶整理") };
   return labels[kind] || kind;
 }
 
@@ -28828,9 +28844,9 @@ function renderBackgroundModelPanel(models, blocked) {
   const current = state.backgroundModels || {};
   const handled = Number(state.router && state.router.stats && state.router.stats.backgroundRerouted) || 0;
   const name = (slug) => {
-    if (!slug) return t("官方");
+    if (slug === "official") return "GPT-6-Luna";
     const model = models.find((item) => item.slug === slug);
-    return model ? model.displayName : t("官方");
+    return model ? model.displayName : t("跟隨 Codex 預設");
   };
   const search = state.searchModel || { configured: null, auto: null, options: [] };
   const searchOptions = Array.isArray(search.options) ? search.options : [];
@@ -28839,7 +28855,7 @@ function renderBackgroundModelPanel(models, blocked) {
     return option ? option.displayName : slug;
   };
   const searchName = search.configured ? officialName(search.configured) : t("自動");
-  const summary = t("標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}",
+  const summary = t("標題與 Tab 等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}",
     { light: name(current.light), memory: name(current.memory), search: searchName });
   const toggle = h("button", { type: "button", class: "button small", "aria-expanded": String(backgroundPanelOpen),
     onclick: () => { backgroundPanelOpen = !backgroundPanelOpen; renderView(); } },
@@ -28851,21 +28867,23 @@ function renderBackgroundModelPanel(models, blocked) {
   if (!backgroundPanelOpen) return h("div", { class: "panel compact" }, bar);
   const selector = (kind, label) => {
     const value = current[kind] || "";
-    const missing = Boolean(value) && !models.some((model) => model.slug === value);
+    const official = kind === "light" && value === "official";
+    const missing = Boolean(value) && !official && !models.some((model) => model.slug === value);
     return h("label", { class: "field" }, h("span", { text: label }),
       h("select", { disabled: blocked, onchange: (event) => runJob("set-background-model", { kind, model: event.target.value || null }, { title: t("設定背景任務模型") }) },
-        h("option", { value: "", selected: !value || missing, text: t("官方模型（Codex 預設）") }),
+        h("option", { value: "", selected: !value || missing, text: t("跟隨 Codex 預設") }),
+        kind === "light" ? h("option", { value: "official", selected: official, disabled: state.quotaMode?.enabled, text: t("官方模型（GPT-6-Luna）") }) : null,
         models.map((model) => h("option", { value: model.slug, selected: model.slug === value, text: model.displayName }))),
-      missing ? h("span", { class: "hint warn", text: t("原本選的模型已刪除，目前使用官方模型。") }) : null);
+      missing ? h("span", { class: "hint warn", text: t("原本選的模型已刪除，目前跟隨 Codex 預設。") }) : null);
   };
   return h("div", { class: "panel compact" }, bar,
     h("div", { class: "panel-body stack" },
-      paragraph(t("Codex 會用官方小模型，或你目前聊天選的模型，跑標題、後續建議、分支描述和記憶整理等背景任務。官方模型會消耗 ChatGPT 額度，API Key 模式下則會被擋下；聊天選了自訂模型時，這些任務也會用同一個模型，帶著整段聊天跑。選第三方模型代答後，改由它處理。"), "note"),
+      paragraph(t("跟隨 Codex 預設時，背景任務可能使用官方模型或目前的聊天模型。Tab 預測會帶入對話歷史，請留意所選模型的用量及資料傳送對象。"), "note"),
       h("div", { class: "field-row" },
-        selector("light", t("任務標題、後續建議、分支描述")),
+        selector("light", t("任務標題、後續建議、Tab 預測、分支描述")),
         selector("memory", t("記憶整理（會呼叫工具、內容較長，用量較多）"))),
-      (current.light || current.memory) && handled ? paragraph(t("已改由第三方模型處理 {count} 個背景任務。", { count: formatNumber(handled) }), "note") : null,
-      paragraph(t("只辨認這幾種背景任務固定的提示詞；你在選擇器手動選的模型，一般對話不受影響。變更立即生效，不必重新啟動。"), "note"),
+      (current.light || current.memory) && handled ? paragraph(t("已改送 {count} 個背景任務。", { count: formatNumber(handled) }), "note") : null,
+      paragraph(t("官方模型需要 ChatGPT 帳號，API Key 模式無法使用。設定立即生效，只套用到辨識出的背景任務，一般對話維持原模型。"), "note"),
       renderSearchModelField(search, searchOptions, officialName, blocked)));
 }
 

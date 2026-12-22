@@ -1,9 +1,8 @@
-// 背景任務模型：Codex 固定用官方小模型跑任務標題、後續建議、分支描述與記憶整理。
-// 選了代答模型時，路由器只把這些背景任務改送第三方模型；一般對話不受影響。
+// 背景任務選模與使用記錄。標題等用固定提示詞，Tab 預測用本輪 metadata。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { loadRouterInDir } from "./helpers/payloads.mjs";
 
@@ -182,4 +181,116 @@ test("背景任務經過路由器時改送第三方上游，API Key 模式下也
   const upstream = sent.filter((call) => call.href.startsWith("https://gateway.example"));
   assert.equal(upstream.length, 1);
   assert.equal(upstream[0].body.model, "gpt-6.1-sol");
+});
+
+const prediction = {
+  model: customRoute.pickerSlug,
+  input: [...userText("test"), { type: "message", role: "assistant", content: "ok" }, ...userText("sample")],
+  client_metadata: { "x-codex-turn-metadata": JSON.stringify({
+    thread_source: "composer_predictions", turn_trigger: "composer_predictions",
+    history_initialization: "warm_fork", prediction_trigger: "live",
+  }) },
+};
+
+test("Tab 預測按本輪來源辨認，不把一般對話、歷史標記與其他分支當成預測", async (t) => {
+  const { router, choose, dir } = await setup(t);
+  assert.equal(router.backgroundTaskKind(prediction), "prediction");
+  assert.equal(router.applyBackgroundModel(prediction), prediction);
+  choose(customRoute.pickerSlug);
+  assert.equal(router.applyBackgroundModel({ ...prediction, model: "gpt-test" }).model, customRoute.pickerSlug);
+  writeFileSync(join(dir, "background-model.json"), JSON.stringify({ light: "official" }));
+  for (const body of [
+    prediction,
+    { ...prediction, input: userText(titlePrompt) },
+    { model: "gpt-other", input: userText(titlePrompt) },
+    { ...prediction, client_metadata: { turn_trigger: "composer_predictions" } },
+    { ...prediction, client_metadata: { "x-codex-turn-metadata": { thread_source: "composer_predictions" } } },
+  ]) {
+    assert.equal(router.applyBackgroundModel(body).model, "gpt-6-luna");
+  }
+  for (const other of ["{broken", "null", '{"history_initialization":"warm_fork"}', '{"thread_source":"user"}']) {
+    const body = { model: customRoute.pickerSlug, input: userText(JSON.stringify(prediction.client_metadata)),
+      client_metadata: { "x-codex-turn-metadata": other } };
+    assert.equal(router.applyBackgroundModel(body), body);
+  }
+  const memory = { model: "gpt-other", input: userText("## Memory Writing Agent: Phase 2") };
+  assert.equal(router.applyBackgroundModel(memory), memory);
+});
+
+test("HTTP 強制官方時丟棄原始自訂模型封包，保留歷史，API Key 模式不外送", async (t) => {
+  const { router, dir } = await setup(t);
+  writeFileSync(join(dir, "background-model.json"), JSON.stringify({ light: "official" }));
+  const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture", ...prediction.client_metadata };
+  const url = new URL("http://localhost/v1/responses");
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (target, opts) => {
+    sent.push([String(target), JSON.parse(opts.body)]);
+    return Response.json({ status: "completed", output: [] });
+  });
+  const body = { model: customRoute.pickerSlug, input: prediction.input };
+  const meta = {};
+  await router.fetchModelUpstream(headers, url, body, Buffer.from(JSON.stringify(body)), undefined, meta);
+  assert.deepEqual(sent, [["https://chatgpt.example/backend-api/codex/responses", { ...body, model: "gpt-6-luna" }]]);
+  assert.equal(meta.history.usage.backgroundKind, "prediction");
+  const { createHash } = await import("node:crypto");
+  writeFileSync(join(dir, "quota-mode.json"), JSON.stringify({
+    enabled: true, keySha256: createHash("sha256").update("fixture").digest("hex"),
+  }));
+  await assert.rejects(router.fetchModelUpstream(headers, url, body), { code: "quota_mode_official_unavailable" });
+  assert.equal(sent.length, 1);
+});
+
+test("官方 WebSocket 同時記錄強制改送和跟隨 Codex 的 Tab 預測", async () => {
+  const { router, dir } = await loadRouterInDir({ routes: [customRoute] });
+  const path = join(dir, "background-model.json");
+  writeFileSync(path, JSON.stringify({ light: "official" }));
+  const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture" };
+  const sent = [];
+  const session = { closed: false, responseIds: new Set(), destroy() { this.closed = true; },
+    send(payload) {
+      sent.push(payload.model);
+      queueMicrotask(() => this.onEvent({ type: "response.completed",
+        response: { id: "r" + sent.length, status: "completed", output: [] } }));
+    } };
+  const state = { session, connectionNamespace: "predictions", upstreamRetryAt: 0 };
+  const socket = { destroyed: false, writable: true, write() { return true; } };
+  const send = (body) => router.handleWebSocketResponseInner({ headers }, socket, new URL("http://localhost/v1/responses"),
+    { type: "response.create", ...body }, new AbortController(), state);
+  await send(prediction);
+  rmSync(path);
+  await send({ ...prediction, model: "gpt-test" });
+  await send({ model: "gpt-test", input: userText("normal") });
+  assert.deepEqual(sent, ["gpt-6-luna", "gpt-test", "gpt-test"]);
+  const records = readFileSync(join(dir, "usage.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(records.map(record => record.background), ["prediction", "prediction", null]);
+  assert.ok(records.every(record => record.transport === "upstream-websocket"));
+});
+
+test("第三方 Tab 預測保留 x-client-request-id 與含 codex 的 User-Agent", async (t) => {
+  const { router, choose } = await setup(t);
+  choose(customRoute.pickerSlug);
+  const previous = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture";
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+    else process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = previous;
+  });
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    const headers = new Headers(opts.headers);
+    assert.match(headers.get("user-agent"), /codex/i);
+    assert.equal(JSON.parse(opts.body).model, customRoute.upstreamModel);
+    sent.push(headers.get("x-client-request-id"));
+    return Response.json({ status: "completed", output: [] });
+  });
+  const ids = ["thread-A", "thread-B", "thread-A"];
+  for (const id of ids) {
+    const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture", "x-client-request-id": id, "thread-id": id };
+    router.markAuthValidated(headers);
+    const meta = {};
+    const body = id === "thread-B" ? { ...prediction, model: "gpt-test" } : { model: customRoute.pickerSlug, input: userText("normal") };
+    await router.fetchModelUpstream(headers, new URL("http://localhost/v1/responses"), body, null, undefined, meta);
+    assert.equal(meta.history.usage.backgroundKind, id === "thread-B" ? "prediction" : null);
+  }
+  assert.deepEqual(sent, ids);
 });
