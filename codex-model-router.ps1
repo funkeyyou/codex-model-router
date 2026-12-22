@@ -178,7 +178,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.53.0";
+const INSTALLER_VERSION = "1.54.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3424,7 +3424,7 @@ function withProtocol(route, protocol) {
 }
 
 // 名稱與上下文只影響目錄。路由器在轉送時還會讀取輸出上限、Fast 和推理設定。
-export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
+export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
   if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
     fail("安裝設定或模型目錄不完整，無法修改模型。");
   }
@@ -3434,6 +3434,17 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   if (route.transport === "combo") fail("組合模型請在「組合模型」的修改視窗調整。");
   const selectedRoute = withProtocol(route, protocol);
   const protocolChanged = selectedRoute !== route;
+  const backgroundPatch = {};
+  for (const [key, value] of Object.entries({ predictionModel, suggestionsModel })) {
+    if (value === undefined) continue;
+    if (value !== null && value !== "codex" && value !== "official" &&
+        !(typeof value === "string" && value.startsWith("custom/") && value !== slug &&
+          settings.routes.some(candidate => candidate.pickerSlug === value))) {
+      fail("背景任務模型不存在，請重新選擇。");
+    }
+    if ((route[key] ?? null) !== value) backgroundPatch[key] = value;
+  }
+  const backgroundChanged = Object.keys(backgroundPatch).length > 0;
 
   if (fast !== undefined && fast !== null) {
     if (typeof fast !== "boolean") fail("Fast 設定必須是開或關。");
@@ -3517,7 +3528,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const fastPatch = typeof fast === "boolean" ? { fast, fastManual: true } : null;
   const fastChanged = Boolean(fastPatch) && (route.fast !== fast || route.fastManual !== true);
   const editRoute = (item) => item.pickerSlug !== slug ? item : {
-    ...withProtocol(item, protocol), displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
+    ...withProtocol(item, protocol), ...backgroundPatch, displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
     ...(fastChanged ? fastPatch : {}), ...effortsPatch,
     ...(modes && (modesChanged || effortsPatch) ? { modeEfforts: modes } : {}),
   };
@@ -3535,7 +3546,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
     catalogEntry.supports_search_tool = customToolSearch(nextRoute, catalogEntry, template);
   }
   return {
-    changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged || protocolChanged,
+    changed: backgroundChanged || nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged || protocolChanged,
     // 路由器依 route.efforts 夾住請求的檔位，改了要重啟才會套用。
     restartRouter: outputChanged || fastChanged || effortsChanged || protocolChanged,
     restartDesktop: protocolChanged || nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
@@ -4735,6 +4746,11 @@ export function resolveRouteWithPrevious(outcome, previous) {
   const result = resolveRouteWithPreviousEfforts(outcome, previous);
   if (result.route && previous?.protocol && result.route !== previous && !result.route.protocol) {
     result.route = withProtocol(result.route, previous.protocol);
+  }
+  if (result.route && previous && result.route !== previous) {
+    for (const key of ["predictionModel", "suggestionsModel"]) {
+      if (previous[key] && result.route[key] === undefined) result.route = { ...result.route, [key]: previous[key] };
+    }
   }
   return result.route ? { ...result, route: keepManualEfforts(keepPreviousFast(result.route, previous), previous) } : result;
 }
@@ -8596,6 +8612,10 @@ async function managerState() {
       providerId: routeProviderId(route),
       transport: routeTransport(route),
       protocol: route.protocol || "auto",
+      predictionModel: route.predictionModel || null,
+      suggestionsModel: route.suggestionsModel || null,
+      // 與 router.mjs 的 backgroundModelFor 同步移除 Gemini 例外。
+      defaultPredictionModel: /(?:^|\/)gemini(?:[-/]|$)/i.test(route.upstreamModel || "") ? "official" : "codex",
       efforts: Array.isArray(route.efforts) ? route.efforts : [],
       defaultEffort: entry?.default_reasoning_level || null,
       contextWindow: context,
@@ -9228,10 +9248,10 @@ async function managerSaveCombo(params = {}) {
   return { slug: route.pickerSlug, created: plan.created, backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
-async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
+async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
   assertManagerWritable();
   const { manifest, settings, catalog } = requireInstallation();
-  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol });
+  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel });
   if (!plan.changed) {
     console.log("沒有任何變更。");
     return { changed: false };
@@ -13143,6 +13163,14 @@ function rememberHistoryEvent(history, event) {
     return;
   }
   const snapshot = { serialized, bytes, expiresAt: Date.now() + historyTtlMs };
+  // 和成功回應共用相同的作用域、期限與淘汰規則。只記待回傳的工具 ID，不另存內容。
+  if (history.background && event.type === "response.completed" && !event.response.error &&
+      (!event.response.status || event.response.status === "completed")) {
+    const calls = history.output.filter(item => NATIVE_CALL_TYPES.has(item.type) ||
+      item.type === "computer_call" || item.type === "shell_call" || item.type === "apply_patch_call");
+    const ids = calls.flatMap(item => [itemCallId(item), item.id]).filter(id => typeof id === "string" && id);
+    if (ids.length) snapshot.background = { ...history.background, ids: new Set(ids) };
+  }
   const responses = history.previousId
     ? threadHistories.get(history.key) || new Map()
     : new Map();
@@ -14014,13 +14042,21 @@ function backgroundModelSetting() {
   return backgroundModelCache;
 }
 
-function backgroundModelFor(kind) {
+// 暫時的 Gemini 預測例外與移除條件見 docs/development.zh-TW.md。
+// 不把預設寫入路由，使用者手動選擇永遠優先。獨立的官方背景任務仍沿用全域設定。
+function backgroundModelFor(kind, model) {
+  if ((kind === "prediction" || kind === "suggestions") && routeMap.has(model)) {
+    const route = readHotSettings().routes?.find(item => item.pickerSlug === model) ?? routeMap.get(model);
+    const selected = kind === "prediction" ? route.predictionModel : route.suggestionsModel;
+    if (selected) return selected === "codex" ? null : selected;
+    if (kind === "prediction" && /(?:^|\/)gemini(?:[-/]|$)/i.test(route.upstreamModel || "")) return "official";
+    return null;
+  }
   const setting = backgroundModelSetting();
   return kind === "memory" ? setting.memory : setting.light;
 }
 
-// 背景任務的固定提示詞出現在兩種位置：獨立請求放在第一則使用者訊息；Codex Desktop 的
-// 「預測分支」（例如用目前聊天的模型產生或更新標題）會複製整段聊天，提示詞變成最後一則。
+// 只看最後的使用者訊息，避免完整重播時把上一輪的背景提示詞套到新提問。
 function userText(item) {
   if (typeof item === "string") return item;
   if ((item?.type && item.type !== "message") || item?.role !== "user") return null;
@@ -14028,33 +14064,35 @@ function userText(item) {
   return content.find((entry) => typeof entry?.text === "string")?.text ?? null;
 }
 
-function firstPromptTexts(body) {
+function backgroundPromptTexts(body) {
   const texts = [];
   if (typeof body?.instructions === "string") texts.push(body.instructions);
   const input = Array.isArray(body?.input) ? body.input : typeof body?.input === "string" ? [body.input] : [];
-  const first = input.findIndex((item) => userText(item) !== null);
   const last = input.findLastIndex((item) => userText(item) !== null);
-  if (first >= 0) texts.push(userText(input[first]));
-  if (last > first) texts.push(userText(input[last]));
+  if (last >= 0) texts.push(userText(input[last]));
   return texts.map((text) => text.trimStart());
 }
 
 // thread/sample 複製聊天歷史，裡面可能有其他任務的提示詞。優先看本輪的來源標記。
 // WebSocket 把每輪的 metadata 放在訊息內，HTTP 則可能只帶同名標頭。
-function isComposerPrediction(body, headers) {
+function turnMetadata(body, headers) {
   const client = body.client_metadata;
   let turn = client?.["x-codex-turn-metadata"] ?? headers?.["x-codex-turn-metadata"];
   if (typeof turn === "string") {
-    try { turn = JSON.parse(turn); } catch { return false; }
+    try { turn = JSON.parse(turn); } catch { return null; }
   }
-  const source = turn ?? client;
+  return turn ?? client;
+}
+
+function isComposerPrediction(body, headers) {
+  const source = turnMetadata(body, headers);
   return source?.thread_source === "composer_predictions" || source?.turn_trigger === "composer_predictions";
 }
 
 export function backgroundTaskKind(body, headers) {
   if (typeof body?.model !== "string") return null;
   if (isComposerPrediction(body, headers)) return "prediction";
-  for (const text of firstPromptTexts(body)) {
+  for (const text of backgroundPromptTexts(body)) {
     for (const [kind, pattern] of BACKGROUND_TASK_PATTERNS) if (pattern.test(text)) return kind;
   }
   return null;
@@ -14062,14 +14100,60 @@ export function backgroundTaskKind(body, headers) {
 
 // Symbol 不會送給上游。由 WebSocket 轉送 HTTP 時沿用已選的路由。
 const BACKGROUND_KIND = Symbol("backgroundKind");
-export function applyBackgroundModel(body, kind = backgroundTaskKind(body)) {
+export function applyBackgroundModel(body, kind = backgroundTaskKind(body), pinnedModel = null) {
   if (!kind || body[BACKGROUND_KIND]) return body;
-  const selected = backgroundModelFor(kind);
+  const selected = pinnedModel ?? backgroundModelFor(kind, body.model);
   const target = selected === "official" ? OFFICIAL_LIGHT_MODEL : selected;
-  if (!target || target === body.model || (selected !== "official" && !routeMap.has(target))) return body;
+  if (!target || target === body.model || (!pinnedModel && selected !== "official" && !routeMap.has(target))) return body;
   stats.backgroundRerouted += 1;
   stats.backgroundReroutedByKind[kind] = (stats.backgroundReroutedByKind[kind] || 0) + 1;
   return { ...body, model: target, [BACKGROUND_KIND]: kind };
+}
+
+// 工具結果可能只有增量。選擇上游前就要恢復本輪的背景任務與實際模型，
+// 否則官方 WebSocket 或 API Key 模式會先按原模型分流。新提問不繼承之前的選擇。
+function backgroundScope(body, headers) {
+  const turn = turnMetadata(body, headers);
+  const thread = headers["thread-id"] || turn?.thread_id || body.client_metadata?.thread_id || headers["session-id"];
+  const account = headers["chatgpt-account-id"] || headers.authorization;
+  return historyDigest([account, thread, turn?.turn_id || body.client_metadata?.turn_id]);
+}
+
+function backgroundContinuation(body, headers, namespace) {
+  if (!Array.isArray(body?.input) || body.generate === false) return null;
+  const key = historyKeyFor(body, headers, namespace);
+  const responses = threadHistories.get(key);
+  if (!responses?.size) return null;
+  // HTTP 完整重播沒有 previous_response_id，只接受最近一筆仍有待處理呼叫的回應。
+  const snapshot = body.previous_response_id ? responses.get(body.previous_response_id) : [...responses.values()].at(-1);
+  const pending = snapshot?.background;
+  if (!pending || snapshot.expiresAt <= Date.now() || pending.scope !== backgroundScope(body, headers)) return null;
+  for (let i = body.input.length - 1; i >= 0; i--) {
+    const item = body.input[i];
+    if (typeof item === "string" || messageRoleOf(item) === "user" || messageRoleOf(item) === "assistant") break;
+    if (NATIVE_OUTPUT_TYPES.has(item?.type) || item?.type === "tool_search_output" ||
+        item?.type === "computer_call_output" || item?.type === "shell_call_output" || item?.type === "apply_patch_call_output") {
+      return pending.ids.has(itemCallId(item) || item.id) ? pending : null;
+    }
+  }
+  return null;
+}
+
+function routeBackground(body, headers, namespace) {
+  if (body?.[BACKGROUND_KIND]) return body;
+  const previous = backgroundContinuation(body, headers, namespace);
+  const kind = previous?.kind ?? backgroundTaskKind(body, headers);
+  if (!kind) return body;
+  const routed = applyBackgroundModel(body, kind, previous?.model);
+  return routed === body ? { ...body, [BACKGROUND_KIND]: kind } : routed;
+}
+
+function prepareTurnHistory(key, input, body, headers) {
+  const history = prepareHistory(key, input, body.previous_response_id) || { disabled: true };
+  if (body[BACKGROUND_KIND]) {
+    history.background = { kind: body[BACKGROUND_KIND], model: body.model, scope: backgroundScope(body, headers) };
+  }
+  return history;
 }
 
 // --- 組合模型：大腦（planner）規劃、雙手（executor）執行 ----------------------------
@@ -17474,13 +17558,12 @@ export async function fetchModelUpstream(
   const startedAt = meta.startedAt ?? Date.now();
   // 組合模型送回自己的內部請求：不保存歷史（外層才是 Codex 看到的回應）、不覆寫記住的路由。
   const comboRole = comboInternalRole(requestHeaders);
-  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body, requestHeaders);
   if (!comboRole) {
-    const routed = applyBackgroundModel(body, meta.backgroundKind);
-    // 官方 HTTP 直通原本會重用未改寫的請求位元組。
-    if (routed !== body) bodyBuffer = null;
+    const routed = routeBackground(body, requestHeaders, meta.connectionNamespace);
+    if (routed?.model !== body?.model) bodyBuffer = null;
     body = routed;
   }
+  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? (comboRole ? backgroundTaskKind(body, requestHeaders) : null);
   const selected = chooseRoute(requestHeaders, body);
   const pinned = selected?.protocol === "responses" && !isLocalCli(selected) && selected.translate !== "anthropic";
   const forceChat = selected?.protocol === "chat" && !isLocalCli(selected) && selected.translate !== "anthropic";
@@ -17512,7 +17595,7 @@ export async function fetchModelUpstream(
   }
   effectiveBody = plaintextAgentPayloads(effectiveBody);
   if (route?.transport === "combo") {
-    meta.history = prepareHistory(historyKey, effectiveBody.input, body?.previous_response_id) || { disabled: true };
+    meta.history = prepareTurnHistory(historyKey, effectiveBody.input, body, requestHeaders);
     meta.history.recoveryIds = historyRecoveryCandidates(body, requestHeaders);
     stats.lastRoute = "custom";
     stats.lastProvider = null;
@@ -17525,7 +17608,7 @@ export async function fetchModelUpstream(
   if (!route?.translate && !needsDeepseekChat(effectiveBody, route)) {
     effectiveBody = normalizeHttpToolOutputs(effectiveBody, Boolean(body?.previous_response_id));
   }
-  meta.history = comboRole ? null : prepareHistory(historyKey, effectiveBody.input, body?.previous_response_id);
+  meta.history = comboRole ? null : prepareTurnHistory(historyKey, effectiveBody.input, body, requestHeaders);
   // 沒有歷史鍵（無法接續）的請求也要記用量：用一個不保存歷史的空殼承載用量資訊。
   meta.history = meta.history || { disabled: true };
   meta.history.recoveryIds = historyRecoveryCandidates(body, requestHeaders);
@@ -19083,13 +19166,12 @@ async function tryUpstreamWebSocketTurn(
   let history = null;
   const buildPayload = (chain) => {
     let outgoing = { ...message };
-    history = fullInput ? prepareHistory(historyKey, fullInput, previousId) : null;
-    history = history || { disabled: true };
+    history = fullInput ? prepareTurnHistory(historyKey, fullInput, message, request.headers) : { disabled: true };
     history.recoveryIds = historyRecoveryCandidates(probe, request.headers);
     history.usage = usageContext({
       requestHeaders: request.headers, model: message?.model, route: "official", provider: null,
       transport: "upstream-websocket", startedAt,
-      backgroundKind: message[BACKGROUND_KIND] ?? backgroundTaskKind(message, request.headers),
+      backgroundKind: message[BACKGROUND_KIND] ?? null,
     });
     if (chain) {
       stats.upstreamWebSocketIncremental += 1;
@@ -19208,7 +19290,7 @@ export async function handleWebSocketResponseInner(
   connectionState = null,
 ) {
   const startedAt = Date.now();
-  message = applyBackgroundModel(message, backgroundTaskKind(message, request.headers));
+  message = routeBackground(message, request.headers, connectionState?.connectionNamespace);
   const prewarm = isPrewarmRequest(message);
   let route;
   try {
@@ -27081,7 +27163,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "API Key 模式已開啟：官方模型暫停使用，第三方模型可以照常發送。": "API key mode is on: official models are paused, third-party models send as usual.",
 "前往設定": "Open settings",
 "背景任務模型": "Background task model",
-"標題與 Tab 等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}": "Titles, Tab and more: {light} · Memory: {memory} · Web search: {search}",
+"標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}": "Titles and more: {light} · Memory: {memory} · Web search: {search}",
 "收合": "Collapse",
 "任務標題": "Task title",
 "後續建議": "Follow-up suggestions",
@@ -27137,8 +27219,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "近 30 天沒有請求記錄。": "No requests in the last 30 days.",
 "未完成": "Incomplete",
 "原本選的模型已刪除，目前跟隨 Codex 預設。": "The selected model was removed. Codex now chooses the model.",
-"跟隨 Codex 預設時，背景任務可能使用官方模型或目前的聊天模型。Tab 預測會帶入對話歷史，請留意所選模型的用量及資料傳送對象。": "By default, Codex may use an official model or the current chat model. Tab predictions include conversation history. Consider usage and which provider will receive that history.",
-"任務標題、後續建議、Tab 預測、分支描述": "Task titles, follow-up suggestions, Tab predictions and fork descriptions",
+"自訂模型的 Tab 預測與後續建議請在「修改模型」分別設定。Codex 以官方模型獨立發起的建議或預測使用下方設定。": "Set Tab predictions and follow-up suggestions for each custom model in Edit model. Standalone suggestions and predictions requested with an official model use the setting below.",
+"任務標題、分支描述與獨立背景任務": "Task titles, fork descriptions and standalone background tasks",
 "記憶整理（會呼叫工具、內容較長，用量較多）": "Memory consolidation (calls tools and is longer, so it uses more)",
 "官方模型需要 ChatGPT 帳號，API Key 模式無法使用。設定立即生效，只套用到辨識出的背景任務，一般對話維持原模型。": "Official models require a ChatGPT account and are unavailable in API key mode. Changes apply immediately to recognized background tasks. Regular chats keep their selected model.",
 "跟隨 Codex 預設": "Follow Codex default",
@@ -27146,6 +27228,11 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "設定背景任務模型": "Set background task model",
 "官方模型（GPT-6-Luna）": "Official model (GPT-6-Luna)",
 "Tab 預測": "Tab prediction",
+"預設（官方 GPT-6-Luna）": "Default (official GPT-6-Luna)",
+"只影響此模型發起的背景任務，可能會將對話歷史送給所選模型。一般對話維持原模型。": "Only background tasks requested with this model are affected. The selected model may receive conversation history. Regular chats keep their original model.",
+"Gemini 的 Tab 預測暫時預設使用官方 GPT-6-Luna，避免分支無法共用快取。": "Tab predictions for Gemini temporarily default to official GPT-6-Luna because prediction branches may not share the cache.",
+"官方模型需要 ChatGPT 帳號。API Key 模式請選擇其他模型或跟隨 Codex 預設。": "Official models require a ChatGPT account. In API key mode, pick another model or follow the Codex default.",
+"已移除（{model}）": "Removed ({model})",
 "網頁搜尋（聊天選自訂模型時改用的官方模型）": "Web search (official model used when the chat uses a custom model)",
 "自動": "Auto",
 "自動（{model}）": "Auto ({model})",
@@ -28855,7 +28942,7 @@ function renderBackgroundModelPanel(models, blocked) {
     return option ? option.displayName : slug;
   };
   const searchName = search.configured ? officialName(search.configured) : t("自動");
-  const summary = t("標題與 Tab 等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}",
+  const summary = t("標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}",
     { light: name(current.light), memory: name(current.memory), search: searchName });
   const toggle = h("button", { type: "button", class: "button small", "aria-expanded": String(backgroundPanelOpen),
     onclick: () => { backgroundPanelOpen = !backgroundPanelOpen; renderView(); } },
@@ -28878,9 +28965,9 @@ function renderBackgroundModelPanel(models, blocked) {
   };
   return h("div", { class: "panel compact" }, bar,
     h("div", { class: "panel-body stack" },
-      paragraph(t("跟隨 Codex 預設時，背景任務可能使用官方模型或目前的聊天模型。Tab 預測會帶入對話歷史，請留意所選模型的用量及資料傳送對象。"), "note"),
+      paragraph(t("自訂模型的 Tab 預測與後續建議請在「修改模型」分別設定。Codex 以官方模型獨立發起的建議或預測使用下方設定。"), "note"),
       h("div", { class: "field-row" },
-        selector("light", t("任務標題、後續建議、Tab 預測、分支描述")),
+        selector("light", t("任務標題、分支描述與獨立背景任務")),
         selector("memory", t("記憶整理（會呼叫工具、內容較長，用量較多）"))),
       (current.light || current.memory) && handled ? paragraph(t("已改送 {count} 個背景任務。", { count: formatNumber(handled) }), "note") : null,
       paragraph(t("官方模型需要 ChatGPT 帳號，API Key 模式無法使用。設定立即生效，只套用到辨識出的背景任務，一般對話維持原模型。"), "note"),
@@ -31242,7 +31329,38 @@ function protocolField(current = "auto", batch = false) {
   return { node, select };
 }
 
+function modelBackgroundFields(model) {
+  const options = orderedModels().filter(item => item.slug !== model.slug);
+  const geminiDefault = model.defaultPredictionModel === "official";
+  const selector = (value, label, lunaDefault) => {
+    const missing = value && !["official", "codex"].includes(value) && !options.some(item => item.slug === value);
+    const select = h("select", {},
+      lunaDefault ? h("option", { value: "", text: t("預設（官方 GPT-6-Luna）") }) : null,
+      h("option", { value: lunaDefault ? "codex" : "", text: t("跟隨 Codex 預設") }),
+      h("option", { value: "official", disabled: state.quotaMode?.enabled, text: t("官方模型（GPT-6-Luna）") }),
+      missing ? h("option", { value, text: t("已移除（{model}）", { model: value }) }) : null,
+      options.map(item => h("option", { value: item.slug, text: item.displayName })));
+    select.value = !lunaDefault && value === "codex" ? "" : value || "";
+    return { select, initial: select.value, node: h("label", { class: "field" }, h("span", { text: label }), select) };
+  };
+  const prediction = selector(model.predictionModel, t("Tab 預測"), geminiDefault);
+  const suggestions = selector(model.suggestionsModel, t("後續建議"), false);
+  return {
+    node: h("div", { class: "stack" },
+      h("div", { class: "field-row" }, prediction.node, suggestions.node),
+      h("span", { class: "hint", text: t("只影響此模型發起的背景任務，可能會將對話歷史送給所選模型。一般對話維持原模型。") }),
+      geminiDefault ? h("span", { class: "hint", text: t("Gemini 的 Tab 預測暫時預設使用官方 GPT-6-Luna，避免分支無法共用快取。") }) : null,
+      state.quotaMode?.enabled ? h("span", { class: "hint warn", text: t("官方模型需要 ChatGPT 帳號。API Key 模式請選擇其他模型或跟隨 Codex 預設。") }) : null),
+    read(params) {
+      for (const [key, field] of Object.entries({ predictionModel: prediction, suggestionsModel: suggestions })) {
+        if (field.select.value !== field.initial) params[key] = field.select.value || null;
+      }
+    },
+  };
+}
+
 function openEditModel(model) {
+  const background = codexConnected() ? modelBackgroundFields(model) : null;
   const maxContext = model.transport === "claude-cli" ? 1000000 : TOKEN_LIMITS.maxContext;
   const name = h("input", { type: "text", value: model.displayName, maxlength: "80" });
   const protocol = ["chat", "responses"].includes(model.transport) ? protocolField(model.protocol) : null;
@@ -31291,6 +31409,7 @@ function openEditModel(model) {
   const body = [
     h("label", { class: "field" }, h("span", { text: t("顯示名稱") }), name, h("span", { class: "hint", text: t("只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。") })),
     protocol?.node,
+    background?.node,
     limits.nodes,
     effortField,
     modes.node,
@@ -31310,6 +31429,7 @@ function openEditModel(model) {
       // 只送出有變動的值：沒動過的上下文維持原本的來源，沒動過的輸出也不會重啟路由器。
       const params = {};
       if (displayName !== model.displayName) params.displayName = displayName;
+      background?.read(params);
       if (protocol && protocol.select.value !== (model.protocol || "auto")) params.protocol = protocol.select.value;
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;

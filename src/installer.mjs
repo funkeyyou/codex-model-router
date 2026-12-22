@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.53.0";
+const INSTALLER_VERSION = "1.54.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3277,7 +3277,7 @@ function withProtocol(route, protocol) {
 }
 
 // 名稱與上下文只影響目錄。路由器在轉送時還會讀取輸出上限、Fast 和推理設定。
-export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
+export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
   if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
     fail("安裝設定或模型目錄不完整，無法修改模型。");
   }
@@ -3287,6 +3287,17 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   if (route.transport === "combo") fail("組合模型請在「組合模型」的修改視窗調整。");
   const selectedRoute = withProtocol(route, protocol);
   const protocolChanged = selectedRoute !== route;
+  const backgroundPatch = {};
+  for (const [key, value] of Object.entries({ predictionModel, suggestionsModel })) {
+    if (value === undefined) continue;
+    if (value !== null && value !== "codex" && value !== "official" &&
+        !(typeof value === "string" && value.startsWith("custom/") && value !== slug &&
+          settings.routes.some(candidate => candidate.pickerSlug === value))) {
+      fail("背景任務模型不存在，請重新選擇。");
+    }
+    if ((route[key] ?? null) !== value) backgroundPatch[key] = value;
+  }
+  const backgroundChanged = Object.keys(backgroundPatch).length > 0;
 
   if (fast !== undefined && fast !== null) {
     if (typeof fast !== "boolean") fail("Fast 設定必須是開或關。");
@@ -3370,7 +3381,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const fastPatch = typeof fast === "boolean" ? { fast, fastManual: true } : null;
   const fastChanged = Boolean(fastPatch) && (route.fast !== fast || route.fastManual !== true);
   const editRoute = (item) => item.pickerSlug !== slug ? item : {
-    ...withProtocol(item, protocol), displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
+    ...withProtocol(item, protocol), ...backgroundPatch, displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
     ...(fastChanged ? fastPatch : {}), ...effortsPatch,
     ...(modes && (modesChanged || effortsPatch) ? { modeEfforts: modes } : {}),
   };
@@ -3388,7 +3399,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
     catalogEntry.supports_search_tool = customToolSearch(nextRoute, catalogEntry, template);
   }
   return {
-    changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged || protocolChanged,
+    changed: backgroundChanged || nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged || protocolChanged,
     // 路由器依 route.efforts 夾住請求的檔位，改了要重啟才會套用。
     restartRouter: outputChanged || fastChanged || effortsChanged || protocolChanged,
     restartDesktop: protocolChanged || nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
@@ -4588,6 +4599,11 @@ export function resolveRouteWithPrevious(outcome, previous) {
   const result = resolveRouteWithPreviousEfforts(outcome, previous);
   if (result.route && previous?.protocol && result.route !== previous && !result.route.protocol) {
     result.route = withProtocol(result.route, previous.protocol);
+  }
+  if (result.route && previous && result.route !== previous) {
+    for (const key of ["predictionModel", "suggestionsModel"]) {
+      if (previous[key] && result.route[key] === undefined) result.route = { ...result.route, [key]: previous[key] };
+    }
   }
   return result.route ? { ...result, route: keepManualEfforts(keepPreviousFast(result.route, previous), previous) } : result;
 }
@@ -8449,6 +8465,10 @@ async function managerState() {
       providerId: routeProviderId(route),
       transport: routeTransport(route),
       protocol: route.protocol || "auto",
+      predictionModel: route.predictionModel || null,
+      suggestionsModel: route.suggestionsModel || null,
+      // 與 router.mjs 的 backgroundModelFor 同步移除 Gemini 例外。
+      defaultPredictionModel: /(?:^|\/)gemini(?:[-/]|$)/i.test(route.upstreamModel || "") ? "official" : "codex",
       efforts: Array.isArray(route.efforts) ? route.efforts : [],
       defaultEffort: entry?.default_reasoning_level || null,
       contextWindow: context,
@@ -9081,10 +9101,10 @@ async function managerSaveCombo(params = {}) {
   return { slug: route.pickerSlug, created: plan.created, backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
-async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
+async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
   assertManagerWritable();
   const { manifest, settings, catalog } = requireInstallation();
-  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol });
+  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel });
   if (!plan.changed) {
     console.log("沒有任何變更。");
     return { changed: false };

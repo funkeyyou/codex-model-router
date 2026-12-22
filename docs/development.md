@@ -75,3 +75,14 @@ Windows 上会变成普通相对路径，测试照样绿灯，其实什么都没
 - 负载里不能出现标记行或 `#>`，否则 bash heredoc 或 PowerShell 注解会提早结束。
 
 换行由 `.gitattributes` 统一成 LF；混进 CRLF 会让 `--check` 在不同平台的签出上误报。
+
+## Gemini 的 Tab 预测临时改用 Luna（v1.54.0，2026-12-22）
+
+Sharkora 反馈 AGY ACP 的 `session/fork` 无法继承主对话缓存。所有 Gemini 路由（包括 API Key 和
+Antigravity CLI）仅将 `composer_predictions` 默认交给官方 `gpt-6-luna`，不修改主对话和后续建议。
+该默认值不写入路由，用户可在「修改模型」覆盖。
+
+上游支持分支缓存后，手动选「跟随 Codex 默认」，反复验证主对话、预测分支和主对话续问均能
+命中共同前缀且历史互不污染。保留各线程独立的 `x-client-request-id` 及包含 `codex` 的 User-Agent。
+验证通过后同步修改 `src/router.mjs` 的 `backgroundModelFor`、`src/installer.mjs` 的
+`defaultPredictionModel`、管理页提示和回归测试，保留用户手动选项。

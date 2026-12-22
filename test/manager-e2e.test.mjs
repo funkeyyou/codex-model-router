@@ -738,6 +738,19 @@ test("網頁管理介面：排序與修改只改模型目錄，Codex 模型清�
   assert.equal(readFileSync(join(root, "auth.json"), "utf8"), originalAuth);
   assert.equal(readFileSync(join(root, "config.toml"), "utf8"), originalConfig);
 
+  // 修改模型的兩個選項獨立儲存，沿用目前的路由器及選擇器。
+  const editBackground = (patch) => ui.runJob("edit-model", { slug: "custom/e2e-a", ...patch });
+  const patch = { predictionModel: "official", suggestionsModel: "custom/e2e-b" };
+  const saved = await editBackground(patch);
+  assert.equal(saved.status, "succeeded", saved.output);
+  assert.equal(saved.result.restartDesktop, false);
+  const source = (await ui.call("/api/state")).json.models.find(item => item.slug === "custom/e2e-a");
+  assert.equal(source.predictionModel, patch.predictionModel);
+  assert.equal(source.suggestionsModel, patch.suggestionsModel);
+  assert.equal(source.defaultPredictionModel, "codex");
+  assert.equal((await editBackground({ predictionModel: "custom/missing" })).status, "failed");
+  assert.equal((await editBackground({ predictionModel: null, suggestionsModel: null })).status, "succeeded");
+
   // 輕量背景任務與記憶整理可獨立儲存，清除設定時恢復 Codex 預設。
   const background = (kind, model) => ui.runJob("set-background-model", { kind, model });
   const readBackground = async () => (await ui.call("/api/state")).json.backgroundModels;

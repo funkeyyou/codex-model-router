@@ -75,3 +75,17 @@ Windows 上會變成普通相對路徑，測試照樣綠燈，其實什麼都沒
 - 負載裡不能出現標記行或 `#>`，否則 bash heredoc 或 PowerShell 註解會提早結束。
 
 換行由 `.gitattributes` 統一成 LF；混進 CRLF 會讓 `--check` 在不同平台的簽出上誤報。
+
+## Gemini 的 Tab 預測暫時改用 Luna（v1.54.0，2026-12-22）
+
+Sharkora 回報 AGY ACP 的快取綁定單一對話，實測 `session/fork` 無法繼承。Codex 的
+`composer_predictions` 使用獨立執行緒，即使沿用主對話的 `prompt_cache_key`，預測仍可能從零開始。
+因此所有 Gemini 路由（含 API Key 和 Antigravity CLI）只有 Tab 預測預設改用官方
+`gpt-6-luna`，主對話和後續建議不套用此例外。需要 ChatGPT 登入。預測會傳送對話歷史，
+可在「修改模型」手動選擇「跟隨 Codex 預設」或自訂模型。預設值不寫進個別路由。
+
+上游支援分支快取後，先對測試模型手動選擇「跟隨 Codex 預設」。依序執行主對話、Tab 預測、
+主對話續問，重複多輪。確認預測分支可命中共享前綴，主對話仍能命中且未混入預測內容。
+保留各執行緒的 `x-client-request-id` 和含 `codex` 的 User-Agent。驗證通過後同步調整
+`src/router.mjs` 的 `backgroundModelFor`、`src/installer.mjs` 的 `defaultPredictionModel`、
+管理頁提示及回歸測試。保留使用者明確指定的模型，無須批量修改既有設定。

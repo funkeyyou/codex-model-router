@@ -937,6 +937,14 @@ function rememberHistoryEvent(history, event) {
     return;
   }
   const snapshot = { serialized, bytes, expiresAt: Date.now() + historyTtlMs };
+  // 和成功回應共用相同的作用域、期限與淘汰規則。只記待回傳的工具 ID，不另存內容。
+  if (history.background && event.type === "response.completed" && !event.response.error &&
+      (!event.response.status || event.response.status === "completed")) {
+    const calls = history.output.filter(item => NATIVE_CALL_TYPES.has(item.type) ||
+      item.type === "computer_call" || item.type === "shell_call" || item.type === "apply_patch_call");
+    const ids = calls.flatMap(item => [itemCallId(item), item.id]).filter(id => typeof id === "string" && id);
+    if (ids.length) snapshot.background = { ...history.background, ids: new Set(ids) };
+  }
   const responses = history.previousId
     ? threadHistories.get(history.key) || new Map()
     : new Map();
@@ -1808,13 +1816,21 @@ function backgroundModelSetting() {
   return backgroundModelCache;
 }
 
-function backgroundModelFor(kind) {
+// 暫時的 Gemini 預測例外與移除條件見 docs/development.zh-TW.md。
+// 不把預設寫入路由，使用者手動選擇永遠優先。獨立的官方背景任務仍沿用全域設定。
+function backgroundModelFor(kind, model) {
+  if ((kind === "prediction" || kind === "suggestions") && routeMap.has(model)) {
+    const route = readHotSettings().routes?.find(item => item.pickerSlug === model) ?? routeMap.get(model);
+    const selected = kind === "prediction" ? route.predictionModel : route.suggestionsModel;
+    if (selected) return selected === "codex" ? null : selected;
+    if (kind === "prediction" && /(?:^|\/)gemini(?:[-/]|$)/i.test(route.upstreamModel || "")) return "official";
+    return null;
+  }
   const setting = backgroundModelSetting();
   return kind === "memory" ? setting.memory : setting.light;
 }
 
-// 背景任務的固定提示詞出現在兩種位置：獨立請求放在第一則使用者訊息；Codex Desktop 的
-// 「預測分支」（例如用目前聊天的模型產生或更新標題）會複製整段聊天，提示詞變成最後一則。
+// 只看最後的使用者訊息，避免完整重播時把上一輪的背景提示詞套到新提問。
 function userText(item) {
   if (typeof item === "string") return item;
   if ((item?.type && item.type !== "message") || item?.role !== "user") return null;
@@ -1822,33 +1838,35 @@ function userText(item) {
   return content.find((entry) => typeof entry?.text === "string")?.text ?? null;
 }
 
-function firstPromptTexts(body) {
+function backgroundPromptTexts(body) {
   const texts = [];
   if (typeof body?.instructions === "string") texts.push(body.instructions);
   const input = Array.isArray(body?.input) ? body.input : typeof body?.input === "string" ? [body.input] : [];
-  const first = input.findIndex((item) => userText(item) !== null);
   const last = input.findLastIndex((item) => userText(item) !== null);
-  if (first >= 0) texts.push(userText(input[first]));
-  if (last > first) texts.push(userText(input[last]));
+  if (last >= 0) texts.push(userText(input[last]));
   return texts.map((text) => text.trimStart());
 }
 
 // thread/sample 複製聊天歷史，裡面可能有其他任務的提示詞。優先看本輪的來源標記。
 // WebSocket 把每輪的 metadata 放在訊息內，HTTP 則可能只帶同名標頭。
-function isComposerPrediction(body, headers) {
+function turnMetadata(body, headers) {
   const client = body.client_metadata;
   let turn = client?.["x-codex-turn-metadata"] ?? headers?.["x-codex-turn-metadata"];
   if (typeof turn === "string") {
-    try { turn = JSON.parse(turn); } catch { return false; }
+    try { turn = JSON.parse(turn); } catch { return null; }
   }
-  const source = turn ?? client;
+  return turn ?? client;
+}
+
+function isComposerPrediction(body, headers) {
+  const source = turnMetadata(body, headers);
   return source?.thread_source === "composer_predictions" || source?.turn_trigger === "composer_predictions";
 }
 
 export function backgroundTaskKind(body, headers) {
   if (typeof body?.model !== "string") return null;
   if (isComposerPrediction(body, headers)) return "prediction";
-  for (const text of firstPromptTexts(body)) {
+  for (const text of backgroundPromptTexts(body)) {
     for (const [kind, pattern] of BACKGROUND_TASK_PATTERNS) if (pattern.test(text)) return kind;
   }
   return null;
@@ -1856,14 +1874,60 @@ export function backgroundTaskKind(body, headers) {
 
 // Symbol 不會送給上游。由 WebSocket 轉送 HTTP 時沿用已選的路由。
 const BACKGROUND_KIND = Symbol("backgroundKind");
-export function applyBackgroundModel(body, kind = backgroundTaskKind(body)) {
+export function applyBackgroundModel(body, kind = backgroundTaskKind(body), pinnedModel = null) {
   if (!kind || body[BACKGROUND_KIND]) return body;
-  const selected = backgroundModelFor(kind);
+  const selected = pinnedModel ?? backgroundModelFor(kind, body.model);
   const target = selected === "official" ? OFFICIAL_LIGHT_MODEL : selected;
-  if (!target || target === body.model || (selected !== "official" && !routeMap.has(target))) return body;
+  if (!target || target === body.model || (!pinnedModel && selected !== "official" && !routeMap.has(target))) return body;
   stats.backgroundRerouted += 1;
   stats.backgroundReroutedByKind[kind] = (stats.backgroundReroutedByKind[kind] || 0) + 1;
   return { ...body, model: target, [BACKGROUND_KIND]: kind };
+}
+
+// 工具結果可能只有增量。選擇上游前就要恢復本輪的背景任務與實際模型，
+// 否則官方 WebSocket 或 API Key 模式會先按原模型分流。新提問不繼承之前的選擇。
+function backgroundScope(body, headers) {
+  const turn = turnMetadata(body, headers);
+  const thread = headers["thread-id"] || turn?.thread_id || body.client_metadata?.thread_id || headers["session-id"];
+  const account = headers["chatgpt-account-id"] || headers.authorization;
+  return historyDigest([account, thread, turn?.turn_id || body.client_metadata?.turn_id]);
+}
+
+function backgroundContinuation(body, headers, namespace) {
+  if (!Array.isArray(body?.input) || body.generate === false) return null;
+  const key = historyKeyFor(body, headers, namespace);
+  const responses = threadHistories.get(key);
+  if (!responses?.size) return null;
+  // HTTP 完整重播沒有 previous_response_id，只接受最近一筆仍有待處理呼叫的回應。
+  const snapshot = body.previous_response_id ? responses.get(body.previous_response_id) : [...responses.values()].at(-1);
+  const pending = snapshot?.background;
+  if (!pending || snapshot.expiresAt <= Date.now() || pending.scope !== backgroundScope(body, headers)) return null;
+  for (let i = body.input.length - 1; i >= 0; i--) {
+    const item = body.input[i];
+    if (typeof item === "string" || messageRoleOf(item) === "user" || messageRoleOf(item) === "assistant") break;
+    if (NATIVE_OUTPUT_TYPES.has(item?.type) || item?.type === "tool_search_output" ||
+        item?.type === "computer_call_output" || item?.type === "shell_call_output" || item?.type === "apply_patch_call_output") {
+      return pending.ids.has(itemCallId(item) || item.id) ? pending : null;
+    }
+  }
+  return null;
+}
+
+function routeBackground(body, headers, namespace) {
+  if (body?.[BACKGROUND_KIND]) return body;
+  const previous = backgroundContinuation(body, headers, namespace);
+  const kind = previous?.kind ?? backgroundTaskKind(body, headers);
+  if (!kind) return body;
+  const routed = applyBackgroundModel(body, kind, previous?.model);
+  return routed === body ? { ...body, [BACKGROUND_KIND]: kind } : routed;
+}
+
+function prepareTurnHistory(key, input, body, headers) {
+  const history = prepareHistory(key, input, body.previous_response_id) || { disabled: true };
+  if (body[BACKGROUND_KIND]) {
+    history.background = { kind: body[BACKGROUND_KIND], model: body.model, scope: backgroundScope(body, headers) };
+  }
+  return history;
 }
 
 // --- 組合模型：大腦（planner）規劃、雙手（executor）執行 ----------------------------
@@ -5268,13 +5332,12 @@ export async function fetchModelUpstream(
   const startedAt = meta.startedAt ?? Date.now();
   // 組合模型送回自己的內部請求：不保存歷史（外層才是 Codex 看到的回應）、不覆寫記住的路由。
   const comboRole = comboInternalRole(requestHeaders);
-  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body, requestHeaders);
   if (!comboRole) {
-    const routed = applyBackgroundModel(body, meta.backgroundKind);
-    // 官方 HTTP 直通原本會重用未改寫的請求位元組。
-    if (routed !== body) bodyBuffer = null;
+    const routed = routeBackground(body, requestHeaders, meta.connectionNamespace);
+    if (routed?.model !== body?.model) bodyBuffer = null;
     body = routed;
   }
+  meta.backgroundKind = body?.[BACKGROUND_KIND] ?? (comboRole ? backgroundTaskKind(body, requestHeaders) : null);
   const selected = chooseRoute(requestHeaders, body);
   const pinned = selected?.protocol === "responses" && !isLocalCli(selected) && selected.translate !== "anthropic";
   const forceChat = selected?.protocol === "chat" && !isLocalCli(selected) && selected.translate !== "anthropic";
@@ -5306,7 +5369,7 @@ export async function fetchModelUpstream(
   }
   effectiveBody = plaintextAgentPayloads(effectiveBody);
   if (route?.transport === "combo") {
-    meta.history = prepareHistory(historyKey, effectiveBody.input, body?.previous_response_id) || { disabled: true };
+    meta.history = prepareTurnHistory(historyKey, effectiveBody.input, body, requestHeaders);
     meta.history.recoveryIds = historyRecoveryCandidates(body, requestHeaders);
     stats.lastRoute = "custom";
     stats.lastProvider = null;
@@ -5319,7 +5382,7 @@ export async function fetchModelUpstream(
   if (!route?.translate && !needsDeepseekChat(effectiveBody, route)) {
     effectiveBody = normalizeHttpToolOutputs(effectiveBody, Boolean(body?.previous_response_id));
   }
-  meta.history = comboRole ? null : prepareHistory(historyKey, effectiveBody.input, body?.previous_response_id);
+  meta.history = comboRole ? null : prepareTurnHistory(historyKey, effectiveBody.input, body, requestHeaders);
   // 沒有歷史鍵（無法接續）的請求也要記用量：用一個不保存歷史的空殼承載用量資訊。
   meta.history = meta.history || { disabled: true };
   meta.history.recoveryIds = historyRecoveryCandidates(body, requestHeaders);
@@ -6877,13 +6940,12 @@ async function tryUpstreamWebSocketTurn(
   let history = null;
   const buildPayload = (chain) => {
     let outgoing = { ...message };
-    history = fullInput ? prepareHistory(historyKey, fullInput, previousId) : null;
-    history = history || { disabled: true };
+    history = fullInput ? prepareTurnHistory(historyKey, fullInput, message, request.headers) : { disabled: true };
     history.recoveryIds = historyRecoveryCandidates(probe, request.headers);
     history.usage = usageContext({
       requestHeaders: request.headers, model: message?.model, route: "official", provider: null,
       transport: "upstream-websocket", startedAt,
-      backgroundKind: message[BACKGROUND_KIND] ?? backgroundTaskKind(message, request.headers),
+      backgroundKind: message[BACKGROUND_KIND] ?? null,
     });
     if (chain) {
       stats.upstreamWebSocketIncremental += 1;
@@ -7002,7 +7064,7 @@ export async function handleWebSocketResponseInner(
   connectionState = null,
 ) {
   const startedAt = Date.now();
-  message = applyBackgroundModel(message, backgroundTaskKind(message, request.headers));
+  message = routeBackground(message, request.headers, connectionState?.connectionNamespace);
   const prewarm = isPrewarmRequest(message);
   let route;
   try {

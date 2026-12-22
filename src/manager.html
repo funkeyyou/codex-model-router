@@ -1072,7 +1072,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "API Key 模式已開啟：官方模型暫停使用，第三方模型可以照常發送。": "API key mode is on: official models are paused, third-party models send as usual.",
 "前往設定": "Open settings",
 "背景任務模型": "Background task model",
-"標題與 Tab 等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}": "Titles, Tab and more: {light} · Memory: {memory} · Web search: {search}",
+"標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}": "Titles and more: {light} · Memory: {memory} · Web search: {search}",
 "收合": "Collapse",
 "任務標題": "Task title",
 "後續建議": "Follow-up suggestions",
@@ -1128,8 +1128,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "近 30 天沒有請求記錄。": "No requests in the last 30 days.",
 "未完成": "Incomplete",
 "原本選的模型已刪除，目前跟隨 Codex 預設。": "The selected model was removed. Codex now chooses the model.",
-"跟隨 Codex 預設時，背景任務可能使用官方模型或目前的聊天模型。Tab 預測會帶入對話歷史，請留意所選模型的用量及資料傳送對象。": "By default, Codex may use an official model or the current chat model. Tab predictions include conversation history. Consider usage and which provider will receive that history.",
-"任務標題、後續建議、Tab 預測、分支描述": "Task titles, follow-up suggestions, Tab predictions and fork descriptions",
+"自訂模型的 Tab 預測與後續建議請在「修改模型」分別設定。Codex 以官方模型獨立發起的建議或預測使用下方設定。": "Set Tab predictions and follow-up suggestions for each custom model in Edit model. Standalone suggestions and predictions requested with an official model use the setting below.",
+"任務標題、分支描述與獨立背景任務": "Task titles, fork descriptions and standalone background tasks",
 "記憶整理（會呼叫工具、內容較長，用量較多）": "Memory consolidation (calls tools and is longer, so it uses more)",
 "官方模型需要 ChatGPT 帳號，API Key 模式無法使用。設定立即生效，只套用到辨識出的背景任務，一般對話維持原模型。": "Official models require a ChatGPT account and are unavailable in API key mode. Changes apply immediately to recognized background tasks. Regular chats keep their selected model.",
 "跟隨 Codex 預設": "Follow Codex default",
@@ -1137,6 +1137,11 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "設定背景任務模型": "Set background task model",
 "官方模型（GPT-6-Luna）": "Official model (GPT-6-Luna)",
 "Tab 預測": "Tab prediction",
+"預設（官方 GPT-6-Luna）": "Default (official GPT-6-Luna)",
+"只影響此模型發起的背景任務，可能會將對話歷史送給所選模型。一般對話維持原模型。": "Only background tasks requested with this model are affected. The selected model may receive conversation history. Regular chats keep their original model.",
+"Gemini 的 Tab 預測暫時預設使用官方 GPT-6-Luna，避免分支無法共用快取。": "Tab predictions for Gemini temporarily default to official GPT-6-Luna because prediction branches may not share the cache.",
+"官方模型需要 ChatGPT 帳號。API Key 模式請選擇其他模型或跟隨 Codex 預設。": "Official models require a ChatGPT account. In API key mode, pick another model or follow the Codex default.",
+"已移除（{model}）": "Removed ({model})",
 "網頁搜尋（聊天選自訂模型時改用的官方模型）": "Web search (official model used when the chat uses a custom model)",
 "自動": "Auto",
 "自動（{model}）": "Auto ({model})",
@@ -2846,7 +2851,7 @@ function renderBackgroundModelPanel(models, blocked) {
     return option ? option.displayName : slug;
   };
   const searchName = search.configured ? officialName(search.configured) : t("自動");
-  const summary = t("標題與 Tab 等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}",
+  const summary = t("標題等：{light} · 記憶整理：{memory} · 網頁搜尋：{search}",
     { light: name(current.light), memory: name(current.memory), search: searchName });
   const toggle = h("button", { type: "button", class: "button small", "aria-expanded": String(backgroundPanelOpen),
     onclick: () => { backgroundPanelOpen = !backgroundPanelOpen; renderView(); } },
@@ -2869,9 +2874,9 @@ function renderBackgroundModelPanel(models, blocked) {
   };
   return h("div", { class: "panel compact" }, bar,
     h("div", { class: "panel-body stack" },
-      paragraph(t("跟隨 Codex 預設時，背景任務可能使用官方模型或目前的聊天模型。Tab 預測會帶入對話歷史，請留意所選模型的用量及資料傳送對象。"), "note"),
+      paragraph(t("自訂模型的 Tab 預測與後續建議請在「修改模型」分別設定。Codex 以官方模型獨立發起的建議或預測使用下方設定。"), "note"),
       h("div", { class: "field-row" },
-        selector("light", t("任務標題、後續建議、Tab 預測、分支描述")),
+        selector("light", t("任務標題、分支描述與獨立背景任務")),
         selector("memory", t("記憶整理（會呼叫工具、內容較長，用量較多）"))),
       (current.light || current.memory) && handled ? paragraph(t("已改送 {count} 個背景任務。", { count: formatNumber(handled) }), "note") : null,
       paragraph(t("官方模型需要 ChatGPT 帳號，API Key 模式無法使用。設定立即生效，只套用到辨識出的背景任務，一般對話維持原模型。"), "note"),
@@ -5233,7 +5238,38 @@ function protocolField(current = "auto", batch = false) {
   return { node, select };
 }
 
+function modelBackgroundFields(model) {
+  const options = orderedModels().filter(item => item.slug !== model.slug);
+  const geminiDefault = model.defaultPredictionModel === "official";
+  const selector = (value, label, lunaDefault) => {
+    const missing = value && !["official", "codex"].includes(value) && !options.some(item => item.slug === value);
+    const select = h("select", {},
+      lunaDefault ? h("option", { value: "", text: t("預設（官方 GPT-6-Luna）") }) : null,
+      h("option", { value: lunaDefault ? "codex" : "", text: t("跟隨 Codex 預設") }),
+      h("option", { value: "official", disabled: state.quotaMode?.enabled, text: t("官方模型（GPT-6-Luna）") }),
+      missing ? h("option", { value, text: t("已移除（{model}）", { model: value }) }) : null,
+      options.map(item => h("option", { value: item.slug, text: item.displayName })));
+    select.value = !lunaDefault && value === "codex" ? "" : value || "";
+    return { select, initial: select.value, node: h("label", { class: "field" }, h("span", { text: label }), select) };
+  };
+  const prediction = selector(model.predictionModel, t("Tab 預測"), geminiDefault);
+  const suggestions = selector(model.suggestionsModel, t("後續建議"), false);
+  return {
+    node: h("div", { class: "stack" },
+      h("div", { class: "field-row" }, prediction.node, suggestions.node),
+      h("span", { class: "hint", text: t("只影響此模型發起的背景任務，可能會將對話歷史送給所選模型。一般對話維持原模型。") }),
+      geminiDefault ? h("span", { class: "hint", text: t("Gemini 的 Tab 預測暫時預設使用官方 GPT-6-Luna，避免分支無法共用快取。") }) : null,
+      state.quotaMode?.enabled ? h("span", { class: "hint warn", text: t("官方模型需要 ChatGPT 帳號。API Key 模式請選擇其他模型或跟隨 Codex 預設。") }) : null),
+    read(params) {
+      for (const [key, field] of Object.entries({ predictionModel: prediction, suggestionsModel: suggestions })) {
+        if (field.select.value !== field.initial) params[key] = field.select.value || null;
+      }
+    },
+  };
+}
+
 function openEditModel(model) {
+  const background = codexConnected() ? modelBackgroundFields(model) : null;
   const maxContext = model.transport === "claude-cli" ? 1000000 : TOKEN_LIMITS.maxContext;
   const name = h("input", { type: "text", value: model.displayName, maxlength: "80" });
   const protocol = ["chat", "responses"].includes(model.transport) ? protocolField(model.protocol) : null;
@@ -5282,6 +5318,7 @@ function openEditModel(model) {
   const body = [
     h("label", { class: "field" }, h("span", { text: t("顯示名稱") }), name, h("span", { class: "hint", text: t("只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。") })),
     protocol?.node,
+    background?.node,
     limits.nodes,
     effortField,
     modes.node,
@@ -5301,6 +5338,7 @@ function openEditModel(model) {
       // 只送出有變動的值：沒動過的上下文維持原本的來源，沒動過的輸出也不會重啟路由器。
       const params = {};
       if (displayName !== model.displayName) params.displayName = displayName;
+      background?.read(params);
       if (protocol && protocol.select.value !== (model.protocol || "auto")) params.protocol = protocol.select.value;
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;

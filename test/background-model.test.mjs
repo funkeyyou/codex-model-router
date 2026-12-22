@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { loadRouterInDir } from "./helpers/payloads.mjs";
+import { loadPayloads, loadRouterInDir } from "./helpers/payloads.mjs";
 
 const customRoute = {
   pickerSlug: "custom/owo-gpt", upstreamModel: "gpt-6.1-sol", displayName: "owo/gpt-6.1-sol",
@@ -183,6 +183,13 @@ test("背景任務經過路由器時改送第三方上游，API Key 模式下也
   assert.equal(upstream[0].body.model, "gpt-6.1-sol");
 });
 
+function editFixtureRoute(dir, patch) {
+  const path = join(dir, "settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  Object.assign(settings.routes[0], patch);
+  writeFileSync(path, JSON.stringify(settings));
+}
+
 const prediction = {
   model: customRoute.pickerSlug,
   input: [...userText("test"), { type: "message", role: "assistant", content: "ok" }, ...userText("sample")],
@@ -199,6 +206,8 @@ test("Tab 預測按本輪來源辨認，不把一般對話、歷史標記與其�
   choose(customRoute.pickerSlug);
   assert.equal(router.applyBackgroundModel({ ...prediction, model: "gpt-test" }).model, customRoute.pickerSlug);
   writeFileSync(join(dir, "background-model.json"), JSON.stringify({ light: "official" }));
+  assert.equal(router.applyBackgroundModel(prediction), prediction, "自訂模型的預測獨立於全域設定");
+  editFixtureRoute(dir, { predictionModel: "official" });
   for (const body of [
     prediction,
     { ...prediction, input: userText(titlePrompt) },
@@ -219,7 +228,7 @@ test("Tab 預測按本輪來源辨認，不把一般對話、歷史標記與其�
 
 test("HTTP 強制官方時丟棄原始自訂模型封包，保留歷史，API Key 模式不外送", async (t) => {
   const { router, dir } = await setup(t);
-  writeFileSync(join(dir, "background-model.json"), JSON.stringify({ light: "official" }));
+  editFixtureRoute(dir, { predictionModel: "official" });
   const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture", ...prediction.client_metadata };
   const url = new URL("http://localhost/v1/responses");
   const sent = [];
@@ -244,6 +253,7 @@ test("官方 WebSocket 同時記錄強制改送和跟隨 Codex 的 Tab 預測", 
   const { router, dir } = await loadRouterInDir({ routes: [customRoute] });
   const path = join(dir, "background-model.json");
   writeFileSync(path, JSON.stringify({ light: "official" }));
+  editFixtureRoute(dir, { predictionModel: "official" });
   const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture" };
   const sent = [];
   const session = { closed: false, responseIds: new Set(), destroy() { this.closed = true; },
@@ -293,4 +303,118 @@ test("第三方 Tab 預測保留 x-client-request-id 與含 codex 的 User-Agent
     assert.equal(meta.history.usage.backgroundKind, id === "thread-B" ? "prediction" : null);
   }
   assert.deepEqual(sent, ids);
+});
+
+const suggestionPrompt = "# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for the user.";
+const gemini = { ...customRoute, pickerSlug: "custom/gemini", upstreamModel: "google/gemini-4-neon" };
+
+test("Gemini 的 Tab 預測預設 Luna，明確選擇、一般對話、後續建議和其他路由各自獨立", async () => {
+  const cli = { ...gemini, pickerSlug: "custom/cli", transport: "antigravity-cli", upstreamModel: "Gemini-4-Neon" };
+  const { router, dir } = await loadRouterInDir({ routes: [gemini, customRoute, cli] });
+  const predict = (route) => router.applyBackgroundModel({ ...prediction, model: route.pickerSlug }).model;
+  const suggest = (route) => router.applyBackgroundModel({ model: route.pickerSlug, input: userText(suggestionPrompt) }).model;
+  assert.equal(predict(gemini), "gpt-6-luna");
+  assert.equal(predict(cli), "gpt-6-luna");
+  assert.equal(predict(customRoute), customRoute.pickerSlug);
+  assert.equal(suggest(gemini), gemini.pickerSlug);
+  editFixtureRoute(dir, { predictionModel: "codex", suggestionsModel: customRoute.pickerSlug });
+  assert.equal(predict(gemini), gemini.pickerSlug);
+  assert.equal(suggest(gemini), customRoute.pickerSlug);
+  assert.equal(predict(cli), "gpt-6-luna");
+  editFixtureRoute(dir, { predictionModel: customRoute.pickerSlug, suggestionsModel: "official" });
+  assert.equal(predict(gemini), customRoute.pickerSlug);
+  assert.equal(suggest(gemini), "gpt-6-luna");
+  const normal = { model: gemini.pickerSlug, input: [...userText(suggestionPrompt), ...userText("new question")] };
+  assert.equal(router.applyBackgroundModel(normal), normal);
+  editFixtureRoute(dir, { predictionModel: null, suggestionsModel: null });
+  assert.equal(predict(gemini), "gpt-6-luna");
+  assert.equal(suggest(gemini), gemini.pickerSlug);
+});
+
+test("個別模型的預測與建議設定保留於安裝紀錄與重新探測結果", async () => {
+  const { installer } = await loadPayloads();
+  const routes = [gemini, customRoute];
+  const catalog = { models: [{ slug: gemini.pickerSlug, display_name: gemini.displayName, context_window: 200000 }] };
+  const edit = patch => installer.planEditModel({ routes }, { routes }, catalog, gemini.pickerSlug, patch);
+  const result = edit({ predictionModel: "codex", suggestionsModel: customRoute.pickerSlug });
+  assert.equal(result.changed, true);
+  assert.equal(result.restartRouter, false);
+  assert.equal(result.restartDesktop, false);
+  assert.deepEqual(result.settings.routes, result.manifest.routes);
+  const refreshed = installer.resolveRouteWithPrevious({ route: gemini, transientEfforts: [] }, result.settings.routes[0]).route;
+  assert.equal(refreshed.predictionModel, "codex");
+  assert.equal(refreshed.suggestionsModel, customRoute.pickerSlug);
+  assert.throws(() => edit({ predictionModel: gemini.pickerSlug }), /背景任務/);
+  assert.throws(() => edit({ suggestionsModel: "custom/absent" }), /背景任務/);
+});
+
+const turnHeaders = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture", "thread-id": "thread-a" };
+const endpoint = new URL("http://localhost/v1/responses");
+const call = (id, type = "function_call") => ({ type, call_id: id, name: "lookup", arguments: "{}" });
+const result = (id, type = "function_call_output") => ({ type, call_id: id, output: "ok" });
+
+test("官方 WebSocket 的後續建議 8 次工具往返不漏標、不受中途改設定影響，新提問解除綁定", async () => {
+  const { router, dir } = await loadRouterInDir({ routes: [] });
+  const path = join(dir, "background-model.json");
+  writeFileSync(path, JSON.stringify({ light: "official" }));
+  const sent = [];
+  const session = { closed: false, responseIds: new Set(), destroy() { this.closed = true; },
+    send(payload) {
+      const n = sent.push(payload);
+      const output = n < 9 ? [call("c" + n)] : [];
+      queueMicrotask(() => this.onEvent({ type: "response.completed",
+        response: { id: "r" + n, status: "completed", output } }));
+    } };
+  const state = { session, connectionNamespace: "suggest", upstreamRetryAt: 0 };
+  const socket = { destroyed: false, writable: true, write() { return true; } };
+  const send = (input, previous_response_id, turn_id = "a") =>
+    router.handleWebSocketResponseInner({ headers: turnHeaders }, socket, endpoint,
+      { type: "response.create", model: "gpt-test", client_metadata: { turn_id }, input, previous_response_id },
+      new AbortController(), state);
+  await send(userText(suggestionPrompt));
+  rmSync(path);
+  for (let n = 1; n <= 8; n++) await send([result("c" + n)], "r" + n);
+  await send(userText("new request"), "r9", "b");
+  const rows = readFileSync(join(dir, "usage.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(r => r.background), [...Array(9).fill("suggestions"), null]);
+  assert.deepEqual(sent.map(b => b.model), [...Array(9).fill("gpt-6-luna"), "gpt-test"]);
+  assert.equal(sent[8].previous_response_id, "r8");
+  assert.deepEqual(sent[8].input, [result("c8")]);
+});
+
+test("HTTP 續接綁定實際第三方模型，完整重播與並行工具可沿用，其他來源不繼承", async t => {
+  const old = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture";
+  t.after(() => {
+    if (old === undefined) delete process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+    else process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = old;
+  });
+  const { router, dir } = await loadRouterInDir({ routes: [customRoute] });
+  router.markAuthValidated(turnHeaders);
+  const path = join(dir, "background-model.json");
+  writeFileSync(path, JSON.stringify({ light: customRoute.pickerSlug }));
+  const sent = [];
+  const calls = [call("a"), call("b", "custom_tool_call")];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    sent.push([String(url), JSON.parse(opts.body).model]);
+    return Response.json({ id: "r1", status: "completed", output: calls });
+  });
+  const send = async (input, prev, turn = "t1", headers = turnHeaders, save = false) => {
+    const meta = {};
+    const body = { model: "gpt-source", input, previous_response_id: prev, client_metadata: { turn_id: turn, session_id: "shared" } };
+    const upstream = await router.fetchModelUpstream(headers, endpoint, body, Buffer.from(JSON.stringify(body)), undefined, meta);
+    if (save) await router.streamUpstream(upstream, { writeHead() {}, write() { return true; }, end() {} }, meta.history, true);
+    return meta.backgroundKind;
+  };
+  assert.equal(await send(userText(suggestionPrompt), null, "t1", turnHeaders, true), "suggestions");
+  rmSync(path);
+  const outputs = [result("a"), { role: "developer", content: "note" }, result("b", "custom_tool_call_output")];
+  assert.equal(await send(outputs, "r1"), "suggestions");
+  assert.equal(await send([...userText(suggestionPrompt), ...calls, ...outputs]), "suggestions");
+  assert.ok(sent.every(([url, model]) => url.startsWith("https://gateway.example/") && model === customRoute.upstreamModel));
+  assert.equal(await send([result("unknown")], "r1"), null);
+  assert.equal(await send(outputs, "r1", "t2"), null);
+  assert.equal(await send(outputs, "r1", "t1", { ...turnHeaders, "thread-id": "thread-b" }), null);
+  assert.equal(await send([...outputs, ...userText("new user request")], "r1"), null);
+  assert.ok(sent.slice(3).every(([, model]) => model === "gpt-source"));
 });
