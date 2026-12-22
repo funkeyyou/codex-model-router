@@ -241,6 +241,179 @@ function toChatTools(codexTools) {
   return { tools, freeform, toolContext };
 }
 
+// Explicit Responses routes share the function schemas and aliases with Chat.
+// Leave instructions and ordinary input items in place. Updating an existing key
+// in a Map keeps its position, so a later tools update only appends new entries.
+export function prepareFunctionResponses(body, compactEndpoint = false) {
+  const items = Array.isArray(body.input) ? body.input : [];
+  const compact = compactEndpoint || items.some(item => item?.type === "compaction_trigger");
+  const targets = new Map();
+  const definitions = new Map();
+  const declared = new Set();
+  function visit(list, namespace = "", searched = false) {
+    for (const tool of list || []) {
+      if (tool?.type === "namespace") {
+        visit(tool.tools, namespace ? namespace + "__" + tool.name : tool.name === "functions" ? "" : tool.name, searched);
+      } else if (tool?.type === "tool_search" && isClientToolSearch(tool)) {
+        if (targets.has(TOOL_SEARCH_NAME) && !targets.get(TOOL_SEARCH_NAME).search) throw bridgeInputError("Duplicate tool_search name");
+        definitions.set(TOOL_SEARCH_NAME, { type: "function", ...toolSearchFunction(tool).function });
+        targets.set(TOOL_SEARCH_NAME, { search: true });
+      } else if (tool?.type === "function" || tool?.type === "custom") {
+        if (!tool.name) throw bridgeInputError("Missing Responses tool name");
+        const ns = namespace || tool.namespace;
+        const alias = toolAlias(ns, tool.name);
+        if (targets.get(alias)?.search) throw bridgeInputError("Duplicate tool_search name");
+        if (searched && declared.has(alias)) continue;
+        if (!searched) declared.add(alias);
+        const spec = toChatTools([{ ...tool, name: alias }]).tools[0].function;
+        definitions.set(alias, { type: "function", ...spec, ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {}) });
+        targets.set(alias, { name: tool.name, ...(ns && ns !== "functions" ? { namespace: ns } : {}), custom: tool.type === "custom" });
+      } else {
+        // Keep hosted tools intact. Never turn a server tool into a local call.
+        definitions.set(JSON.stringify(tool), tool);
+      }
+    }
+  }
+  visit(body.tools);
+  const input = [];
+  for (const item of items) {
+    if (item?.type === "additional_tools") {
+      visit(item.tools);
+    } else if (item?.type === "tool_search_output" && item.execution !== "server") {
+      if (!item.status || item.status === "completed") visit(item.tools, "", true);
+      input.push({ type: "function_call_output", call_id: item.call_id,
+        output: item.status && item.status !== "completed" ? "Search failed." : toolSearchResultText(item) });
+    } else if (item?.type === "tool_search_call" && item.execution !== "server") {
+      input.push({ type: "function_call", name: TOOL_SEARCH_NAME, call_id: item.call_id,
+        arguments: JSON.stringify(toolSearchArguments(item.arguments)) });
+    } else if (item?.type === "custom_tool_call") {
+      if (typeof item.input !== "string") throw bridgeInputError("Invalid custom tool input");
+      input.push({ type: "function_call", name: toolAlias(item.namespace, item.name), call_id: item.call_id,
+        arguments: JSON.stringify({ input: item.input }) });
+    } else if (item?.type === "custom_tool_call_output") {
+      input.push({ type: "function_call_output", call_id: item.call_id, output: item.output });
+    } else if (item?.type === "function_call") {
+      const { namespace, ...call } = item;
+      input.push({ ...call, name: toolAlias(namespace, item.name) });
+    } else if (item?.type !== "compaction_trigger") input.push(item);
+  }
+  const request = { ...body };
+  if (Array.isArray(body.input)) request.input = input;
+  if (definitions.size) request.tools = [...definitions.values()];
+  const choice = body.tool_choice;
+  if (compact) {
+    if (typeof body.input === "string") input.push({ role: "user", content: body.input });
+    request.input = [...input, { role: "user", content: COMPACTION_PROMPT }];
+    delete request.tools;
+    delete request.tool_choice;
+    delete request.parallel_tool_calls;
+    if (compactEndpoint) request.stream = false;
+  } else if (choice?.type === "tool_search" && targets.get(TOOL_SEARCH_NAME)?.search) {
+    request.tool_choice = { type: "function", name: TOOL_SEARCH_NAME };
+  } else if (choice?.type === "function" || choice?.type === "custom" || choice?.type === "namespace") {
+    const alias = choice.type === "namespace" ? toolAlias(choice.name, choice.tool) : toolAlias(choice.namespace, choice.name);
+    if (!targets.has(alias)) throw bridgeInputError("Unknown Responses tool choice");
+    request.tool_choice = { type: "function", name: alias };
+  }
+  return { request, targets, compact, compactEndpoint };
+}
+
+// Translate only events for wrapped calls. Deltas can split anywhere inside the
+// JSON wrapper, and some servers omit the name after output_item.added.
+export function functionResponsesEvents({ targets, compact, compactEndpoint }) {
+  const calls = new Map();
+  const completedItems = [];
+  let summary = "";
+  let failed = false;
+  let sequence = 0;
+  const fail = (event, message) => {
+    failed = true;
+    return [{ type: "response.failed", response: { ...event.response, status: "failed", output: [],
+      error: { code: "invalid_response", message } } }];
+  };
+  function restore(item, event, initial = false) {
+    if (item?.type !== "function_call") return item;
+    const key = item.id ?? item.call_id ?? event.output_index;
+    const state = calls.get(key) || { target: targets.get(item.name), raw: "" };
+    calls.set(key, state);
+    if (event.output_index != null) calls.set(event.output_index, state);
+    const target = state.target;
+    if (!target) return item;
+    const { name, namespace } = target;
+    const identity = { name, ...(namespace ? { namespace } : {}) };
+    if (!target.custom && !target.search) return { ...item, ...identity };
+    state.id ??= randomId(target.custom ? "ctc_" : "tsc_", 54);
+    const base = { id: state.id, call_id: item.call_id, status: item.status || (initial ? "in_progress" : "completed") };
+    const args = initial ? {} : JSON.parse(item.arguments || state.raw);
+    if (target.search) {
+      if (!initial && typeof args?.query !== "string") throw new Error("Invalid search");
+      return { ...base, type: "tool_search_call", execution: "client", arguments: args };
+    }
+    if (!initial && typeof args?.input !== "string") throw new Error("Invalid custom input");
+    return { ...base, type: "custom_tool_call", ...identity, input: initial ? "" : args.input };
+  }
+  function transform(event) {
+    const { type, response, item, output_index } = event;
+    if (type === "response.failed" || type === "error") return [event];
+    if (compact) {
+      if (type === "response.created" || type === "response.in_progress") return [event];
+      if (type === "response.output_text.delta") summary += event.delta;
+      if (type === "response.output_item.done") completedItems.push(item);
+      if (type !== "response.completed" && type !== "response.incomplete") return [];
+      const output = response.output?.length ? response.output : completedItems;
+      const text = (output.filter(i => i.type === "message").flatMap(i => i.content || [])
+        .filter(c => c.type === "output_text").map(c => c.text).join("") || summary).trim();
+      if (!text || type !== "response.completed" || response.error || output.some(i => i.type.endsWith("_call"))) {
+        return fail(event, "Responses 未回傳完整摘要，保留原始歷史。");
+      }
+      const checkpoint = { type: "compaction", id: randomId("cmp_", 54), encrypted_content: encodeCompaction(text) };
+      return [
+        { type: "response.output_item.added", output_index: 0, item: { ...checkpoint, encrypted_content: "" } },
+        { type: "response.output_item.done", output_index: 0, item: checkpoint },
+        { ...event, response: { ...response, ...(compactEndpoint ? { object: "response.compaction" } : {}), output: [checkpoint] } },
+      ];
+    }
+    if (type === "response.output_item.added" || type === "response.output_item.done") {
+      const restored = restore(item, event, type === "response.output_item.added");
+      const result = { ...event, item: restored };
+      if (type === "response.output_item.done") {
+        completedItems.push(restored);
+        if (restored?.type === "custom_tool_call" && item.type === "function_call") {
+          const ids = { item_id: restored.id, output_index };
+          return [
+            { ...ids, type: "response.custom_tool_call_input.delta", delta: restored.input },
+            { ...ids, type: "response.custom_tool_call_input.done", input: restored.input },
+            result,
+          ];
+        }
+      }
+      return [result];
+    }
+    if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
+      const state = calls.get(event.item_id) || calls.get(output_index);
+      const target = state?.target || targets.get(event.name);
+      if (target?.custom || target?.search) {
+        if (state && event.delta) state.raw += event.delta;
+        if (state && event.arguments) state.raw = event.arguments;
+        return [];
+      }
+      if (target && event.name) return [{ ...event, name: target.name }];
+    }
+    if (type === "response.completed" || type === "response.incomplete") {
+      const output = response.output?.length ? response.output.map((i, index) => restore(i, { output_index: index })) : completedItems;
+      return [{ ...event, response: { ...response, output } }];
+    }
+    return [event];
+  }
+  return event => {
+    if (failed) return [];
+    let events;
+    try { events = transform(event); }
+    catch { events = fail(event, "Responses 工具參數格式錯誤，已停止轉換。"); }
+    return events.map(e => ({ ...e, sequence_number: sequence++ }));
+  };
+}
+
 function clip(text, max = 2000) {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }

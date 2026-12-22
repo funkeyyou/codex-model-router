@@ -82,6 +82,20 @@ test("修改：名稱與上下文同步寫進路由、install.json 與模型目�
   fail("custom/missing", { displayName: "x" }, /不是已配置的自訂模型/);
 });
 
+test("修改模型介面：Responses 與 Chat 可手動切換", () => {
+  const before = fixture();
+  const responses = installer.planEditModel(before.manifest, before.settings, before.catalog, "custom/a", { protocol: "responses" });
+  const responseRoute = responses.settings.routes.find((item) => item.pickerSlug === "custom/a");
+  assert.equal(responseRoute.protocol, "responses");
+  assert.equal(responseRoute.translate, undefined);
+  assert.equal(responses.restartRouter, true);
+  const chat = installer.planEditModel(responses.manifest, responses.settings, responses.catalog, "custom/a", { protocol: "chat" });
+  const chatRoute = chat.settings.routes.find((item) => item.pickerSlug === "custom/a");
+  assert.equal(chatRoute.translate, "chat");
+  assert.equal(chatRoute.chatTools, true);
+  assert.equal(chatRoute.protocol, "chat");
+});
+
 test("手動排序後再新增模型：既有模型位置不變，新模型依探測清單順序接在最後", () => {
   const official = [{ slug: "gpt-official", priority: 30 }];
   const custom = [{ slug: "custom/x" }, { slug: "custom/y" }, { slug: "custom/new2" }, { slug: "custom/new1" }];

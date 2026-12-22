@@ -442,13 +442,15 @@ Ark 不支援指定尺寸／品質或透明背景，`--size`、`--quality` 須�
 `claudeToolDefinitionsDeferred` 與 `claudeToolDescriptionCharsSaved` 為啟動後累計值。
 這些是字元統計，不是 token 數，也不是帳單節省。
 
-**1.48.4 起，自訂模型沿用官方的工具延後載入。** 官方模型的目錄項目開啟 `supports_search_tool` 時，
-Codex 只送核心工具，插件與 MCP 工具改列一份命名空間清單，用到時才取得完整定義；整個過程在 Codex 本機完成，
-上游不必支援 Responses 原生 `tool_search`。Code Mode 的模型（Responses 轉送與 Claude 轉譯）從 `ALL_TOOLS`
-查完整定義再呼叫。一般函式工具模式的 Antigravity CLI 與 DeepSeek Chat 則會收到一個 `execution:"client"` 的 `tool_search`
-工具，路由器把它轉成同名函式；模型呼叫時改回 `tool_search_call` 交給 Codex 搜尋，下一輪 Codex 帶回的完整定義
-併進工具清單。這些模型沿用同名官方模型（沒有同名時用 gpt-5.6-sol）的設定，安裝、更新與每次同步官方清單時
-自動對齊。其他 Chat Completions 上游與組合模型尚未驗證先搜再用，維持關閉。實測同一份工具組合，第一輪輸入
+**選擇 API 介面**。在管理頁新增 API Key 模型時，可為這批模型選擇「自動」、Responses 或 Chat Completions。已加入的模型可在「修改模型」中個別切換。儲存後路由器會重啟，請依提示重開桌面版並用新對話測試。
+
+- 「自動」沿用原有的探測或快速新增規則。相容性有問題時，路由器可能改用 Chat。
+- 指定 Responses 時，路由器會把 Codex 的命名空間與自由格式工具轉成標準函式，經 `/responses` 送出並還原回應。壓縮時也透過同一端點產生摘要。若上游拒絕請求，路由器會回報錯誤，保留所選介面。
+- 指定 Chat Completions 時，路由器只使用 `/chat/completions`。Anthropic Messages 和本機 CLI 沿用原有介面。
+
+**延後載入工具**。Code Mode 依官方模板設定，透過 `ALL_TOOLS` 取得工具定義。支援函式的 Chat、手動指定的 Responses 和 Antigravity CLI 預設讓 Codex 在本機執行 `tool_search`。模型取得搜尋結果後，下一輪才會收到相應的完整工具定義。組合模型維持關閉。
+
+實測同一份工具組合，第一輪輸入
 GPT 自訂模型從約 10.9 萬 tokens 降到約 3.5 萬，Antigravity CLI 的 Gemini 從約 9.3 萬降到約 3.5 萬。第一次
 用到某組插件時會多一輪搜尋。只有新對話受益：更新前已開始的對話會補送一份精簡清單，原本的完整清單仍留在
 歷史裡。上面的 Claude 摘要化仍保留，處理沒有被延後的工具。

@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.51.3";
+const INSTALLER_VERSION = "1.52.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3253,8 +3253,31 @@ export function describeRouteLimits(route) {
   return `上下文 ${context ? context.toLocaleString("en-US") : "沿用模板"}，輸出 ${output ? output.toLocaleString("en-US") : "由上游決定"}`;
 }
 
+// Keep the original automatic route so switching back does not require inference.
+function withProtocol(route, protocol) {
+  if (protocol === undefined || protocol === route.protocol) return route;
+  if (route.transport || route.translate === "anthropic") fail("這個模型的介面不能在這裡切換。");
+  if (!["auto", "chat", "responses"].includes(protocol)) fail("請選擇自動、Chat Completions 或 Responses。");
+  const next = { ...route };
+  if (protocol === "auto") {
+    if (!route.protocol) return route;
+    protocol = route.autoProtocol || defaultOpenAIProtocol("https://" + route.providerHost, route.upstreamModel);
+    delete next.protocol;
+    delete next.autoProtocol;
+  } else {
+    next.autoProtocol = route.autoProtocol || (route.translate === "chat" ? "chat" : "responses");
+    next.protocol = protocol;
+  }
+  if (protocol === "chat") {
+    next.translate = "chat";
+    next.chatTools ??= true;
+    next.chatStreamOptions ??= true;
+  } else delete next.translate;
+  return next;
+}
+
 // 名稱與上下文只影響目錄。路由器在轉送時還會讀取輸出上限、Fast 和推理設定。
-export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
+export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
   if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
     fail("安裝設定或模型目錄不完整，無法修改模型。");
   }
@@ -3262,6 +3285,8 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const entry = catalog.models.find((model) => model.slug === slug);
   if (!route || !entry || !String(slug).startsWith("custom/")) fail(`所選模型不是已配置的自訂模型：${slug}`);
   if (route.transport === "combo") fail("組合模型請在「組合模型」的修改視窗調整。");
+  const selectedRoute = withProtocol(route, protocol);
+  const protocolChanged = selectedRoute !== route;
 
   if (fast !== undefined && fast !== null) {
     if (typeof fast !== "boolean") fail("Fast 設定必須是開或關。");
@@ -3285,7 +3310,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
     }
   }
 
-  const nextRoute = { ...route, ...effortsPatch };
+  const nextRoute = { ...selectedRoute, ...effortsPatch };
   if (modeEfforts !== undefined) {
     if (!modeEffortsFor(nextRoute) || !modeEfforts || typeof modeEfforts !== "object" || Array.isArray(modeEfforts) ||
         !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) => {
@@ -3345,7 +3370,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const fastPatch = typeof fast === "boolean" ? { fast, fastManual: true } : null;
   const fastChanged = Boolean(fastPatch) && (route.fast !== fast || route.fastManual !== true);
   const editRoute = (item) => item.pickerSlug !== slug ? item : {
-    ...item, displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
+    ...withProtocol(item, protocol), displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
     ...(fastChanged ? fastPatch : {}), ...effortsPatch,
     ...(modes && (modesChanged || effortsPatch) ? { modeEfforts: modes } : {}),
   };
@@ -3355,17 +3380,24 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   // Persistent 的轉換只在路由器發生，只有目錄實際變更才提示使用者重啟桌面版。
   const catalogEffortsChanged = Object.entries(effortFields).some(([key, value]) => !isDeepStrictEqual(entry[key], value));
   const effortsChanged = Boolean(effortsPatch) || modesChanged;
+  const catalogEntry = { ...entry };
+  if (protocolChanged) {
+    const template = catalogTemplateFor(catalog.models.filter(m => !m.slug.startsWith("custom/")), nextRoute);
+    if (!nextRoute.protocol && !nextRoute.translate && template?.tool_mode) catalogEntry.tool_mode = template.tool_mode;
+    else delete catalogEntry.tool_mode;
+    catalogEntry.supports_search_tool = customToolSearch(nextRoute, catalogEntry, template);
+  }
   return {
-    changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged,
+    changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged || protocolChanged,
     // 路由器依 route.efforts 夾住請求的檔位，改了要重啟才會套用。
-    restartRouter: outputChanged || fastChanged || effortsChanged,
-    restartDesktop: nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
+    restartRouter: outputChanged || fastChanged || effortsChanged || protocolChanged,
+    restartDesktop: protocolChanged || nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
     settings: { ...settings, routes },
     manifest: { ...manifest, routes: Array.isArray(manifest.routes) ? manifest.routes.map(editRoute) : routes },
     catalog: {
       ...catalog,
       models: catalog.models.map((model) => model.slug !== slug ? model : {
-        ...model,
+        ...catalogEntry,
         display_name: name,
         ...(context != null ? {
           context_window: context,
@@ -3497,9 +3529,8 @@ export function customCatalogEntry(officialModels, route, index) {
     entry.input_modalities = route.inputModalities;
   }
   delete entry.web_search_tool_type;
-  // 只有 Chat Completions 的模型改用一般函式工具，不用 Code Mode：Code Mode 要模型把整段
-  // JavaScript 塞進單一工具參數，這些模型熟悉的是一般的函式呼叫。
-  if (route.translate === "chat") delete entry.tool_mode;
+  // Chat 和手動指定的 Responses 都使用一般函式工具，保留本機工具搜尋。
+  if (route.translate === "chat" || route.protocol === "responses") delete entry.tool_mode;
   if (route.transport === "combo") {
     if (route.combo?.executorTranslate === "chat") delete entry.tool_mode;
     if (Array.isArray(route.combo?.inputModalities)) entry.input_modalities = route.combo.inputModalities;
@@ -3551,6 +3582,7 @@ export function catalogTemplateFor(officialModels, route) {
 export function customToolSearch(route, entry, template) {
   if (route?.transport === "combo") return false;
   if (route?.deferTools === false) return false;
+  if (route?.protocol === "responses") return true;
   if (route?.translate === "chat" && route?.chatTools !== false) return true;
   if (template?.supports_search_tool !== true) return false;
   if (entry?.tool_mode === "code_mode_only") return route?.translate !== "chat";
@@ -4554,6 +4586,9 @@ function rollbackEdits(previousConfig) {
 //   restored  被補回來的推理強度
 export function resolveRouteWithPrevious(outcome, previous) {
   const result = resolveRouteWithPreviousEfforts(outcome, previous);
+  if (result.route && previous?.protocol && result.route !== previous && !result.route.protocol) {
+    result.route = withProtocol(result.route, previous.protocol);
+  }
   return result.route ? { ...result, route: keepManualEfforts(keepPreviousFast(result.route, previous), previous) } : result;
 }
 
@@ -4620,11 +4655,19 @@ function isKnownChatOnlyHost(apiRoot) {
   }
 }
 
+function defaultOpenAIProtocol(apiRoot, model) {
+  return isKnownChatOnlyHost(apiRoot) ||
+    (modelOwners.get(model) !== "openai" && !/^(?:gpt-|o[134]-|codex-)/i.test(model.split("/").at(-1)))
+    ? "chat" : "responses";
+}
+
 // 快速新增（略過實測）：零推理請求，直接依 /models 供應商資訊、models.dev 能力表與預設規則組出路由。
 export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_PROVIDER_ID, cap = null, { protocol = "auto" } = {}) {
+  if (!["auto", "chat", "responses", "anthropic"].includes(protocol)) fail("無效的介面設定。");
   const fixedReasoning = fixedReasoningEffort(model) !== null;
   const owner = modelOwners.get(model) || "unknown";
-  const isAnthropic = protocol === "anthropic" || (protocol === "auto" && (owner === "anthropic" || (owner === "unknown" && looksAnthropic(model))));
+  const isAnthropic = protocol === "anthropic" || owner === "anthropic" || (owner === "unknown" && looksAnthropic(model));
+  if (isAnthropic && ["chat", "responses"].includes(protocol)) fail("請分開添加 Anthropic 模型。");
   const host = new URL(discovery.apiRoot).host;
   const base = {
     pickerSlug: pickerSlug(model, providerId),
@@ -4647,11 +4690,9 @@ export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_P
       reasoningSummary: true,
     });
   }
-  const useChat = protocol === "chat" || (protocol === "auto" && (
-    isKnownChatOnlyHost(discovery.apiRoot) ||
-    (owner !== "openai" && !/^(?:gpt-|o[134]-|codex-)/i.test(model.split("/").at(-1)))
-  ));
-  if (useChat) {
+  const autoProtocol = defaultOpenAIProtocol(discovery.apiRoot, model);
+  if (protocol !== "auto") Object.assign(base, { protocol, autoProtocol });
+  if ((base.protocol || autoProtocol) === "chat") {
     const efforts = fixedReasoning || cap?.reasoning === false
       ? []
       : ["low", "medium", "high", ...knownChatExtraEfforts(model)];
@@ -4674,7 +4715,7 @@ export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_P
   };
 }
 
-export async function buildRouteForModel(discovery, apiKey, model, log = consoleProbeLog, providerId = DEFAULT_PROVIDER_ID, { modelsDevCap = null } = {}) {
+export async function buildRouteForModel(discovery, apiKey, model, log = consoleProbeLog, providerId = DEFAULT_PROVIDER_ID, { modelsDevCap = null, protocol = "auto" } = {}) {
   log.line(`\n正在測試 ${model}`);
   const fixedReasoning = fixedReasoningEffort(model) !== null;
   const owner = modelOwners.get(model) || "unknown";
@@ -4683,6 +4724,8 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   // 路由——Codex 的 Code Mode 用 namespace 包裝工具，那條路必然失敗。
   const guessedAnthropic = !ownerIsAnthropic && owner === "unknown" && looksAnthropic(model);
 
+  if (!["auto", "chat", "responses"].includes(protocol)) fail("無效的介面設定。");
+  if (protocol !== "auto" && (ownerIsAnthropic || guessedAnthropic)) fail("請分開添加 Anthropic 模型。");
   if (ownerIsAnthropic || guessedAnthropic) {
     if (guessedAnthropic) {
       log.line("  供應商        /models 未標註，按模型名推斷為 Anthropic");
@@ -4775,7 +4818,6 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     }
   }
 
-  const probe = await probeModel(discovery.apiRoot, apiKey, model, log);
   const chatRouteFor = (chat) => ({
     pickerSlug: pickerSlug(model, providerId),
     upstreamModel: model,
@@ -4791,7 +4833,13 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     chatStreamOptions: chat.streamOptions,
     ...fastFieldsFromProbe(chat.fastProbe),
   });
-  if (!probe.supported && !probe.transient) {
+  if (protocol === "chat") {
+    const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
+    return { route: chat.supported ? { ...chatRouteFor(chat), protocol, autoProtocol: defaultOpenAIProtocol(discovery.apiRoot, model) } : null,
+      transient: chat.transient, transientEfforts: [] };
+  }
+  const probe = await probeModel(discovery.apiRoot, apiKey, model, log);
+  if (!probe.supported && !probe.transient && protocol === "auto") {
     // 只有 /chat/completions 的模型（DeepSeek、通義千問、GLM、Kimi、Ollama、vLLM 等）
     // 改走本機轉譯。
     log.line("  改探 Chat Completions（本機轉譯成 Codex 的 Responses 格式）");
@@ -4815,6 +4863,19 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     };
   }
   const probeEffort = probe.stripReasoning ? null : (probe.efforts.includes("low") ? "low" : probe.efforts[0] ?? null);
+  if (protocol === "responses") {
+    const test = await testResponse(discovery.apiRoot, apiKey, model, probeEffort, {
+      input: "Call report_status exactly once.", tools: [{ type: "function", ...CHAT_PROBE_TOOL.function }],
+      tool_choice: "required", max_output_tokens: 1024,
+    }).catch(() => ({ ok: false, status: 0 }));
+    if (!test.ok || !test.toolCalled) {
+      log.line("Responses 工具呼叫未通過，沒有切換至 Chat。");
+      return { route: null, transient: isTransientProbeStatus(test.status), transientEfforts: [] };
+    }
+    const route = buildQuickRouteForModel(discovery, model, providerId, modelsDevCap, { protocol });
+    return { route: { ...route, efforts: probe.efforts, stripReasoning: probe.stripReasoning },
+      transient: false, transientEfforts: probe.transientEfforts || [] };
+  }
   const shapeLog = bufferedProbeLog();
   const fastLog = bufferedProbeLog();
   const [shapes, fastProbe] = await Promise.all([
@@ -4846,11 +4907,11 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   return { route, transient: false, transientEfforts: probe.transientEfforts || [] };
 }
 
-async function probeProviderModel({ discovery, keysFor }, model, log, providerId, { modelsDevCap = null } = {}) {
+async function probeProviderModel({ discovery, keysFor }, model, log, providerId, { modelsDevCap = null, protocol = "auto" } = {}) {
   let outcome;
   for (const { key, item } of keysFor(model)) {
     if (item) log.line(`  使用備用 Key ${maskKeyTail(item.tail)} 探測。`);
-    outcome = await buildRouteForModel(discovery, key, model, log, providerId, { modelsDevCap });
+    outcome = await buildRouteForModel(discovery, key, model, log, providerId, { modelsDevCap, protocol });
     if (!outcome.route) continue;
     if (!item) return outcome;
     log.line(`  探測通過，${model} 將優先使用這把備用 Key。`);
@@ -4942,16 +5003,17 @@ async function install(preset = null) {
   const keptModels = [];
   const keptEfforts = [];
   const modelsDevIndex = await fetchModelsDevCatalog();
+  const protocolFor = model => previousRoutes.get(model)?.protocol || preset?.protocol || "auto";
   const outcomes = preset?.skipProbe
     ? selectedModels.map((model) => {
       const cap = lookupModelCapabilities(model, modelsDevIndex);
-      const route = buildQuickRouteForModel(discovery, model, primaryId, cap);
+      const route = buildQuickRouteForModel(discovery, model, primaryId, cap, { protocol: protocolFor(model) });
       console.log(`  快速新增 ${model}（${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}）`);
       return { route, transient: false, transientEfforts: [] };
     })
     : await probeModelsInParallel(selectedModels,
       (model, log) => buildRouteForModel(discovery, apiKey, model, log, primaryId, {
-        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+        protocol: protocolFor(model), modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
       }));
   for (const [index, model] of selectedModels.entries()) {
     const outcome = outcomes[index];
@@ -8386,6 +8448,7 @@ async function managerState() {
       upstreamModel: route.upstreamModel,
       providerId: routeProviderId(route),
       transport: routeTransport(route),
+      protocol: route.protocol || "auto",
       efforts: Array.isArray(route.efforts) ? route.efforts : [],
       defaultEffort: entry?.default_reasoning_level || null,
       contextWindow: context,
@@ -8910,7 +8973,7 @@ function managerModelSelection(models, configured = new Set()) {
   return selected;
 }
 
-async function managerAddModels({ providerId, models, contextWindow, maxOutputTokens, skipProbe = false } = {}) {
+async function managerAddModels({ providerId, models, contextWindow, maxOutputTokens, skipProbe = false, protocol = "auto" } = {}) {
   assertManagerWritable();
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -8928,7 +8991,7 @@ async function managerAddModels({ providerId, models, contextWindow, maxOutputTo
     console.log(`快速新增 ${selected.length} 個模型（略過實測，依 models.dev 與預設能力補全）…`);
     newRoutes = selected.map((model) => {
       const cap = lookupModelCapabilities(model, modelsDevIndex);
-      const route = buildQuickRouteForModel(discovered.discovery, model, provider.id, cap);
+      const route = buildQuickRouteForModel(discovered.discovery, model, provider.id, cap, { protocol });
       console.log(`  - ${model}：${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}`);
       return applyNewModelDefaults(route, defaults, cap);
     });
@@ -8936,7 +8999,7 @@ async function managerAddModels({ providerId, models, contextWindow, maxOutputTo
     console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
     const outcomes = await probeModelsInParallel(selected,
       (model, log) => probeProviderModel(discovered, model, log, provider.id, {
-        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+        protocol, modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
       }));
     newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
       .map((route) => applyNewModelDefaults(route, defaults, lookupModelCapabilities(route.upstreamModel, modelsDevIndex)));
@@ -9018,17 +9081,16 @@ async function managerSaveCombo(params = {}) {
   return { slug: route.pickerSlug, created: plan.created, backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
-async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
+async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
   assertManagerWritable();
   const { manifest, settings, catalog } = requireInstallation();
-  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts });
+  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol });
   if (!plan.changed) {
     console.log("沒有任何變更。");
     return { changed: false };
   }
   if (plan.restartRouter) {
-    // 輸出上限與 Fast 由路由器在轉送時套用，路由器沒有熱重載，必須重啟才會生效。
-    console.log("正在寫入模型設定並重新啟動路由器（輸出上限、Fast 與推理強度要重啟後才會套用）…");
+    console.log("正在寫入模型設定並重新啟動路由器…");
     const backupDir = await commitRouterChange("edit-model", plan);
     console.log(`已儲存。備份：${backupDir}`);
     return { changed: true, backupDir, restartDesktop: plan.restartDesktop };
@@ -9218,7 +9280,7 @@ async function managerEditProvider({ providerId, ...fields } = {}) {
   }
 }
 
-async function managerAddProvider({ draftId, models, providerId, contextWindow, maxOutputTokens, backupKeys, skipProbe = false } = {}) {
+async function managerAddProvider({ draftId, models, providerId, contextWindow, maxOutputTokens, backupKeys, skipProbe = false, protocol = "auto" } = {}) {
   assertManagerWritable();
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -9243,7 +9305,7 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
     console.log(`快速新增 ${selected.length} 個模型（略過實測，依 models.dev 與預設能力補全）…`);
     newRoutes = selected.map((model) => {
       const cap = lookupModelCapabilities(model, modelsDevIndex);
-      const route = buildQuickRouteForModel(draft.discovery, model, id, cap);
+      const route = buildQuickRouteForModel(draft.discovery, model, id, cap, { protocol });
       console.log(`  - ${model}：${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}`);
       return applyNewModelDefaults(route, defaults, cap);
     });
@@ -9251,7 +9313,7 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
     console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
     const outcomes = await probeModelsInParallel(selected,
       (model, log) => buildRouteForModel(draft.discovery, draft.apiKey, model, log, id, {
-        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+        protocol, modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
       }));
     newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
       .map((route) => applyNewModelDefaults(route, defaults, lookupModelCapabilities(route.upstreamModel, modelsDevIndex)));
@@ -9299,7 +9361,7 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
 }
 
 // 網頁首次設定：沿用「新增供應商」查到的模型清單，跑與終端安裝相同的流程。
-async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTokens, backupKeys, skipProbe = false } = {}) {
+async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTokens, backupKeys, skipProbe = false, protocol = "auto" } = {}) {
   if (readManifest()) fail("路由器已經安裝，請重新整理管理頁。");
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -9316,7 +9378,7 @@ async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTo
   }
   try {
     const result = await install({ baseUrl: draft.baseUrl, apiKey: draft.apiKey, discovery: draft.discovery,
-      models: selected, defaults, backupKeys: backups, skipProbe });
+      models: selected, defaults, backupKeys: backups, skipProbe, protocol });
     managerDrafts.delete(draftKey);
     managerConfigHints(true);
     return result;

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPayloads, loadRouterWith } from "./helpers/payloads.mjs";
 
-const { bridge } = await loadPayloads();
+const { bridge, chat } = await loadPayloads();
 const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture", "session-id": "forwarding" };
 const route = { pickerSlug: "custom/gpt-test", upstreamModel: "ark/gpt-test", efforts: ["high"], stripReasoning: false };
 const user = (text) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
@@ -101,4 +101,61 @@ test("official HTTP preserves raw bytes only for unchanged requests; legacy tool
   const legacy = { model: "official-test", input: [{ type: "custom_tool_call", id: "fc_0123456789abcdef0123", call_id: "call_1", name: "patch", input: "text" }] };
   await instance.fetchModelUpstream(headers, new URL("http://localhost/v1/responses"), legacy, Buffer.from(JSON.stringify(legacy)), undefined, {});
   assert.equal(JSON.parse(sent[1]).input[0].id, undefined);
+});
+
+test("Responses protocol flattens namespace tools and restores the streamed function call", async (t) => {
+  const route = { pickerSlug: "custom/responses-test", upstreamModel: "gemini-4-neon", efforts: ["low"],
+    stripReasoning: false, protocol: "responses" };
+  const instance = await loadRouterWith({ routes: [route], upstreamWebSocket: false });
+  instance.markAuthValidated(headers);
+  const previousKey = process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+  process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = "fixture-key";
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.CODEX_MODEL_ROUTER_TEST_API_KEY;
+    else process.env.CODEX_MODEL_ROUTER_TEST_API_KEY = previousKey;
+  });
+  const upstreamRequests = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (String(url).endsWith("/models")) return new Response("ok", { status: 400 });
+    upstreamRequests.push({ url: String(url), body: JSON.parse(options.body) });
+    const events = [
+      { type: "response.output_item.done", item: { id: "fc_1", type: "function_call", status: "completed", call_id: "call_1", name: "research__lookup", arguments: "{\"q\":\"x\"}" } },
+      { type: "response.completed", response: { id: "resp_1", status: "completed", output: [{ id: "fc_1", type: "function_call", status: "completed", call_id: "call_1", name: "research__lookup", arguments: "{\"q\":\"x\"}" }] } },
+    ];
+    return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  });
+  const body = { model: route.pickerSlug, stream: true, input: [
+      { type: "additional_tools", tools: [{ type: "namespace", name: "research", tools: [
+        { type: "function", name: "lookup", description: "Lookup", parameters: { type: "object", properties: { q: { type: "string" } } } },
+      ] }] },
+      user("find it"),
+    ] };
+  const response = await instance.fetchModelUpstream(headers, new URL("http://localhost/v1/responses"), body,
+    Buffer.from(JSON.stringify(body)), undefined, {});
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  const completed = text.split(/\n\n/).map((block) => block.match(/^data: (.*)$/m)?.[1]).filter(Boolean)
+    .map((raw) => JSON.parse(raw)).find((event) => event.type === "response.completed");
+  assert.equal(upstreamRequests[0].url, "https://gateway.example/v1/responses");
+  assert.deepEqual(upstreamRequests[0].body.tools.map((tool) => tool.name), ["research__lookup"]);
+  assert.equal(upstreamRequests[0].body.input.some((item) => item.type === "additional_tools"), false);
+  assert.deepEqual(completed.response.output[0], {
+    id: "fc_1", type: "function_call", status: "completed", call_id: "call_1", name: "lookup", namespace: "research", arguments: "{\"q\":\"x\"}",
+  });
+});
+
+test("Responses protocol maps custom tools through a standard function schema", async () => {
+  const input = { tools: [{ type: "namespace", name: "functions", tools: [{ type: "custom", name: "exec",
+    description: "Run code", format: { type: "grammar", syntax: "lark", definition: "start: /[\\s\\S]+/" } }] }], input: [] };
+  const bridged = chat.prepareFunctionResponses(input);
+  assert.equal(bridged.request.tools[0].type, "function");
+  assert.equal(bridged.request.tools[0].name, "exec");
+  assert.deepEqual(bridged.request.tools[0].parameters.required, ["input"]);
+  const restored = chat.functionResponsesEvents(bridged)({ type: "response.completed", response: { output: [
+    { id: "fc_2", type: "function_call", call_id: "call_2", name: "exec", arguments: "{\"input\":\"text(2+2)\"}" },
+  ] } })[0];
+  assert.match(restored.response.output[0].id, /^ctc_/);
+  assert.deepEqual(restored.response.output[0], {
+    id: restored.response.output[0].id, status: "completed", type: "custom_tool_call", call_id: "call_2", name: "exec", input: "text(2+2)",
+  });
 });

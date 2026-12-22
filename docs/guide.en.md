@@ -29,6 +29,8 @@ A local model router for macOS and Windows. Add your own API providers to the Co
 - Includes a local [web manager](#web-manager) for models, providers, the Claude subscription, image generation, settings, and one-click updates.
 - Optionally installs a separate relay image-generation skill using your provider's supported image models.
 
+When adding API key models, choose **Auto**, **Responses** or **Chat Completions** for the batch. Change individual routes in **Edit model**. Auto keeps the existing detection and fallback rules. Selecting Responses converts Codex namespaces and freeform tools into standard functions, restores calls on return and uses `/responses` for summaries too. An error is reported if the upstream rejects the request. Selecting Chat pins `/chat/completions`. Both support client-side tool search. Anthropic Messages and local CLI routes keep their existing interfaces.
+
 Chat Completions support can be useful for compatible DeepSeek, Qwen, GLM, Kimi, Gemini, Ollama, or vLLM endpoints. Availability and tool support depend on the endpoint and the model; installation probes capabilities rather than assuming support.
 
 ## Requirements and limits

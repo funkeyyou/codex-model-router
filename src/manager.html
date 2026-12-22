@@ -577,9 +577,9 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "全部 5 檔": "All 5 levels",
 "Claude 訂閱": "Claude subscription",
 "{name}（{host}）": "{name} ({host})",
-"直接轉發 OpenAI Responses API": "Forwards the OpenAI Responses API directly",
+"使用 OpenAI Responses API": "Uses the OpenAI Responses API",
 "Chat 轉譯": "Chat bridge",
-"上游只有 Chat Completions，由路由器在本機轉譯": "The upstream only supports Chat Completions; the router translates locally",
+"由路由器在本機轉譯為 Chat Completions": "The router translates requests to Chat Completions locally",
 "Claude 轉譯": "Claude bridge",
 "以 Anthropic Messages API 轉譯": "Translated through the Anthropic Messages API",
 "透過 Claude Code 登入的訂閱帳號": "Uses the subscription signed in to Claude Code",
@@ -762,6 +762,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "全選": "Select all",
 "名稱": "Name",
 "介面": "Interface",
+"固定使用所選介面。Responses 會轉換工具格式，遇到錯誤時不會改用 Chat。": "Use the selected API only. Responses adapts tool definitions and never falls back to Chat on errors.",
+"介面選擇套用到本次所有模型。Anthropic 模型請使用自動。": "The selection applies to all models in this batch. Use Auto for Anthropic models.",
 "推理強度": "Reasoning effort",
 "輸出": "Output",
 "{value} tokens（沿用官方模板，未實測）": "{value} tokens (from the official template, not measured)",
@@ -1223,7 +1225,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "由上游決定：這個介面不送出輸出上限，因此不需要設定。": "Decided upstream: this interface doesn't send an output limit, so there's nothing to set.",
 "顯示名稱": "Display name",
 "只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。": "Only changes the name shown in the picker; the upstream model ID and picker ID stay the same.",
-"修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
+"修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to the API, reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
 "顯示名稱不能是空白。": "The display name can't be empty.",
 "修改模型：{name}": "Edit model: {name}",
 "查詢模型": "Fetch models",
@@ -1958,8 +1960,8 @@ function providerOption(provider) {
 
 function transports() {
   return {
-    responses: ["Responses", "cyan", t("直接轉發 OpenAI Responses API")],
-    chat: [t("Chat 轉譯"), "amber", t("上游只有 Chat Completions，由路由器在本機轉譯")],
+    responses: ["Responses", "cyan", t("使用 OpenAI Responses API")],
+    chat: [t("Chat 轉譯"), "amber", t("由路由器在本機轉譯為 Chat Completions")],
     anthropic: [t("Claude 轉譯"), "orange", t("以 Anthropic Messages API 轉譯")],
     "antigravity-cli": ["Antigravity CLI", "violet", t("使用本機已登入的 agy 帳號。依模型清單合併推理檔位，支援文字、圖片和 Codex 工具呼叫。")],
     "claude-cli": ["Claude CLI", "orange", t("透過 Claude Code 登入的訂閱帳號")],
@@ -5091,6 +5093,7 @@ function openAddModels(initialProviderId) {
       return;
     }
     const models = picker.selection();
+    const protocol = protocolField("auto", true);
     const quickAdd = h("input", { type: "checkbox", checked: false });
     const submitButton = h("button", { type: "button", class: "button primary", text: t("開始探測並添加") });
     quickAdd.onchange = () => { submitButton.textContent = quickAdd.checked ? t("快速新增") : t("開始探測並添加"); };
@@ -5100,13 +5103,14 @@ function openAddModels(initialProviderId) {
       modal.close();
       runJob("add-models", {
         providerId, models, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens,
-        skipProbe: quickAdd.checked,
+        skipProbe: quickAdd.checked, protocol: protocol.select.value,
       }, { title: t("添加模型：{provider}", { provider: providerLabel(providerId) }) });
     };
     modal.setBody(
       paragraph(t("將向「{provider}」探測以下 {count} 個模型：", { provider: providerLabel(providerId), count: models.length })),
       h("ul", { class: "plain-list" }, models.map((model) => h("li", { class: "mono", text: model }))),
       limits.nodes,
+      protocol.node,
       h("label", { class: "check-line" }, quickAdd, h("span", { text: t("快速新增（略過實測，依 models.dev 與預設能力直接加入）") })),
       globalContextBanner(),
       probeWarning(models.length, true));
@@ -5216,9 +5220,19 @@ function modeEffortFields(model, boxes) {
   } };
 }
 
+function protocolField(current = "auto", batch = false) {
+  const select = h("select", {}, [["auto", t("自動")], ["responses", "Responses"], ["chat", "Chat Completions"]]
+    .map(([value, text]) => h("option", { value, selected: current === value, text })));
+  const node = h("label", { class: "field" }, h("span", { text: t("介面") }), select,
+    h("span", { class: "hint", text: t("固定使用所選介面。Responses 會轉換工具格式，遇到錯誤時不會改用 Chat。") }),
+    batch ? h("span", { class: "hint", text: t("介面選擇套用到本次所有模型。Anthropic 模型請使用自動。") }) : null);
+  return { node, select };
+}
+
 function openEditModel(model) {
   const maxContext = model.transport === "claude-cli" ? 1000000 : TOKEN_LIMITS.maxContext;
   const name = h("input", { type: "text", value: model.displayName, maxlength: "80" });
+  const protocol = ["chat", "responses"].includes(model.transport) ? protocolField(model.protocol) : null;
   const limits = limitFields({
     context: model.contextWindow,
     output: model.outputTokens,
@@ -5263,13 +5277,14 @@ function openEditModel(model) {
   const modes = modeEffortFields(model, effortBoxes);
   const body = [
     h("label", { class: "field" }, h("span", { text: t("顯示名稱") }), name, h("span", { class: "hint", text: t("只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。") })),
+    protocol?.node,
     limits.nodes,
     effortField,
     modes.node,
     fastField,
     globalContextBanner(),
     info,
-    paragraph(t("修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
+    paragraph(t("修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
   ];
   const modal = openModal({ title: t("修改模型"), body });
   modal.setFoot(h("span", { class: "grow" }),
@@ -5282,6 +5297,7 @@ function openEditModel(model) {
       // 只送出有變動的值：沒動過的上下文維持原本的來源，沒動過的輸出也不會重啟路由器。
       const params = {};
       if (displayName !== model.displayName) params.displayName = displayName;
+      if (protocol && protocol.select.value !== (model.protocol || "auto")) params.protocol = protocol.select.value;
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
@@ -5491,6 +5507,7 @@ function openAddProvider({ firstInstall = false } = {}) {
     }
     const models = picker.selection();
     const providerId = needsName() ? providerName.value.trim().toLowerCase() : null;
+    const protocol = protocolField("auto", true);
     const quickAdd = h("input", { type: "checkbox", checked: false });
     const submitButton = h("button", { type: "button", class: "button primary", text: firstInstall ? t("開始探測並安裝") : t("開始探測並新增") });
     quickAdd.onchange = () => {
@@ -5504,7 +5521,7 @@ function openAddProvider({ firstInstall = false } = {}) {
       modal.close();
       const params = {
         draftId: draft.draftId, models, providerId, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens,
-        backupKeys: chosenBackups(), skipProbe: quickAdd.checked,
+        backupKeys: chosenBackups(), skipProbe: quickAdd.checked, protocol: protocol.select.value,
       };
       if (firstInstall) runJob("install", params, { title: t("首次設定") });
       else runJob("add-provider", params, { title: t("新增供應商") });
@@ -5519,6 +5536,7 @@ function openAddProvider({ firstInstall = false } = {}) {
       h("ul", { class: "plain-list" }, models.map((model) => h("li", { class: "mono", text: model }))),
       chosenBackups().length ? paragraph(t("新增後會檢查並加入 {count} 把備用 API Key。", { count: chosenBackups().length }), "note") : null,
       limits.nodes,
+      protocol.node,
       h("label", { class: "check-line" }, quickAdd, h("span", { text: t("快速新增（略過實測，依 models.dev 與預設能力直接加入）") })),
       globalContextBanner(),
       probeWarning(models.length, true));

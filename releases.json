@@ -1,6 +1,14 @@
 {
-  "latest": "1.51.3",
+  "latest": "1.52.0",
   "releases": [
+    {
+      "version": "1.52.0",
+      "date": "2026-12-22",
+      "changes": [
+        "新增或修改 API Key 模型時，可選擇「自動」、Responses 或 Chat Completions。指定介面後會保留選擇，固定使用 Responses 時，遇到錯誤會直接回報，不會自動切換到 Chat。",
+        "固定使用 Responses 時，路由器會將 Codex 的命名空間、自由格式工具和本機工具搜尋轉成標準函式呼叫，並還原串流回應。支援工具按需載入、多輪工具接續、上下文壓縮和快取用量統計。既有自動路由和本機 Antigravity CLI 維持原有行為。"
+      ]
+    },
     {
       "version": "1.51.3",
       "date": "2026-12-22",

@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.51.3";
+const INSTALLER_VERSION = "1.52.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3331,8 +3331,31 @@ export function describeRouteLimits(route) {
   return `上下文 ${context ? context.toLocaleString("en-US") : "沿用模板"}，輸出 ${output ? output.toLocaleString("en-US") : "由上游決定"}`;
 }
 
+// Keep the original automatic route so switching back does not require inference.
+function withProtocol(route, protocol) {
+  if (protocol === undefined || protocol === route.protocol) return route;
+  if (route.transport || route.translate === "anthropic") fail("這個模型的介面不能在這裡切換。");
+  if (!["auto", "chat", "responses"].includes(protocol)) fail("請選擇自動、Chat Completions 或 Responses。");
+  const next = { ...route };
+  if (protocol === "auto") {
+    if (!route.protocol) return route;
+    protocol = route.autoProtocol || defaultOpenAIProtocol("https://" + route.providerHost, route.upstreamModel);
+    delete next.protocol;
+    delete next.autoProtocol;
+  } else {
+    next.autoProtocol = route.autoProtocol || (route.translate === "chat" ? "chat" : "responses");
+    next.protocol = protocol;
+  }
+  if (protocol === "chat") {
+    next.translate = "chat";
+    next.chatTools ??= true;
+    next.chatStreamOptions ??= true;
+  } else delete next.translate;
+  return next;
+}
+
 // 名稱與上下文只影響目錄。路由器在轉送時還會讀取輸出上限、Fast 和推理設定。
-export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
+export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
   if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
     fail("安裝設定或模型目錄不完整，無法修改模型。");
   }
@@ -3340,6 +3363,8 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const entry = catalog.models.find((model) => model.slug === slug);
   if (!route || !entry || !String(slug).startsWith("custom/")) fail(`所選模型不是已配置的自訂模型：${slug}`);
   if (route.transport === "combo") fail("組合模型請在「組合模型」的修改視窗調整。");
+  const selectedRoute = withProtocol(route, protocol);
+  const protocolChanged = selectedRoute !== route;
 
   if (fast !== undefined && fast !== null) {
     if (typeof fast !== "boolean") fail("Fast 設定必須是開或關。");
@@ -3363,7 +3388,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
     }
   }
 
-  const nextRoute = { ...route, ...effortsPatch };
+  const nextRoute = { ...selectedRoute, ...effortsPatch };
   if (modeEfforts !== undefined) {
     if (!modeEffortsFor(nextRoute) || !modeEfforts || typeof modeEfforts !== "object" || Array.isArray(modeEfforts) ||
         !Object.keys(modeEfforts).length || Object.entries(modeEfforts).some(([mode, effort]) => {
@@ -3423,7 +3448,7 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   const fastPatch = typeof fast === "boolean" ? { fast, fastManual: true } : null;
   const fastChanged = Boolean(fastPatch) && (route.fast !== fast || route.fastManual !== true);
   const editRoute = (item) => item.pickerSlug !== slug ? item : {
-    ...item, displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
+    ...withProtocol(item, protocol), displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
     ...(fastChanged ? fastPatch : {}), ...effortsPatch,
     ...(modes && (modesChanged || effortsPatch) ? { modeEfforts: modes } : {}),
   };
@@ -3433,17 +3458,24 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   // Persistent 的轉換只在路由器發生，只有目錄實際變更才提示使用者重啟桌面版。
   const catalogEffortsChanged = Object.entries(effortFields).some(([key, value]) => !isDeepStrictEqual(entry[key], value));
   const effortsChanged = Boolean(effortsPatch) || modesChanged;
+  const catalogEntry = { ...entry };
+  if (protocolChanged) {
+    const template = catalogTemplateFor(catalog.models.filter(m => !m.slug.startsWith("custom/")), nextRoute);
+    if (!nextRoute.protocol && !nextRoute.translate && template?.tool_mode) catalogEntry.tool_mode = template.tool_mode;
+    else delete catalogEntry.tool_mode;
+    catalogEntry.supports_search_tool = customToolSearch(nextRoute, catalogEntry, template);
+  }
   return {
-    changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged,
+    changed: nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged || protocolChanged,
     // 路由器依 route.efforts 夾住請求的檔位，改了要重啟才會套用。
-    restartRouter: outputChanged || fastChanged || effortsChanged,
-    restartDesktop: nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
+    restartRouter: outputChanged || fastChanged || effortsChanged || protocolChanged,
+    restartDesktop: protocolChanged || nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
     settings: { ...settings, routes },
     manifest: { ...manifest, routes: Array.isArray(manifest.routes) ? manifest.routes.map(editRoute) : routes },
     catalog: {
       ...catalog,
       models: catalog.models.map((model) => model.slug !== slug ? model : {
-        ...model,
+        ...catalogEntry,
         display_name: name,
         ...(context != null ? {
           context_window: context,
@@ -3575,9 +3607,8 @@ export function customCatalogEntry(officialModels, route, index) {
     entry.input_modalities = route.inputModalities;
   }
   delete entry.web_search_tool_type;
-  // 只有 Chat Completions 的模型改用一般函式工具，不用 Code Mode：Code Mode 要模型把整段
-  // JavaScript 塞進單一工具參數，這些模型熟悉的是一般的函式呼叫。
-  if (route.translate === "chat") delete entry.tool_mode;
+  // Chat 和手動指定的 Responses 都使用一般函式工具，保留本機工具搜尋。
+  if (route.translate === "chat" || route.protocol === "responses") delete entry.tool_mode;
   if (route.transport === "combo") {
     if (route.combo?.executorTranslate === "chat") delete entry.tool_mode;
     if (Array.isArray(route.combo?.inputModalities)) entry.input_modalities = route.combo.inputModalities;
@@ -3629,6 +3660,7 @@ export function catalogTemplateFor(officialModels, route) {
 export function customToolSearch(route, entry, template) {
   if (route?.transport === "combo") return false;
   if (route?.deferTools === false) return false;
+  if (route?.protocol === "responses") return true;
   if (route?.translate === "chat" && route?.chatTools !== false) return true;
   if (template?.supports_search_tool !== true) return false;
   if (entry?.tool_mode === "code_mode_only") return route?.translate !== "chat";
@@ -4632,6 +4664,9 @@ function rollbackEdits(previousConfig) {
 //   restored  被補回來的推理強度
 export function resolveRouteWithPrevious(outcome, previous) {
   const result = resolveRouteWithPreviousEfforts(outcome, previous);
+  if (result.route && previous?.protocol && result.route !== previous && !result.route.protocol) {
+    result.route = withProtocol(result.route, previous.protocol);
+  }
   return result.route ? { ...result, route: keepManualEfforts(keepPreviousFast(result.route, previous), previous) } : result;
 }
 
@@ -4698,11 +4733,19 @@ function isKnownChatOnlyHost(apiRoot) {
   }
 }
 
+function defaultOpenAIProtocol(apiRoot, model) {
+  return isKnownChatOnlyHost(apiRoot) ||
+    (modelOwners.get(model) !== "openai" && !/^(?:gpt-|o[134]-|codex-)/i.test(model.split("/").at(-1)))
+    ? "chat" : "responses";
+}
+
 // 快速新增（略過實測）：零推理請求，直接依 /models 供應商資訊、models.dev 能力表與預設規則組出路由。
 export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_PROVIDER_ID, cap = null, { protocol = "auto" } = {}) {
+  if (!["auto", "chat", "responses", "anthropic"].includes(protocol)) fail("無效的介面設定。");
   const fixedReasoning = fixedReasoningEffort(model) !== null;
   const owner = modelOwners.get(model) || "unknown";
-  const isAnthropic = protocol === "anthropic" || (protocol === "auto" && (owner === "anthropic" || (owner === "unknown" && looksAnthropic(model))));
+  const isAnthropic = protocol === "anthropic" || owner === "anthropic" || (owner === "unknown" && looksAnthropic(model));
+  if (isAnthropic && ["chat", "responses"].includes(protocol)) fail("請分開添加 Anthropic 模型。");
   const host = new URL(discovery.apiRoot).host;
   const base = {
     pickerSlug: pickerSlug(model, providerId),
@@ -4725,11 +4768,9 @@ export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_P
       reasoningSummary: true,
     });
   }
-  const useChat = protocol === "chat" || (protocol === "auto" && (
-    isKnownChatOnlyHost(discovery.apiRoot) ||
-    (owner !== "openai" && !/^(?:gpt-|o[134]-|codex-)/i.test(model.split("/").at(-1)))
-  ));
-  if (useChat) {
+  const autoProtocol = defaultOpenAIProtocol(discovery.apiRoot, model);
+  if (protocol !== "auto") Object.assign(base, { protocol, autoProtocol });
+  if ((base.protocol || autoProtocol) === "chat") {
     const efforts = fixedReasoning || cap?.reasoning === false
       ? []
       : ["low", "medium", "high", ...knownChatExtraEfforts(model)];
@@ -4752,7 +4793,7 @@ export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_P
   };
 }
 
-export async function buildRouteForModel(discovery, apiKey, model, log = consoleProbeLog, providerId = DEFAULT_PROVIDER_ID, { modelsDevCap = null } = {}) {
+export async function buildRouteForModel(discovery, apiKey, model, log = consoleProbeLog, providerId = DEFAULT_PROVIDER_ID, { modelsDevCap = null, protocol = "auto" } = {}) {
   log.line(`\n正在測試 ${model}`);
   const fixedReasoning = fixedReasoningEffort(model) !== null;
   const owner = modelOwners.get(model) || "unknown";
@@ -4761,6 +4802,8 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   // 路由——Codex 的 Code Mode 用 namespace 包裝工具，那條路必然失敗。
   const guessedAnthropic = !ownerIsAnthropic && owner === "unknown" && looksAnthropic(model);
 
+  if (!["auto", "chat", "responses"].includes(protocol)) fail("無效的介面設定。");
+  if (protocol !== "auto" && (ownerIsAnthropic || guessedAnthropic)) fail("請分開添加 Anthropic 模型。");
   if (ownerIsAnthropic || guessedAnthropic) {
     if (guessedAnthropic) {
       log.line("  供應商        /models 未標註，按模型名推斷為 Anthropic");
@@ -4853,7 +4896,6 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     }
   }
 
-  const probe = await probeModel(discovery.apiRoot, apiKey, model, log);
   const chatRouteFor = (chat) => ({
     pickerSlug: pickerSlug(model, providerId),
     upstreamModel: model,
@@ -4869,7 +4911,13 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     chatStreamOptions: chat.streamOptions,
     ...fastFieldsFromProbe(chat.fastProbe),
   });
-  if (!probe.supported && !probe.transient) {
+  if (protocol === "chat") {
+    const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
+    return { route: chat.supported ? { ...chatRouteFor(chat), protocol, autoProtocol: defaultOpenAIProtocol(discovery.apiRoot, model) } : null,
+      transient: chat.transient, transientEfforts: [] };
+  }
+  const probe = await probeModel(discovery.apiRoot, apiKey, model, log);
+  if (!probe.supported && !probe.transient && protocol === "auto") {
     // 只有 /chat/completions 的模型（DeepSeek、通義千問、GLM、Kimi、Ollama、vLLM 等）
     // 改走本機轉譯。
     log.line("  改探 Chat Completions（本機轉譯成 Codex 的 Responses 格式）");
@@ -4893,6 +4941,19 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     };
   }
   const probeEffort = probe.stripReasoning ? null : (probe.efforts.includes("low") ? "low" : probe.efforts[0] ?? null);
+  if (protocol === "responses") {
+    const test = await testResponse(discovery.apiRoot, apiKey, model, probeEffort, {
+      input: "Call report_status exactly once.", tools: [{ type: "function", ...CHAT_PROBE_TOOL.function }],
+      tool_choice: "required", max_output_tokens: 1024,
+    }).catch(() => ({ ok: false, status: 0 }));
+    if (!test.ok || !test.toolCalled) {
+      log.line("Responses 工具呼叫未通過，沒有切換至 Chat。");
+      return { route: null, transient: isTransientProbeStatus(test.status), transientEfforts: [] };
+    }
+    const route = buildQuickRouteForModel(discovery, model, providerId, modelsDevCap, { protocol });
+    return { route: { ...route, efforts: probe.efforts, stripReasoning: probe.stripReasoning },
+      transient: false, transientEfforts: probe.transientEfforts || [] };
+  }
   const shapeLog = bufferedProbeLog();
   const fastLog = bufferedProbeLog();
   const [shapes, fastProbe] = await Promise.all([
@@ -4924,11 +4985,11 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   return { route, transient: false, transientEfforts: probe.transientEfforts || [] };
 }
 
-async function probeProviderModel({ discovery, keysFor }, model, log, providerId, { modelsDevCap = null } = {}) {
+async function probeProviderModel({ discovery, keysFor }, model, log, providerId, { modelsDevCap = null, protocol = "auto" } = {}) {
   let outcome;
   for (const { key, item } of keysFor(model)) {
     if (item) log.line(`  使用備用 Key ${maskKeyTail(item.tail)} 探測。`);
-    outcome = await buildRouteForModel(discovery, key, model, log, providerId, { modelsDevCap });
+    outcome = await buildRouteForModel(discovery, key, model, log, providerId, { modelsDevCap, protocol });
     if (!outcome.route) continue;
     if (!item) return outcome;
     log.line(`  探測通過，${model} 將優先使用這把備用 Key。`);
@@ -5020,16 +5081,17 @@ async function install(preset = null) {
   const keptModels = [];
   const keptEfforts = [];
   const modelsDevIndex = await fetchModelsDevCatalog();
+  const protocolFor = model => previousRoutes.get(model)?.protocol || preset?.protocol || "auto";
   const outcomes = preset?.skipProbe
     ? selectedModels.map((model) => {
       const cap = lookupModelCapabilities(model, modelsDevIndex);
-      const route = buildQuickRouteForModel(discovery, model, primaryId, cap);
+      const route = buildQuickRouteForModel(discovery, model, primaryId, cap, { protocol: protocolFor(model) });
       console.log(`  快速新增 ${model}（${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}）`);
       return { route, transient: false, transientEfforts: [] };
     })
     : await probeModelsInParallel(selectedModels,
       (model, log) => buildRouteForModel(discovery, apiKey, model, log, primaryId, {
-        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+        protocol: protocolFor(model), modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
       }));
   for (const [index, model] of selectedModels.entries()) {
     const outcome = outcomes[index];
@@ -8464,6 +8526,7 @@ async function managerState() {
       upstreamModel: route.upstreamModel,
       providerId: routeProviderId(route),
       transport: routeTransport(route),
+      protocol: route.protocol || "auto",
       efforts: Array.isArray(route.efforts) ? route.efforts : [],
       defaultEffort: entry?.default_reasoning_level || null,
       contextWindow: context,
@@ -8988,7 +9051,7 @@ function managerModelSelection(models, configured = new Set()) {
   return selected;
 }
 
-async function managerAddModels({ providerId, models, contextWindow, maxOutputTokens, skipProbe = false } = {}) {
+async function managerAddModels({ providerId, models, contextWindow, maxOutputTokens, skipProbe = false, protocol = "auto" } = {}) {
   assertManagerWritable();
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -9006,7 +9069,7 @@ async function managerAddModels({ providerId, models, contextWindow, maxOutputTo
     console.log(`快速新增 ${selected.length} 個模型（略過實測，依 models.dev 與預設能力補全）…`);
     newRoutes = selected.map((model) => {
       const cap = lookupModelCapabilities(model, modelsDevIndex);
-      const route = buildQuickRouteForModel(discovered.discovery, model, provider.id, cap);
+      const route = buildQuickRouteForModel(discovered.discovery, model, provider.id, cap, { protocol });
       console.log(`  - ${model}：${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}`);
       return applyNewModelDefaults(route, defaults, cap);
     });
@@ -9014,7 +9077,7 @@ async function managerAddModels({ providerId, models, contextWindow, maxOutputTo
     console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
     const outcomes = await probeModelsInParallel(selected,
       (model, log) => probeProviderModel(discovered, model, log, provider.id, {
-        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+        protocol, modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
       }));
     newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
       .map((route) => applyNewModelDefaults(route, defaults, lookupModelCapabilities(route.upstreamModel, modelsDevIndex)));
@@ -9096,17 +9159,16 @@ async function managerSaveCombo(params = {}) {
   return { slug: route.pickerSlug, created: plan.created, backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
-async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts } = {}) {
+async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol } = {}) {
   assertManagerWritable();
   const { manifest, settings, catalog } = requireInstallation();
-  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts });
+  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol });
   if (!plan.changed) {
     console.log("沒有任何變更。");
     return { changed: false };
   }
   if (plan.restartRouter) {
-    // 輸出上限與 Fast 由路由器在轉送時套用，路由器沒有熱重載，必須重啟才會生效。
-    console.log("正在寫入模型設定並重新啟動路由器（輸出上限、Fast 與推理強度要重啟後才會套用）…");
+    console.log("正在寫入模型設定並重新啟動路由器…");
     const backupDir = await commitRouterChange("edit-model", plan);
     console.log(`已儲存。備份：${backupDir}`);
     return { changed: true, backupDir, restartDesktop: plan.restartDesktop };
@@ -9296,7 +9358,7 @@ async function managerEditProvider({ providerId, ...fields } = {}) {
   }
 }
 
-async function managerAddProvider({ draftId, models, providerId, contextWindow, maxOutputTokens, backupKeys, skipProbe = false } = {}) {
+async function managerAddProvider({ draftId, models, providerId, contextWindow, maxOutputTokens, backupKeys, skipProbe = false, protocol = "auto" } = {}) {
   assertManagerWritable();
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -9321,7 +9383,7 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
     console.log(`快速新增 ${selected.length} 個模型（略過實測，依 models.dev 與預設能力補全）…`);
     newRoutes = selected.map((model) => {
       const cap = lookupModelCapabilities(model, modelsDevIndex);
-      const route = buildQuickRouteForModel(draft.discovery, model, id, cap);
+      const route = buildQuickRouteForModel(draft.discovery, model, id, cap, { protocol });
       console.log(`  - ${model}：${route.translate || "responses"}${cap?.contextWindow ? `，上下文 ${cap.contextWindow.toLocaleString()}` : ""}`);
       return applyNewModelDefaults(route, defaults, cap);
     });
@@ -9329,7 +9391,7 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
     console.log(`將探測 ${selected.length} 個模型，同時最多 ${probeConcurrency()} 個。`);
     const outcomes = await probeModelsInParallel(selected,
       (model, log) => buildRouteForModel(draft.discovery, draft.apiKey, model, log, id, {
-        modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
+        protocol, modelsDevCap: lookupModelCapabilities(model, modelsDevIndex),
       }));
     newRoutes = outcomes.map((outcome) => outcome.route).filter(Boolean)
       .map((route) => applyNewModelDefaults(route, defaults, lookupModelCapabilities(route.upstreamModel, modelsDevIndex)));
@@ -9377,7 +9439,7 @@ async function managerAddProvider({ draftId, models, providerId, contextWindow, 
 }
 
 // 網頁首次設定：沿用「新增供應商」查到的模型清單，跑與終端安裝相同的流程。
-async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTokens, backupKeys, skipProbe = false } = {}) {
+async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTokens, backupKeys, skipProbe = false, protocol = "auto" } = {}) {
   if (readManifest()) fail("路由器已經安裝，請重新整理管理頁。");
   await withCodexLock(() => verifyLogin());
   const defaults = normalizeNewModelDefaults({ contextWindow, maxOutputTokens });
@@ -9394,7 +9456,7 @@ async function managerFirstInstall({ draftId, models, contextWindow, maxOutputTo
   }
   try {
     const result = await install({ baseUrl: draft.baseUrl, apiKey: draft.apiKey, discovery: draft.discovery,
-      models: selected, defaults, backupKeys: backups, skipProbe });
+      models: selected, defaults, backupKeys: backups, skipProbe, protocol });
     managerDrafts.delete(draftKey);
     managerConfigHints(true);
     return result;
@@ -12097,7 +12159,7 @@ import {
   COMPACTION_REPLAY_PREFIX,
   agentPayloadText,
 } from "./claude-bridge.mjs";
-import { toChatRequest, bridgeChatStream, isChatReasoning } from "./chat-bridge.mjs";
+import { toChatRequest, bridgeChatStream, isChatReasoning, prepareFunctionResponses, functionResponsesEvents } from "./chat-bridge.mjs";
 import { createDesktopHandler, desktopHeaders, DESKTOP_PREFIX, DESKTOP_CONFIG_FILE, hasDesktopToken } from "./claude-desktop.mjs";
 
 const routerDirectory = dirname(fileURLToPath(import.meta.url));
@@ -12549,6 +12611,7 @@ export function syncCustomInstructions(catalog, routes) {
 export function customToolSearch(route, entry, template) {
   if (route?.transport === "combo") return false;
   if (route?.deferTools === false) return false;
+  if (route?.protocol === "responses") return true;
   if (route?.translate === "chat" && route?.chatTools !== false) return true;
   if (template?.supports_search_tool !== true) return false;
   if (entry?.tool_mode === "code_mode_only") return route?.translate !== "chat";
@@ -14847,7 +14910,7 @@ export function usesCodexToolShapes(body) {
 }
 
 export function needsDeepseekChat(body, route) {
-  if (route?.translate) return false;
+  if (route?.translate || route?.protocol === "responses") return false;
   // Gemini 的 Responses 相容閘道（例如 sharkora）不拒絕 additional_tools／namespace／custom，
   // 卻直接丟掉，模型只看到空的工具清單；compaction_trigger 也會被忽略，回傳普通訊息。
   // 壓縮即使沒有工具也要走 Chat，由 bridge 封裝 Codex 要求的 compaction 項目。
@@ -16728,7 +16791,7 @@ export function restoreXaiResponsesEvent(event, restoreMap) {
 //   - MiniMax 長歷史先發空 arguments 的 function_call_arguments.done / output_item.done，再發完整 delta；
 //   - Xiaomi MiMo 在 output_item.done / response.completed 把 name 與 call_id 吐成空字串（僅 added 正常）。
 // 順序正常的流零改動透傳原始位元組。
-export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize = false, onCompleted } = {}) {
+export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize = false, onCompleted, functions } = {}) {
   const argumentsById = new Map();
   const identityById = new Map();
   const held = [];
@@ -16750,7 +16813,11 @@ export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize
     return { raw, eventName, event, patched: false };
   };
 
+  const adapt = functions && functionResponsesEvents(functions);
   const serializeBlock = (block) => {
+    if (adapt && block.event) {
+      return adapt(block.event).map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+    }
     if (!block.patched || !block.event) return `${block.raw}\n\n`;
     return `${block.eventName ? `event: ${block.eventName}\n` : ""}data: ${JSON.stringify(block.event)}\n\n`;
   };
@@ -16847,11 +16914,11 @@ export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize
   };
 }
 
-async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xaiNormalize = false, onCompleted } = {}) {
+async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xaiNormalize = false, onCompleted, functions } = {}) {
   if (!upstream?.ok || !upstream.body) return upstream;
   const contentType = upstream.headers.get("content-type") || "";
   if (contentType.includes("text/event-stream")) {
-    const repair = createResponsesStreamRepair({ xaiRestoreMap, xaiNormalize, onCompleted });
+    const repair = createResponsesStreamRepair({ xaiRestoreMap, xaiNormalize, onCompleted, functions });
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     const reader = upstream.body.getReader();
@@ -16891,9 +16958,43 @@ async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xai
     const headers = new Headers(upstream.headers);
     headers.delete("content-encoding");
     headers.delete("content-length");
+    if (functions?.compactEndpoint) {
+      // Some gateways always stream. The compact endpoint expects one JSON object.
+      let terminal;
+      const observer = observeResponsesSse(event => { if (isTerminalEvent(event)) terminal = event; });
+      for await (const chunk of stream) observer.write(chunk);
+      observer.finish();
+      if (terminal?.type !== "response.completed") {
+        return Response.json({ error: terminal?.response?.error || { message: "Incomplete compaction" } }, { status: 502 });
+      }
+      return Response.json(terminal.response);
+    }
     return new Response(stream, { status: upstream.status, statusText: upstream.statusText, headers });
   }
   const restoreXai = xaiNormalize || xaiRestoreMap?.size;
+  if (functions && contentType.includes("application/json")) {
+    const result = await upstream.json();
+    const type = result.status === "incomplete" ? "response.incomplete" : result.error || result.status === "failed"
+      ? "response.failed" : "response.completed";
+    const adapt = functionResponsesEvents(functions);
+    const events = [];
+    if (functions.request.stream && type === "response.completed") {
+      events.push(...adapt({ type: "response.created", response: { ...result, status: "in_progress", output: [], usage: null } }));
+      for (const [output_index, item] of (result.output || []).entries()) {
+        events.push(...adapt({ type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } }));
+        events.push(...adapt({ type: "response.output_item.done", output_index, item }));
+      }
+    }
+    events.push(...adapt({ type, response: result }));
+    const last = events.at(-1);
+    if (last.type === "response.completed") onCompleted?.();
+    if (functions.request.stream) {
+      return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } });
+    }
+    if (last.type === "response.failed") return Response.json({ error: last.response.error }, { status: 502 });
+    return Response.json(last.response);
+  }
   if ((restoreXai || onCompleted) && contentType.includes("application/json")) {
     const text = await upstream.text();
     try {
@@ -17298,7 +17399,11 @@ export async function fetchModelUpstream(
   const comboRole = comboInternalRole(requestHeaders);
   meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body);
   body = applyBackgroundModel(body);
-  const route = chooseRoute(requestHeaders, body);
+  const selected = chooseRoute(requestHeaders, body);
+  const pinned = selected?.protocol === "responses" && !isLocalCli(selected) && selected.translate !== "anthropic";
+  const forceChat = selected?.protocol === "chat" && !isLocalCli(selected) && selected.translate !== "anthropic";
+  const route = pinned && selected.translate ? { ...selected, translate: undefined }
+    : forceChat && !selected.translate ? { ...selected, translate: "chat" } : selected;
   const isCustom = route != null;
   if (isQuotaModeRequest(requestHeaders)) {
     stats.quotaModeRequests += 1;
@@ -17372,7 +17477,7 @@ export async function fetchModelUpstream(
   // 只有 Anthropic 轉譯路由能解讀自己產生的 reasoning，其餘路由一律剝除；
   // 自鑄的 item id 同理，留著會讓上游拒收整輪請求。
   const deepseekChat = needsDeepseekChat(effectiveBody, route);
-  if (route?.translate || deepseekChat || route?.fixedReasoning) effectiveBody = resolveReasoningUpdates(effectiveBody);
+  if (pinned || route?.translate || deepseekChat || route?.fixedReasoning) effectiveBody = resolveReasoningUpdates(effectiveBody);
   if (route?.translate !== "anthropic") {
     // Chat Completions 路由在同一輪的工具往返裡要送回自己產生的推理。
     effectiveBody = stripBridgeArtifacts(effectiveBody, { keepChatReasoning: route?.translate === "chat" || deepseekChat });
@@ -17568,16 +17673,22 @@ export async function fetchModelUpstream(
       return translated;
     };
     if (route.translate === "chat" || deepseekChat) return sendChat(route);
-    if (chatFallbackRoutes.has(route.pickerSlug)) return sendChat({ ...route, translate: "chat", chatFallback: true });
+    if (!pinned && chatFallbackRoutes.has(route.pickerSlug)) return sendChat({ ...route, translate: "chat", chatFallback: true });
     let nativeReq = budget.request;
     let nativeModified = false;
-    const reordered = normalizeNativeResponsesHistory(nativeReq);
+    const compactEndpoint = pinned && /\/responses\/compact\/?$/.test(incomingUrl.pathname);
+    const functions = pinned ? prepareFunctionResponses(nativeReq, compactEndpoint) : null;
+    if (functions) {
+      nativeReq = functions.request;
+      nativeModified = true;
+    }
+    const reordered = pinned ? nativeReq : normalizeNativeResponsesHistory(nativeReq);
     if (reordered !== nativeReq) {
       nativeReq = reordered;
       nativeModified = true;
       stats.responsesHistoryReordered += 1;
     }
-    const isXai = isXaiResponsesHost(provider?.apiRoot);
+    const isXai = !pinned && isXaiResponsesHost(provider?.apiRoot);
     let xaiRestoreMap = null;
     if (isXai) {
       const sanitized = sanitizeXaiResponsesRequest(nativeReq);
@@ -17592,7 +17703,7 @@ export async function fetchModelUpstream(
       if (upstreamRequestTooLarge(reqBuf.length)) return oversizeResponse(reqBuf.length);
       return fetchCustom(
         provider,
-        targetUrl(true, incomingUrl, provider),
+        compactEndpoint ? new URL(provider.apiRoot + "/responses") : targetUrl(true, incomingUrl, provider),
         requestHeaders,
         reqBuf,
         signal,
@@ -17606,7 +17717,7 @@ export async function fetchModelUpstream(
     stats.lastCustomStatus = upstream.status;
     if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
-      if ((upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {
+      if (!pinned && (upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {
         chatFallbackRoutes.add(route.pickerSlug);
         stats.codexShapeChatFallbacks += 1;
         stats.lastCodexShapeChatFallback = { model: body?.model ?? null, provider: provider?.id ?? null, at: new Date().toISOString() };
@@ -17621,7 +17732,7 @@ export async function fetchModelUpstream(
           stats.opaqueStateRectifications += 1;
           const retried = await sendNativeResponses(Buffer.from(JSON.stringify(rectified.body)));
           stats.lastCustomStatus = retried.status;
-          if (retried.ok) return wrapNativeResponsesUpstream(retried, { xaiRestoreMap, xaiNormalize: isXai });
+          if (retried.ok) return wrapNativeResponsesUpstream(retried, { functions, xaiRestoreMap, xaiNormalize: isXai });
           if (hasEncryptedTask && (retried.status === 400 || retried.status === 422 || retried.status === 502)) {
             const retryText = await retried.text();
             if (detectOpaqueStateRejection(retried.status, retryText, rectified.body, true)) {
@@ -17648,7 +17759,7 @@ export async function fetchModelUpstream(
     }
     recordUpstreamFailure(upstream, { transport: meta.transport, route: "custom", model: body?.model, provider });
     return upstream.ok ? wrapNativeResponsesUpstream(upstream, {
-      xaiRestoreMap, xaiNormalize: isXai, onCompleted: persistent?.onCompleted,
+      functions, xaiRestoreMap, xaiNormalize: isXai, onCompleted: persistent?.onCompleted,
     }) : upstream;
   }
 
@@ -21604,6 +21715,179 @@ function toChatTools(codexTools) {
     }
   }
   return { tools, freeform, toolContext };
+}
+
+// Explicit Responses routes share the function schemas and aliases with Chat.
+// Leave instructions and ordinary input items in place. Updating an existing key
+// in a Map keeps its position, so a later tools update only appends new entries.
+export function prepareFunctionResponses(body, compactEndpoint = false) {
+  const items = Array.isArray(body.input) ? body.input : [];
+  const compact = compactEndpoint || items.some(item => item?.type === "compaction_trigger");
+  const targets = new Map();
+  const definitions = new Map();
+  const declared = new Set();
+  function visit(list, namespace = "", searched = false) {
+    for (const tool of list || []) {
+      if (tool?.type === "namespace") {
+        visit(tool.tools, namespace ? namespace + "__" + tool.name : tool.name === "functions" ? "" : tool.name, searched);
+      } else if (tool?.type === "tool_search" && isClientToolSearch(tool)) {
+        if (targets.has(TOOL_SEARCH_NAME) && !targets.get(TOOL_SEARCH_NAME).search) throw bridgeInputError("Duplicate tool_search name");
+        definitions.set(TOOL_SEARCH_NAME, { type: "function", ...toolSearchFunction(tool).function });
+        targets.set(TOOL_SEARCH_NAME, { search: true });
+      } else if (tool?.type === "function" || tool?.type === "custom") {
+        if (!tool.name) throw bridgeInputError("Missing Responses tool name");
+        const ns = namespace || tool.namespace;
+        const alias = toolAlias(ns, tool.name);
+        if (targets.get(alias)?.search) throw bridgeInputError("Duplicate tool_search name");
+        if (searched && declared.has(alias)) continue;
+        if (!searched) declared.add(alias);
+        const spec = toChatTools([{ ...tool, name: alias }]).tools[0].function;
+        definitions.set(alias, { type: "function", ...spec, ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {}) });
+        targets.set(alias, { name: tool.name, ...(ns && ns !== "functions" ? { namespace: ns } : {}), custom: tool.type === "custom" });
+      } else {
+        // Keep hosted tools intact. Never turn a server tool into a local call.
+        definitions.set(JSON.stringify(tool), tool);
+      }
+    }
+  }
+  visit(body.tools);
+  const input = [];
+  for (const item of items) {
+    if (item?.type === "additional_tools") {
+      visit(item.tools);
+    } else if (item?.type === "tool_search_output" && item.execution !== "server") {
+      if (!item.status || item.status === "completed") visit(item.tools, "", true);
+      input.push({ type: "function_call_output", call_id: item.call_id,
+        output: item.status && item.status !== "completed" ? "Search failed." : toolSearchResultText(item) });
+    } else if (item?.type === "tool_search_call" && item.execution !== "server") {
+      input.push({ type: "function_call", name: TOOL_SEARCH_NAME, call_id: item.call_id,
+        arguments: JSON.stringify(toolSearchArguments(item.arguments)) });
+    } else if (item?.type === "custom_tool_call") {
+      if (typeof item.input !== "string") throw bridgeInputError("Invalid custom tool input");
+      input.push({ type: "function_call", name: toolAlias(item.namespace, item.name), call_id: item.call_id,
+        arguments: JSON.stringify({ input: item.input }) });
+    } else if (item?.type === "custom_tool_call_output") {
+      input.push({ type: "function_call_output", call_id: item.call_id, output: item.output });
+    } else if (item?.type === "function_call") {
+      const { namespace, ...call } = item;
+      input.push({ ...call, name: toolAlias(namespace, item.name) });
+    } else if (item?.type !== "compaction_trigger") input.push(item);
+  }
+  const request = { ...body };
+  if (Array.isArray(body.input)) request.input = input;
+  if (definitions.size) request.tools = [...definitions.values()];
+  const choice = body.tool_choice;
+  if (compact) {
+    if (typeof body.input === "string") input.push({ role: "user", content: body.input });
+    request.input = [...input, { role: "user", content: COMPACTION_PROMPT }];
+    delete request.tools;
+    delete request.tool_choice;
+    delete request.parallel_tool_calls;
+    if (compactEndpoint) request.stream = false;
+  } else if (choice?.type === "tool_search" && targets.get(TOOL_SEARCH_NAME)?.search) {
+    request.tool_choice = { type: "function", name: TOOL_SEARCH_NAME };
+  } else if (choice?.type === "function" || choice?.type === "custom" || choice?.type === "namespace") {
+    const alias = choice.type === "namespace" ? toolAlias(choice.name, choice.tool) : toolAlias(choice.namespace, choice.name);
+    if (!targets.has(alias)) throw bridgeInputError("Unknown Responses tool choice");
+    request.tool_choice = { type: "function", name: alias };
+  }
+  return { request, targets, compact, compactEndpoint };
+}
+
+// Translate only events for wrapped calls. Deltas can split anywhere inside the
+// JSON wrapper, and some servers omit the name after output_item.added.
+export function functionResponsesEvents({ targets, compact, compactEndpoint }) {
+  const calls = new Map();
+  const completedItems = [];
+  let summary = "";
+  let failed = false;
+  let sequence = 0;
+  const fail = (event, message) => {
+    failed = true;
+    return [{ type: "response.failed", response: { ...event.response, status: "failed", output: [],
+      error: { code: "invalid_response", message } } }];
+  };
+  function restore(item, event, initial = false) {
+    if (item?.type !== "function_call") return item;
+    const key = item.id ?? item.call_id ?? event.output_index;
+    const state = calls.get(key) || { target: targets.get(item.name), raw: "" };
+    calls.set(key, state);
+    if (event.output_index != null) calls.set(event.output_index, state);
+    const target = state.target;
+    if (!target) return item;
+    const { name, namespace } = target;
+    const identity = { name, ...(namespace ? { namespace } : {}) };
+    if (!target.custom && !target.search) return { ...item, ...identity };
+    state.id ??= randomId(target.custom ? "ctc_" : "tsc_", 54);
+    const base = { id: state.id, call_id: item.call_id, status: item.status || (initial ? "in_progress" : "completed") };
+    const args = initial ? {} : JSON.parse(item.arguments || state.raw);
+    if (target.search) {
+      if (!initial && typeof args?.query !== "string") throw new Error("Invalid search");
+      return { ...base, type: "tool_search_call", execution: "client", arguments: args };
+    }
+    if (!initial && typeof args?.input !== "string") throw new Error("Invalid custom input");
+    return { ...base, type: "custom_tool_call", ...identity, input: initial ? "" : args.input };
+  }
+  function transform(event) {
+    const { type, response, item, output_index } = event;
+    if (type === "response.failed" || type === "error") return [event];
+    if (compact) {
+      if (type === "response.created" || type === "response.in_progress") return [event];
+      if (type === "response.output_text.delta") summary += event.delta;
+      if (type === "response.output_item.done") completedItems.push(item);
+      if (type !== "response.completed" && type !== "response.incomplete") return [];
+      const output = response.output?.length ? response.output : completedItems;
+      const text = (output.filter(i => i.type === "message").flatMap(i => i.content || [])
+        .filter(c => c.type === "output_text").map(c => c.text).join("") || summary).trim();
+      if (!text || type !== "response.completed" || response.error || output.some(i => i.type.endsWith("_call"))) {
+        return fail(event, "Responses 未回傳完整摘要，保留原始歷史。");
+      }
+      const checkpoint = { type: "compaction", id: randomId("cmp_", 54), encrypted_content: encodeCompaction(text) };
+      return [
+        { type: "response.output_item.added", output_index: 0, item: { ...checkpoint, encrypted_content: "" } },
+        { type: "response.output_item.done", output_index: 0, item: checkpoint },
+        { ...event, response: { ...response, ...(compactEndpoint ? { object: "response.compaction" } : {}), output: [checkpoint] } },
+      ];
+    }
+    if (type === "response.output_item.added" || type === "response.output_item.done") {
+      const restored = restore(item, event, type === "response.output_item.added");
+      const result = { ...event, item: restored };
+      if (type === "response.output_item.done") {
+        completedItems.push(restored);
+        if (restored?.type === "custom_tool_call" && item.type === "function_call") {
+          const ids = { item_id: restored.id, output_index };
+          return [
+            { ...ids, type: "response.custom_tool_call_input.delta", delta: restored.input },
+            { ...ids, type: "response.custom_tool_call_input.done", input: restored.input },
+            result,
+          ];
+        }
+      }
+      return [result];
+    }
+    if (type === "response.function_call_arguments.delta" || type === "response.function_call_arguments.done") {
+      const state = calls.get(event.item_id) || calls.get(output_index);
+      const target = state?.target || targets.get(event.name);
+      if (target?.custom || target?.search) {
+        if (state && event.delta) state.raw += event.delta;
+        if (state && event.arguments) state.raw = event.arguments;
+        return [];
+      }
+      if (target && event.name) return [{ ...event, name: target.name }];
+    }
+    if (type === "response.completed" || type === "response.incomplete") {
+      const output = response.output?.length ? response.output.map((i, index) => restore(i, { output_index: index })) : completedItems;
+      return [{ ...event, response: { ...response, output } }];
+    }
+    return [event];
+  }
+  return event => {
+    if (failed) return [];
+    let events;
+    try { events = transform(event); }
+    catch { events = fail(event, "Responses 工具參數格式錯誤，已停止轉換。"); }
+    return events.map(e => ({ ...e, sequence_number: sequence++ }));
+  };
 }
 
 function clip(text, max = 2000) {
@@ -26219,9 +26503,9 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "全部 5 檔": "All 5 levels",
 "Claude 訂閱": "Claude subscription",
 "{name}（{host}）": "{name} ({host})",
-"直接轉發 OpenAI Responses API": "Forwards the OpenAI Responses API directly",
+"使用 OpenAI Responses API": "Uses the OpenAI Responses API",
 "Chat 轉譯": "Chat bridge",
-"上游只有 Chat Completions，由路由器在本機轉譯": "The upstream only supports Chat Completions; the router translates locally",
+"由路由器在本機轉譯為 Chat Completions": "The router translates requests to Chat Completions locally",
 "Claude 轉譯": "Claude bridge",
 "以 Anthropic Messages API 轉譯": "Translated through the Anthropic Messages API",
 "透過 Claude Code 登入的訂閱帳號": "Uses the subscription signed in to Claude Code",
@@ -26404,6 +26688,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "全選": "Select all",
 "名稱": "Name",
 "介面": "Interface",
+"固定使用所選介面。Responses 會轉換工具格式，遇到錯誤時不會改用 Chat。": "Use the selected API only. Responses adapts tool definitions and never falls back to Chat on errors.",
+"介面選擇套用到本次所有模型。Anthropic 模型請使用自動。": "The selection applies to all models in this batch. Use Auto for Anthropic models.",
 "推理強度": "Reasoning effort",
 "輸出": "Output",
 "{value} tokens（沿用官方模板，未實測）": "{value} tokens (from the official template, not measured)",
@@ -26865,7 +27151,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "由上游決定：這個介面不送出輸出上限，因此不需要設定。": "Decided upstream: this interface doesn't send an output limit, so there's nothing to set.",
 "顯示名稱": "Display name",
 "只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。": "Only changes the name shown in the picker; the upstream model ID and picker ID stay the same.",
-"修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
+"修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to the API, reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
 "顯示名稱不能是空白。": "The display name can't be empty.",
 "修改模型：{name}": "Edit model: {name}",
 "查詢模型": "Fetch models",
@@ -27600,8 +27886,8 @@ function providerOption(provider) {
 
 function transports() {
   return {
-    responses: ["Responses", "cyan", t("直接轉發 OpenAI Responses API")],
-    chat: [t("Chat 轉譯"), "amber", t("上游只有 Chat Completions，由路由器在本機轉譯")],
+    responses: ["Responses", "cyan", t("使用 OpenAI Responses API")],
+    chat: [t("Chat 轉譯"), "amber", t("由路由器在本機轉譯為 Chat Completions")],
     anthropic: [t("Claude 轉譯"), "orange", t("以 Anthropic Messages API 轉譯")],
     "antigravity-cli": ["Antigravity CLI", "violet", t("使用本機已登入的 agy 帳號。依模型清單合併推理檔位，支援文字、圖片和 Codex 工具呼叫。")],
     "claude-cli": ["Claude CLI", "orange", t("透過 Claude Code 登入的訂閱帳號")],
@@ -30733,6 +31019,7 @@ function openAddModels(initialProviderId) {
       return;
     }
     const models = picker.selection();
+    const protocol = protocolField("auto", true);
     const quickAdd = h("input", { type: "checkbox", checked: false });
     const submitButton = h("button", { type: "button", class: "button primary", text: t("開始探測並添加") });
     quickAdd.onchange = () => { submitButton.textContent = quickAdd.checked ? t("快速新增") : t("開始探測並添加"); };
@@ -30742,13 +31029,14 @@ function openAddModels(initialProviderId) {
       modal.close();
       runJob("add-models", {
         providerId, models, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens,
-        skipProbe: quickAdd.checked,
+        skipProbe: quickAdd.checked, protocol: protocol.select.value,
       }, { title: t("添加模型：{provider}", { provider: providerLabel(providerId) }) });
     };
     modal.setBody(
       paragraph(t("將向「{provider}」探測以下 {count} 個模型：", { provider: providerLabel(providerId), count: models.length })),
       h("ul", { class: "plain-list" }, models.map((model) => h("li", { class: "mono", text: model }))),
       limits.nodes,
+      protocol.node,
       h("label", { class: "check-line" }, quickAdd, h("span", { text: t("快速新增（略過實測，依 models.dev 與預設能力直接加入）") })),
       globalContextBanner(),
       probeWarning(models.length, true));
@@ -30858,9 +31146,19 @@ function modeEffortFields(model, boxes) {
   } };
 }
 
+function protocolField(current = "auto", batch = false) {
+  const select = h("select", {}, [["auto", t("自動")], ["responses", "Responses"], ["chat", "Chat Completions"]]
+    .map(([value, text]) => h("option", { value, selected: current === value, text })));
+  const node = h("label", { class: "field" }, h("span", { text: t("介面") }), select,
+    h("span", { class: "hint", text: t("固定使用所選介面。Responses 會轉換工具格式，遇到錯誤時不會改用 Chat。") }),
+    batch ? h("span", { class: "hint", text: t("介面選擇套用到本次所有模型。Anthropic 模型請使用自動。") }) : null);
+  return { node, select };
+}
+
 function openEditModel(model) {
   const maxContext = model.transport === "claude-cli" ? 1000000 : TOKEN_LIMITS.maxContext;
   const name = h("input", { type: "text", value: model.displayName, maxlength: "80" });
+  const protocol = ["chat", "responses"].includes(model.transport) ? protocolField(model.protocol) : null;
   const limits = limitFields({
     context: model.contextWindow,
     output: model.outputTokens,
@@ -30905,13 +31203,14 @@ function openEditModel(model) {
   const modes = modeEffortFields(model, effortBoxes);
   const body = [
     h("label", { class: "field" }, h("span", { text: t("顯示名稱") }), name, h("span", { class: "hint", text: t("只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。") })),
+    protocol?.node,
     limits.nodes,
     effortField,
     modes.node,
     fastField,
     globalContextBanner(),
     info,
-    paragraph(t("修改推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
+    paragraph(t("修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
   ];
   const modal = openModal({ title: t("修改模型"), body });
   modal.setFoot(h("span", { class: "grow" }),
@@ -30924,6 +31223,7 @@ function openEditModel(model) {
       // 只送出有變動的值：沒動過的上下文維持原本的來源，沒動過的輸出也不會重啟路由器。
       const params = {};
       if (displayName !== model.displayName) params.displayName = displayName;
+      if (protocol && protocol.select.value !== (model.protocol || "auto")) params.protocol = protocol.select.value;
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
@@ -31133,6 +31433,7 @@ function openAddProvider({ firstInstall = false } = {}) {
     }
     const models = picker.selection();
     const providerId = needsName() ? providerName.value.trim().toLowerCase() : null;
+    const protocol = protocolField("auto", true);
     const quickAdd = h("input", { type: "checkbox", checked: false });
     const submitButton = h("button", { type: "button", class: "button primary", text: firstInstall ? t("開始探測並安裝") : t("開始探測並新增") });
     quickAdd.onchange = () => {
@@ -31146,7 +31447,7 @@ function openAddProvider({ firstInstall = false } = {}) {
       modal.close();
       const params = {
         draftId: draft.draftId, models, providerId, contextWindow: result.contextWindow, maxOutputTokens: result.maxOutputTokens,
-        backupKeys: chosenBackups(), skipProbe: quickAdd.checked,
+        backupKeys: chosenBackups(), skipProbe: quickAdd.checked, protocol: protocol.select.value,
       };
       if (firstInstall) runJob("install", params, { title: t("首次設定") });
       else runJob("add-provider", params, { title: t("新增供應商") });
@@ -31161,6 +31462,7 @@ function openAddProvider({ firstInstall = false } = {}) {
       h("ul", { class: "plain-list" }, models.map((model) => h("li", { class: "mono", text: model }))),
       chosenBackups().length ? paragraph(t("新增後會檢查並加入 {count} 把備用 API Key。", { count: chosenBackups().length }), "note") : null,
       limits.nodes,
+      protocol.node,
       h("label", { class: "check-line" }, quickAdd, h("span", { text: t("快速新增（略過實測，依 models.dev 與預設能力直接加入）") })),
       globalContextBanner(),
       probeWarning(models.length, true));

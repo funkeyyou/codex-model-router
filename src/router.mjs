@@ -21,7 +21,7 @@ import {
   COMPACTION_REPLAY_PREFIX,
   agentPayloadText,
 } from "./claude-bridge.mjs";
-import { toChatRequest, bridgeChatStream, isChatReasoning } from "./chat-bridge.mjs";
+import { toChatRequest, bridgeChatStream, isChatReasoning, prepareFunctionResponses, functionResponsesEvents } from "./chat-bridge.mjs";
 import { createDesktopHandler, desktopHeaders, DESKTOP_PREFIX, DESKTOP_CONFIG_FILE, hasDesktopToken } from "./claude-desktop.mjs";
 
 const routerDirectory = dirname(fileURLToPath(import.meta.url));
@@ -473,6 +473,7 @@ export function syncCustomInstructions(catalog, routes) {
 export function customToolSearch(route, entry, template) {
   if (route?.transport === "combo") return false;
   if (route?.deferTools === false) return false;
+  if (route?.protocol === "responses") return true;
   if (route?.translate === "chat" && route?.chatTools !== false) return true;
   if (template?.supports_search_tool !== true) return false;
   if (entry?.tool_mode === "code_mode_only") return route?.translate !== "chat";
@@ -2771,7 +2772,7 @@ export function usesCodexToolShapes(body) {
 }
 
 export function needsDeepseekChat(body, route) {
-  if (route?.translate) return false;
+  if (route?.translate || route?.protocol === "responses") return false;
   // Gemini 的 Responses 相容閘道（例如 sharkora）不拒絕 additional_tools／namespace／custom，
   // 卻直接丟掉，模型只看到空的工具清單；compaction_trigger 也會被忽略，回傳普通訊息。
   // 壓縮即使沒有工具也要走 Chat，由 bridge 封裝 Codex 要求的 compaction 項目。
@@ -4652,7 +4653,7 @@ export function restoreXaiResponsesEvent(event, restoreMap) {
 //   - MiniMax 長歷史先發空 arguments 的 function_call_arguments.done / output_item.done，再發完整 delta；
 //   - Xiaomi MiMo 在 output_item.done / response.completed 把 name 與 call_id 吐成空字串（僅 added 正常）。
 // 順序正常的流零改動透傳原始位元組。
-export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize = false, onCompleted } = {}) {
+export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize = false, onCompleted, functions } = {}) {
   const argumentsById = new Map();
   const identityById = new Map();
   const held = [];
@@ -4674,7 +4675,11 @@ export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize
     return { raw, eventName, event, patched: false };
   };
 
+  const adapt = functions && functionResponsesEvents(functions);
   const serializeBlock = (block) => {
+    if (adapt && block.event) {
+      return adapt(block.event).map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+    }
     if (!block.patched || !block.event) return `${block.raw}\n\n`;
     return `${block.eventName ? `event: ${block.eventName}\n` : ""}data: ${JSON.stringify(block.event)}\n\n`;
   };
@@ -4771,11 +4776,11 @@ export function createResponsesStreamRepair({ xaiRestoreMap = null, xaiNormalize
   };
 }
 
-async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xaiNormalize = false, onCompleted } = {}) {
+async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xaiNormalize = false, onCompleted, functions } = {}) {
   if (!upstream?.ok || !upstream.body) return upstream;
   const contentType = upstream.headers.get("content-type") || "";
   if (contentType.includes("text/event-stream")) {
-    const repair = createResponsesStreamRepair({ xaiRestoreMap, xaiNormalize, onCompleted });
+    const repair = createResponsesStreamRepair({ xaiRestoreMap, xaiNormalize, onCompleted, functions });
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     const reader = upstream.body.getReader();
@@ -4815,9 +4820,43 @@ async function wrapNativeResponsesUpstream(upstream, { xaiRestoreMap = null, xai
     const headers = new Headers(upstream.headers);
     headers.delete("content-encoding");
     headers.delete("content-length");
+    if (functions?.compactEndpoint) {
+      // Some gateways always stream. The compact endpoint expects one JSON object.
+      let terminal;
+      const observer = observeResponsesSse(event => { if (isTerminalEvent(event)) terminal = event; });
+      for await (const chunk of stream) observer.write(chunk);
+      observer.finish();
+      if (terminal?.type !== "response.completed") {
+        return Response.json({ error: terminal?.response?.error || { message: "Incomplete compaction" } }, { status: 502 });
+      }
+      return Response.json(terminal.response);
+    }
     return new Response(stream, { status: upstream.status, statusText: upstream.statusText, headers });
   }
   const restoreXai = xaiNormalize || xaiRestoreMap?.size;
+  if (functions && contentType.includes("application/json")) {
+    const result = await upstream.json();
+    const type = result.status === "incomplete" ? "response.incomplete" : result.error || result.status === "failed"
+      ? "response.failed" : "response.completed";
+    const adapt = functionResponsesEvents(functions);
+    const events = [];
+    if (functions.request.stream && type === "response.completed") {
+      events.push(...adapt({ type: "response.created", response: { ...result, status: "in_progress", output: [], usage: null } }));
+      for (const [output_index, item] of (result.output || []).entries()) {
+        events.push(...adapt({ type: "response.output_item.added", output_index, item: { ...item, status: "in_progress" } }));
+        events.push(...adapt({ type: "response.output_item.done", output_index, item }));
+      }
+    }
+    events.push(...adapt({ type, response: result }));
+    const last = events.at(-1);
+    if (last.type === "response.completed") onCompleted?.();
+    if (functions.request.stream) {
+      return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } });
+    }
+    if (last.type === "response.failed") return Response.json({ error: last.response.error }, { status: 502 });
+    return Response.json(last.response);
+  }
   if ((restoreXai || onCompleted) && contentType.includes("application/json")) {
     const text = await upstream.text();
     try {
@@ -5222,7 +5261,11 @@ export async function fetchModelUpstream(
   const comboRole = comboInternalRole(requestHeaders);
   meta.backgroundKind = body?.[BACKGROUND_KIND] ?? backgroundTaskKind(body);
   body = applyBackgroundModel(body);
-  const route = chooseRoute(requestHeaders, body);
+  const selected = chooseRoute(requestHeaders, body);
+  const pinned = selected?.protocol === "responses" && !isLocalCli(selected) && selected.translate !== "anthropic";
+  const forceChat = selected?.protocol === "chat" && !isLocalCli(selected) && selected.translate !== "anthropic";
+  const route = pinned && selected.translate ? { ...selected, translate: undefined }
+    : forceChat && !selected.translate ? { ...selected, translate: "chat" } : selected;
   const isCustom = route != null;
   if (isQuotaModeRequest(requestHeaders)) {
     stats.quotaModeRequests += 1;
@@ -5296,7 +5339,7 @@ export async function fetchModelUpstream(
   // 只有 Anthropic 轉譯路由能解讀自己產生的 reasoning，其餘路由一律剝除；
   // 自鑄的 item id 同理，留著會讓上游拒收整輪請求。
   const deepseekChat = needsDeepseekChat(effectiveBody, route);
-  if (route?.translate || deepseekChat || route?.fixedReasoning) effectiveBody = resolveReasoningUpdates(effectiveBody);
+  if (pinned || route?.translate || deepseekChat || route?.fixedReasoning) effectiveBody = resolveReasoningUpdates(effectiveBody);
   if (route?.translate !== "anthropic") {
     // Chat Completions 路由在同一輪的工具往返裡要送回自己產生的推理。
     effectiveBody = stripBridgeArtifacts(effectiveBody, { keepChatReasoning: route?.translate === "chat" || deepseekChat });
@@ -5492,16 +5535,22 @@ export async function fetchModelUpstream(
       return translated;
     };
     if (route.translate === "chat" || deepseekChat) return sendChat(route);
-    if (chatFallbackRoutes.has(route.pickerSlug)) return sendChat({ ...route, translate: "chat", chatFallback: true });
+    if (!pinned && chatFallbackRoutes.has(route.pickerSlug)) return sendChat({ ...route, translate: "chat", chatFallback: true });
     let nativeReq = budget.request;
     let nativeModified = false;
-    const reordered = normalizeNativeResponsesHistory(nativeReq);
+    const compactEndpoint = pinned && /\/responses\/compact\/?$/.test(incomingUrl.pathname);
+    const functions = pinned ? prepareFunctionResponses(nativeReq, compactEndpoint) : null;
+    if (functions) {
+      nativeReq = functions.request;
+      nativeModified = true;
+    }
+    const reordered = pinned ? nativeReq : normalizeNativeResponsesHistory(nativeReq);
     if (reordered !== nativeReq) {
       nativeReq = reordered;
       nativeModified = true;
       stats.responsesHistoryReordered += 1;
     }
-    const isXai = isXaiResponsesHost(provider?.apiRoot);
+    const isXai = !pinned && isXaiResponsesHost(provider?.apiRoot);
     let xaiRestoreMap = null;
     if (isXai) {
       const sanitized = sanitizeXaiResponsesRequest(nativeReq);
@@ -5516,7 +5565,7 @@ export async function fetchModelUpstream(
       if (upstreamRequestTooLarge(reqBuf.length)) return oversizeResponse(reqBuf.length);
       return fetchCustom(
         provider,
-        targetUrl(true, incomingUrl, provider),
+        compactEndpoint ? new URL(provider.apiRoot + "/responses") : targetUrl(true, incomingUrl, provider),
         requestHeaders,
         reqBuf,
         signal,
@@ -5530,7 +5579,7 @@ export async function fetchModelUpstream(
     stats.lastCustomStatus = upstream.status;
     if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
-      if ((upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {
+      if (!pinned && (upstream.status === 400 || upstream.status === 422) && usesCodexToolShapes(nativeReq) && codexShapeRejected(upstream.status, text)) {
         chatFallbackRoutes.add(route.pickerSlug);
         stats.codexShapeChatFallbacks += 1;
         stats.lastCodexShapeChatFallback = { model: body?.model ?? null, provider: provider?.id ?? null, at: new Date().toISOString() };
@@ -5545,7 +5594,7 @@ export async function fetchModelUpstream(
           stats.opaqueStateRectifications += 1;
           const retried = await sendNativeResponses(Buffer.from(JSON.stringify(rectified.body)));
           stats.lastCustomStatus = retried.status;
-          if (retried.ok) return wrapNativeResponsesUpstream(retried, { xaiRestoreMap, xaiNormalize: isXai });
+          if (retried.ok) return wrapNativeResponsesUpstream(retried, { functions, xaiRestoreMap, xaiNormalize: isXai });
           if (hasEncryptedTask && (retried.status === 400 || retried.status === 422 || retried.status === 502)) {
             const retryText = await retried.text();
             if (detectOpaqueStateRejection(retried.status, retryText, rectified.body, true)) {
@@ -5572,7 +5621,7 @@ export async function fetchModelUpstream(
     }
     recordUpstreamFailure(upstream, { transport: meta.transport, route: "custom", model: body?.model, provider });
     return upstream.ok ? wrapNativeResponsesUpstream(upstream, {
-      xaiRestoreMap, xaiNormalize: isXai, onCompleted: persistent?.onCompleted,
+      functions, xaiRestoreMap, xaiNormalize: isXai, onCompleted: persistent?.onCompleted,
     }) : upstream;
   }
 
