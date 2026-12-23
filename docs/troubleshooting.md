@@ -238,6 +238,7 @@ Invoke-RestMethod http://127.0.0.1:48953/healthz | ConvertTo-Json -Depth 5
 `chatTranslatedRequests` 是经 Chat Completions 转译送出的请求数。`chatPlaceholderToolResults` 是替
 没有结果的工具呼叫补上 `(no output)` 的次数，`chatToolOutputsMerged` 与 `chatLateToolOutputs` 分别是
 并回原结果、改成文字的后续工具输出数；同一段历史每送一次就再累加，增加本身不代表出错。
+`parallelToolCallsRetries` 是上游拒绝 `parallel_tool_calls`、省略字段后重送的次数。
 
 `foreignHostRejects` 是 Host 不是本机名称而被拒绝的请求数（DNS rebinding 会是这种样子）；
 `browserRequestsRejected` 是浏览器网页对生图或 Ark 端点发起、被拒绝的请求数。

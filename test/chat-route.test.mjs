@@ -256,6 +256,110 @@ function socketFor(instance) {
   };
 }
 
+// --- 上游無法限制平行工具呼叫 ---------------------------------------------------
+
+const PARALLEL_REJECTION = "No available route for this model can enforce parallel_tool_calls=false. Omit it to allow parallel tool calls.";
+const jsonError = (error, status = 400) => new Response(JSON.stringify({ error }),
+  { status, headers: { "content-type": "application/json" } });
+
+test("只有明確指出 parallel_tool_calls 的 400／422 才算拒絕這個欄位", () => {
+  const rejected = router.parallelToolCallsRejected;
+  assert.equal(rejected(400, JSON.stringify({ error: { message: PARALLEL_REJECTION } })), true);
+  assert.equal(rejected(400, JSON.stringify({ error: PARALLEL_REJECTION })), true);
+  assert.equal(rejected(400, PARALLEL_REJECTION), true);
+  assert.equal(rejected(400, JSON.stringify({ error: { message: "Unsupported parameter", param: "parallel_tool_calls" } })), true);
+  assert.equal(rejected(422, JSON.stringify({ detail: [{ loc: ["body", "parallel_tool_calls"], msg: "Extra inputs are not permitted" }] })), true);
+  assert.equal(rejected(500, PARALLEL_REJECTION), false);
+  assert.equal(rejected(429, PARALLEL_REJECTION), false);
+  assert.equal(rejected(400, JSON.stringify({ error: { message: "Invalid tool schema" } })), false);
+  assert.equal(rejected(400, JSON.stringify({ error: { message: "Invalid tool schema" }, request: { parallel_tool_calls: false } })), false,
+    "附在錯誤裡的原始請求不算");
+  assert.equal(rejected(400, ""), false);
+});
+
+for (const transport of ["HTTP", "WebSocket"]) {
+  test(`${transport}：上游無法停用平行工具呼叫時省略欄位重送一次並記住，其他路由不受影響`, async (t) => {
+    useTestKey(t);
+    const originalFetch = globalThis.fetch;
+    const other = { ...chatRoute, pickerSlug: "custom/other-chat", upstreamModel: "other-chat" };
+    const { instance, origin } = await startRouter(t, { routes: [chatRoute, other] });
+    const sent = mockUpstream(t, (index, { body }) => {
+      if (body.model === chatRoute.upstreamModel && "parallel_tool_calls" in body) return jsonError({ message: PARALLEL_REJECTION });
+      return chatStream([
+        delta({ tool_calls: [{ index: 0, id: `call_${index}_a`, type: "function", function: { name: "lookup", arguments: "{\"q\":1}" } }] }),
+        delta({ tool_calls: [{ index: 1, id: `call_${index}_b`, type: "function", function: { name: "lookup", arguments: "{\"q\":2}" } }] }, "tool_calls"),
+      ]);
+    });
+    const run = async (model) => {
+      const body = { model, input: [user("查兩筆")], tools, parallel_tool_calls: false, stream: true };
+      if (transport === "HTTP") {
+        const response = await originalFetch(`${origin}/v1/responses`, {
+          method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body),
+        });
+        assert.equal(response.status, 200);
+        return parseSse(await response.text());
+      }
+      const socket = socketFor(instance);
+      await instance.handleWebSocketResponseInner({ headers }, socket, new URL("http://localhost/v1/responses"),
+        { ...body, type: "response.create" }, new AbortController(),
+        { session: null, connectionNamespace: "parallel-tools", upstreamRetryAt: Infinity });
+      return socket.events;
+    };
+
+    const done = (await run(chatRoute.pickerSlug)).at(-1);
+    assert.equal(done.type, "response.completed");
+    assert.deepEqual(done.response.output.map((item) => [item.type, item.arguments]),
+      [["function_call", "{\"q\":1}"], ["function_call", "{\"q\":2}"]], "一次回傳多個工具呼叫也要完整保留");
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].body.parallel_tool_calls, false);
+    const { parallel_tool_calls: omitted, ...rest } = sent[0].body;
+    assert.equal(omitted, false);
+    assert.deepEqual(sent[1].body, rest, "重送只少了這個欄位");
+
+    assert.equal((await run(chatRoute.pickerSlug)).at(-1).type, "response.completed");
+    assert.equal(sent.length, 3, "記住後不再先送會被拒絕的請求");
+    assert.equal("parallel_tool_calls" in sent[2].body, false);
+
+    await run(other.pickerSlug);
+    assert.equal(sent.length, 4);
+    assert.equal(sent[3].body.parallel_tool_calls, false, "其他路由保留原值");
+
+    const { stats } = await (await originalFetch(`${origin}/healthz`)).json();
+    assert.equal(stats.parallelToolCallsRetries, 1);
+    assert.equal(stats.failures, 0, "重送成功不算失敗");
+  });
+}
+
+test("與 parallel_tool_calls 無關的 400 不重送；重送仍失敗時回報後一個錯誤，且不記住", async (t) => {
+  useTestKey(t);
+  const originalFetch = globalThis.fetch;
+  const { origin } = await startRouter(t);
+  let mode = "unrelated";
+  const sent = mockUpstream(t, (index, { body }) => {
+    if (mode === "unrelated") return jsonError({ message: "Invalid tool schema" });
+    return "parallel_tool_calls" in body ? jsonError({ message: PARALLEL_REJECTION }) : jsonError({ message: "Second failure" });
+  });
+  const post = async () => {
+    const response = await originalFetch(`${origin}/v1/responses`, {
+      method: "POST", headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ model: chatRoute.pickerSlug, input: "hi", tools, parallel_tool_calls: false, stream: true }),
+    });
+    return { status: response.status, text: await response.text() };
+  };
+  const unrelated = await post();
+  assert.equal(unrelated.status, 400);
+  assert.match(unrelated.text, /Invalid tool schema/);
+  assert.equal(sent.length, 1);
+
+  mode = "retry-fails";
+  const failed = await post();
+  assert.equal(failed.status, 400);
+  assert.match(failed.text, /Second failure/);
+  assert.equal(sent.length, 3, "最多重送一次");
+  await post();
+  assert.deepEqual(sent.slice(1).map(({ body }) => body.parallel_tool_calls), [false, undefined, false, undefined]);
+});
+
 test("WebSocket：同樣轉成 Responses 事件並以終止事件收尾；上游截斷時補 response.failed", async (t) => {
   useTestKey(t);
   const instance = await loadRouterWith({ upstreamWebSocket: false, routes: [chatRoute] });

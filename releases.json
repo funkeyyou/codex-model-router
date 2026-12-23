@@ -1,6 +1,13 @@
 {
-  "latest": "1.54.0",
+  "latest": "1.54.1",
   "releases": [
+    {
+      "version": "1.54.1",
+      "date": "2026-12-24",
+      "changes": [
+        "修正部分 Chat Completions 模型（例如 nano-gpt 的 DeepSeek V4.1 Flash）因無法停用平行工具呼叫而回報 HTTP 400、無法對話的問題。上游明確拒絕 `parallel_tool_calls` 時，路由器會省略這個欄位重送一次；成功後，同一模型在路由器重啟前都直接省略。其他模型不受影響。"
+      ]
+    },
     {
       "version": "1.54.0",
       "date": "2026-12-22",

@@ -1299,6 +1299,7 @@ const stats = {
   chatTranslatedRequests: 0,
   codexShapeChatFallbacks: 0,
   lastCodexShapeChatFallback: null,
+  parallelToolCallsRetries: 0,
   chatToolOutputsMerged: 0,
   chatLateToolOutputs: 0,
   chatPlaceholderToolResults: 0,
@@ -2871,6 +2872,27 @@ export function codexShapeRejected(status, text) {
 function writeJson(response, status, payload) {
   response.writeHead(status, { "content-type": "application/json" });
   response.end(JSON.stringify(payload));
+}
+
+// --- 上游無法限制平行工具呼叫時省略 parallel_tool_calls ------------------------------
+//
+// Codex 對 use_responses_lite 的模型一律送 parallel_tool_calls: false。部分供應商
+// （例如 nano-gpt）的某些模型沒有線路能強制執行，整輪回 400。遇到明確指出這個欄位的
+// 拒絕就拿掉欄位重送一次，成功後記住這條路由，之後直接省略；其他路由照常保留原值。
+const parallelToolCallsRejectedRoutes = new Set();
+
+export function parallelToolCallsRejected(status, text) {
+  if (status !== 400 && status !== 422) return false;
+  let payload;
+  try { payload = JSON.parse(text); } catch { /* 純文字錯誤 */ }
+  const error = payload?.error ?? payload ?? text;
+  const errors = Array.isArray(error?.detail) ? error.detail : [error];
+  // 只看錯誤訊息與欄位名稱，不搜尋整份內文：有些上游會把原始請求附在錯誤裡。
+  return errors.some((item) => {
+    const param = item?.param || (Array.isArray(item?.loc) ? item.loc.join(".") : "");
+    const message = item?.message ?? item?.msg ?? item?.detail ?? item;
+    return /\bparallel_tool_calls\b/.test(`${param} ${typeof message === "string" ? message : ""}`);
+  });
 }
 
 // 憑證來源：macOS 讀鑰匙圈；Windows 解 DPAPI 密文檔（entropy 就是 keychainService）。
@@ -5573,6 +5595,7 @@ export async function fetchModelUpstream(
       meta.requestBody = effectiveBody;
       meta.chatRequest = chatRequest;
       stats.chatTranslatedRequests += 1;
+      if (parallelToolCallsRejectedRoutes.has(route.pickerSlug)) delete chatRequest.parallel_tool_calls;
       const chatBody = Buffer.from(JSON.stringify(chatRequest));
       if (upstreamRequestTooLarge(chatBody.length)) {
         return oversizeResponse(chatBody.length);
@@ -5599,14 +5622,23 @@ export async function fetchModelUpstream(
         }
         return translated;
       }
-      const translated = await fetchCustom(
+      const sendChatBody = (payload) => fetchCustom(
         provider,
         new URL(`${provider.apiRoot}/chat/completions`),
         requestHeaders,
-        chatBody,
+        payload,
         signal,
         { route, usage: meta.history.usage },
       );
+      let translated = await sendChatBody(chatBody);
+      if ((translated.status === 400 || translated.status === 422) && chatRequest.parallel_tool_calls !== undefined &&
+        parallelToolCallsRejected(translated.status, await translated.clone().text().catch(() => ""))) {
+        void translated.body?.cancel().catch(() => {});
+        delete chatRequest.parallel_tool_calls;
+        stats.parallelToolCallsRetries += 1;
+        translated = await sendChatBody(Buffer.from(JSON.stringify(chatRequest)));
+        if (translated.ok) parallelToolCallsRejectedRoutes.add(route.pickerSlug);
+      }
       stats.lastCustomStatus = translated.status;
       recordUpstreamFailure(translated, { transport: meta.transport, route: "custom", model: body?.model, provider });
       return translated;
