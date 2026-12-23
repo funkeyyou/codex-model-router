@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.54.1";
+const INSTALLER_VERSION = "1.55.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2236,8 +2236,7 @@ export async function probeChatModel(apiRoot, apiKey, model, log = consoleProbeL
       .then((probe) => ({ probe })).catch((error) => ({ error })),
     fixedEffort
       ? Promise.resolve({ fixed: fixedEffort })
-      : testChatCompletion(apiRoot, apiKey, model, { ...base, reasoning_effort: "low" })
-        .then((probe) => ({ probe })).catch((error) => ({ error })),
+      : probeChatEfforts(apiRoot, apiKey, model, base),
     probeServiceTier((tier) => testChatCompletion(apiRoot, apiKey, model, { ...base, service_tier: tier }), fastLog),
   ]);
 
@@ -2254,22 +2253,40 @@ export async function probeChatModel(apiRoot, apiKey, model, log = consoleProbeL
     log.line(`不支持（HTTP ${toolsRes.probe.status}），這個模型在 Codex 裡只能用文字回答`);
   }
 
-  let efforts = [];
-  log.write("  推理強度控制     ");
-  if (effortRes.fixed) {
-    log.line(`上游模型固定為 ${effortRes.fixed}`);
-  } else if (effortRes.error) {
-    log.line(`暫時無法確認（${describe(effortRes.error)}），使用模型預設`);
-  } else if (effortRes.probe.ok) {
-    efforts = ["low", "medium", "high", ...knownChatExtraEfforts(model)];
-    log.line(`reasoning_effort（${efforts.join("／")}）`);
-  } else {
-    log.line(isTransientProbeStatus(effortRes.probe.status)
-      ? `暫時無法確認（HTTP ${effortRes.probe.status}），使用模型預設`
-      : "不支持，使用模型預設");
+  const efforts = effortRes.efforts || [];
+  if (effortRes.fixed) log.line("  上游模型固定為 " + effortRes.fixed);
+  else {
+    for (const [level, result] of effortRes.results) {
+      log.line("  Chat " + level + "  " + (result.ok ? "接受" : "HTTP " + (result.status || "未知")));
+    }
+    if (!effortRes.validated) log.line("  無效檔位也被接受或無法驗證，僅保留通過的基本與已知檔位。");
+    log.line("  推理強度控制     " + (efforts.length ? "reasoning_effort（" + efforts.join("／") + "）" : "使用模型預設"));
   }
   log.write(fastLog.text());
-  return { supported: true, transient: false, tools, streamOptions, efforts, fastProbe };
+  const transientEfforts = effortRes.results ? EFFORTS.filter(level => {
+    const probe = effortRes.results.get(level);
+    return isTransientProbeStatus(probe.status) || (probe.ok && !efforts.includes(level) &&
+      isTransientProbeStatus(effortRes.results.get("invalid_control").status));
+  }) : [];
+  return { supported: true, transient: false, tools, streamOptions, efforts, fastProbe,
+    ...(transientEfforts.length ? { transientEfforts } : {}) };
+}
+
+// 每個模型最多兩個並行檔位探測，避免一次送出六個請求。
+async function probeChatEfforts(apiRoot, apiKey, model, base) {
+  const results = new Map();
+  const levels = [...EFFORTS, "invalid_control"];
+  for (let i = 0; i < levels.length; i += 2) {
+    const batch = levels.slice(i, i + 2);
+    const replies = await Promise.all(batch.map(reasoning_effort =>
+      testChatCompletion(apiRoot, apiKey, model, { ...base, reasoning_effort })
+        .catch(() => ({ ok: false, status: 0 }))));
+    batch.forEach((level, j) => results.set(level, replies[j]));
+  }
+  const validated = [400, 422].includes(results.get("invalid_control").status);
+  const known = ["low", "medium", "high", ...knownChatExtraEfforts(model)];
+  const efforts = EFFORTS.filter(level => results.get(level).ok && (validated || known.includes(level)));
+  return { results, efforts, validated };
 }
 
 // Chat Completions 的 low／medium／high 以外的檔位。很多閘道照收不存在的 reasoning_effort
@@ -4718,6 +4735,7 @@ function resolveRouteWithPreviousEfforts(outcome, previous) {
   // 模型本身通過了，但個別強度可能因暫時性錯誤沒測到；上次驗過的才補回來。
   const restored = transientEfforts.filter(
     (effort) =>
+      (route.translate !== "chat" || previous?.translate === "chat") &&
       Array.isArray(previous?.efforts) &&
       previous.efforts.includes(effort) &&
       !route.efforts.includes(effort),
@@ -4728,7 +4746,7 @@ function resolveRouteWithPreviousEfforts(outcome, previous) {
   const efforts = EFFORTS.filter(
     (effort) => route.efforts.includes(effort) || restored.includes(effort),
   );
-  return { route: { ...route, efforts }, kept: "efforts", restored };
+  return { route: { ...route, efforts, ...(route.translate === "chat" ? { stripReasoning: false } : {}) }, kept: "efforts", restored };
 }
 
 // 回傳 { route, transient, transientEfforts }：
@@ -4930,7 +4948,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   if (protocol === "chat") {
     const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
     return { route: chat.supported ? { ...chatRouteFor(chat), protocol, autoProtocol: defaultOpenAIProtocol(discovery.apiRoot, model) } : null,
-      transient: chat.transient, transientEfforts: [] };
+      transient: chat.transient, transientEfforts: chat.transientEfforts || [] };
   }
   const probe = await probeModel(discovery.apiRoot, apiKey, model, log);
   if (!probe.supported && !probe.transient && protocol === "auto") {
@@ -4939,7 +4957,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     log.line("  改探 Chat Completions（本機轉譯成 Codex 的 Responses 格式）");
     const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
     if (chat.supported) {
-      return { route: chatRouteFor(chat), transient: false, transientEfforts: [] };
+      return { route: chatRouteFor(chat), transient: false, transientEfforts: chat.transientEfforts || [] };
     }
     log.line(
       chat.transient
@@ -4982,7 +5000,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
       ? "  Responses 端點沒有讓模型看到 Codex 的工具，改探 Chat Completions（本機轉譯）"
       : "  Responses 端點不接受 Codex 的工具格式，改探 Chat Completions（本機轉譯）");
     const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
-    if (chat.supported) return { route: chatRouteFor(chat), transient: false, transientEfforts: [] };
+    if (chat.supported) return { route: chatRouteFor(chat), transient: false, transientEfforts: chat.transientEfforts || [] };
     log.line("  Chat Completions 也不可用，沿用 Responses；帶工具的對話可能會被上游拒絕。");
   }
   log.write(fastLog.text());
@@ -5074,7 +5092,7 @@ async function install(preset = null) {
     }
     console.log(`API 根地址：${discovery.apiRoot}`);
     selectedModels = preset ? preset.models : await selectModels(discovery.models);
-    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；同時最多探測 ${probeConcurrency()} 個模型。`);
+    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；Chat 另有五檔與無效值對照等探測，可能計費；同時最多探測 ${probeConcurrency()} 個模型。`);
     if (!preset && !(await confirm("是否繼續進行能力探測？", true))) {
       fail("已在修改配置前取消安裝。" );
     }
@@ -6382,7 +6400,7 @@ async function addProvider() {
     const prefixed = selectedModels.length > 0 && selectedModels.every((model) => model.includes("/"));
     const id = prefixed ? suggestProviderId(baseUrl, takenIds) : await askProviderId(baseUrl, takenIds);
     if (prefixed) console.log(`所選模型已有前綴，保留模型原名；供應商 ID 自動設為「${id}」。`);
-    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；同時最多探測 ${probeConcurrency()} 個模型。`);
+    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；Chat 另有五檔與無效值對照等探測，可能計費；同時最多探測 ${probeConcurrency()} 個模型。`);
     if (!(await confirm("是否繼續進行能力探測？", true))) fail("已在修改配置前取消。");
     const outcomes = await probeModelsInParallel(selectedModels,
       (model, log) => buildRouteForModel(discovery, apiKey, model, log, id));
@@ -12170,6 +12188,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
+  cacheUnknown,
   toAnthropicRequest,
   bridgeAnthropicStream,
   buildClaudeRefusalContinueRequest,
@@ -13566,6 +13585,42 @@ function usageContext({ requestHeaders, model, route, provider, transport, backg
   };
 }
 
+// 只保留最近成功請求的摘要；日誌只寫比較結果，不寫摘要或訊息。
+const cacheBaselines = new Map();
+export function traceCache(ctx, protocol, body) {
+  if (!ctx?.thread || ctx.backgroundKind || settings.usageLog === false) return;
+  const items = body.messages ?? body.input ?? [];
+  const list = Array.isArray(items) ? items : [items];
+  const system = [body.instructions, body.system];
+  const history = [];
+  for (const item of list) {
+    if (["system", "developer"].includes(item?.role)) system.push(item);
+    history.push(historyDigest(item ?? null));
+  }
+  const key = historyDigest([ctx.thread, ctx.comboRole]);
+  const previous = cacheBaselines.get(key);
+  const snapshot = {
+    route: historyDigest([protocol, ctx.provider, ctx.model, body.model, body.prompt_cache_key]),
+    system: historyDigest(system), tools: historyDigest([body.tools, body.tool_choice, body.parallel_tool_calls]),
+    size: history.length, prefix: historyDigest(history), at: Date.now(),
+  };
+  const changes = [];
+  if (previous) {
+    for (const part of ["route", "system", "tools"]) {
+      if (previous[part] !== snapshot[part]) changes.push(part);
+    }
+    if (body.previous_response_id) changes.push("incremental");
+    else if (previous.size > history.length || previous.prefix !== historyDigest(history.slice(0, previous.size))) changes.push("history");
+  }
+  ctx.cacheTrace = previous ? { changes, gapMs: snapshot.at - previous.at } : { baseline: false };
+  ctx.commitCache = () => {
+    if (cacheBaselines.get(key)?.at > snapshot.at) return;
+    cacheBaselines.delete(key);
+    cacheBaselines.set(key, snapshot);
+    if (cacheBaselines.size > 256) cacheBaselines.delete(cacheBaselines.keys().next().value);
+  };
+}
+
 const usageNumber = (value) => (Number.isFinite(Number(value)) && Number(value) >= 0 ? Math.round(Number(value)) : 0);
 
 // 輸出 TPS 沿用 vLLM、NVIDIA genai-perf、llmperf 與 tokps 的單次請求定義：
@@ -13860,12 +13915,15 @@ export function usageRecord(context, event, now = Date.now()) {
     ...httpTiming(context, firstOutputAt),
     outputTps: measurable ? (windowTokens - 1) * 1000 / generationMs : null,
     input: usageNumber(usage?.input_tokens),
-    cached: usageNumber(usage?.input_tokens_details?.cached_tokens),
+    cached: !usage?.input_tokens_details?.[cacheUnknown] && Number.isFinite(usage?.input_tokens_details?.cached_tokens) &&
+      usage.input_tokens_details.cached_tokens >= 0
+      ? usageNumber(usage.input_tokens_details.cached_tokens) : null,
+    ...(context.cacheTrace ? { cacheTrace: context.cacheTrace } : {}),
     cacheWrite: usageNumber(usage?.input_tokens_details?.cache_write_tokens),
     output,
     reasoning,
     hasUsage: Boolean(usage),
-    // ACP metadata stays local. The chat bridge normalizes missing cache counts to zero on the wire.
+    // ACP metadata stays local.
     ...acp,
     ...(status === "failed" && event.response?.error?.code ? { error: String(event.response.error.code).slice(0, 80) } : {}),
   };
@@ -13930,6 +13988,8 @@ export function recordUsageEvent(context, event) {
   }
   const record = usageRecord(context, event);
   if (!record) return;
+  if (record.status === "completed") context.commitCache?.();
+  delete context.commitCache;
   context.recorded = true;
   stats.usageRecords += 1;
   try {
@@ -17662,6 +17722,7 @@ export async function fetchModelUpstream(
         return oversizeResponse(anthropicBody.length);
       }
       const sendAnthropic = async (payload, payloadBody) => {
+        traceCache(meta.history.usage, "messages", payload);
         if (route.transport === "claude-cli") {
           const { fetchClaudeCli } = await import("./claude-cli.mjs");
           const translated = await fetchClaudeCli(payload, {
@@ -17753,6 +17814,7 @@ export async function fetchModelUpstream(
       meta.chatRequest = chatRequest;
       stats.chatTranslatedRequests += 1;
       if (parallelToolCallsRejectedRoutes.has(route.pickerSlug)) delete chatRequest.parallel_tool_calls;
+      traceCache(meta.history.usage, "chat", chatRequest);
       const chatBody = Buffer.from(JSON.stringify(chatRequest));
       if (upstreamRequestTooLarge(chatBody.length)) {
         return oversizeResponse(chatBody.length);
@@ -17793,6 +17855,7 @@ export async function fetchModelUpstream(
         void translated.body?.cancel().catch(() => {});
         delete chatRequest.parallel_tool_calls;
         stats.parallelToolCallsRetries += 1;
+        traceCache(meta.history.usage, "chat", chatRequest);
         translated = await sendChatBody(Buffer.from(JSON.stringify(chatRequest)));
         if (translated.ok) parallelToolCallsRejectedRoutes.add(route.pickerSlug);
       }
@@ -17842,6 +17905,7 @@ export async function fetchModelUpstream(
     const persistent = nativePersistent(route) && carriesPersistentEffort(nativeReq) ? { original: nativeReq } : null;
     const upstream = await sendNativeResponses(outboundBody, persistent);
     nativeReq = persistent?.sent ?? nativeReq;
+    traceCache(meta.history.usage, "responses", nativeReq);
     stats.lastCustomStatus = upstream.status;
     if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
@@ -17858,6 +17922,7 @@ export async function fetchModelUpstream(
         if (!rectified.applied && hasEncryptedTask) return unreadableAgentTaskResponse();
         if (rectified.applied) {
           stats.opaqueStateRectifications += 1;
+          traceCache(meta.history.usage, "responses", rectified.body);
           const retried = await sendNativeResponses(Buffer.from(JSON.stringify(rectified.body)));
           stats.lastCustomStatus = retried.status;
           if (retried.ok) return wrapNativeResponsesUpstream(retried, { functions, xaiRestoreMap, xaiNormalize: isXai });
@@ -17908,6 +17973,7 @@ export async function fetchModelUpstream(
     redirect: "manual",
     signal,
   });
+  traceCache(meta.history.usage, "responses", outboundBodyObject);
   let upstream = await sendOfficial(
     effectiveBody === body && bodyBuffer ? bodyBuffer : Buffer.from(JSON.stringify(outboundBodyObject)),
   );
@@ -17922,6 +17988,7 @@ export async function fetchModelUpstream(
       if (!rectified.applied && hasEncryptedTask) return unreadableAgentTaskResponse();
       if (rectified.applied) {
         stats.opaqueStateRectifications += 1;
+        traceCache(meta.history.usage, "responses", rectified.body);
         upstream = await sendOfficial(Buffer.from(JSON.stringify(rectified.body)));
         stats.lastOfficialStatus = upstream.status;
         recordOfficialQuotaHeaders(requestHeaders, upstream.headers);
@@ -19147,6 +19214,7 @@ async function tryUpstreamWebSocketTurn(
     outgoing.input = sanitized.input;
     outgoing = plaintextAgentPayloads(outgoing);
     outgoing.type = "response.create";
+    traceCache(history.usage, "responses", outgoing);
     return outgoing;
   };
 
@@ -20900,15 +20968,26 @@ export function randomId(prefix, length) {
   return out.slice(0, length);
 }
 
-function mapUsage(anthropicUsage) {
+// Codex 的 wire schema 要求 cached_tokens 為整數；僅在本機保留「未回報」。
+export const cacheUnknown = Symbol("cacheUnknown");
+export function cacheDetails(value) {
+  const known = (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) &&
+    Number.isSafeInteger(Number(value)) && Number(value) >= 0;
+  const details = { cached_tokens: known ? Number(value) : 0 };
+  if (!known) Object.defineProperty(details, cacheUnknown, { value: true });
+  return details;
+}
+
+export function mapUsage(anthropicUsage) {
   const u = anthropicUsage || {};
   const input = Number(u.input_tokens) || 0;
-  const cached = Number(u.cache_read_input_tokens) || 0;
+  const details = cacheDetails(u.cache_read_input_tokens);
+  const cached = details.cached_tokens;
   const cacheWrite = Number(u.cache_creation_input_tokens) || 0;
   const output = Number(u.output_tokens) || 0;
   return {
     input_tokens: input + cached + cacheWrite,
-    input_tokens_details: { cached_tokens: cached, cache_write_tokens: cacheWrite },
+    input_tokens_details: Object.assign(details, { cache_write_tokens: cacheWrite }),
     output_tokens: output,
     output_tokens_details: {
       reasoning_tokens: Number(u.output_tokens_details?.thinking_tokens) || 0,
@@ -21614,6 +21693,7 @@ __CODEX_MODEL_ROUTER_CHAT_JS__
 // 直接用 claude-bridge.mjs 的同一份實作。
 
 import {
+  cacheDetails,
   COMPACTION_PROMPT,
   bridgeInputError,
   collectToolDefinitions,
@@ -22387,15 +22467,15 @@ export function toChatRequest(body, route) {
 
 // ---------------------------------------------------------------- 回應方向
 
-function mapChatUsage(usage) {
+export function mapChatUsage(usage) {
   if (!usage || typeof usage !== "object") return null;
   const input = Number(usage.prompt_tokens) || 0;
   // DeepSeek 以 prompt_cache_hit_tokens 回報快取命中。
-  const cached = Number(usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens) || 0;
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens;
   const output = Number(usage.completion_tokens) || 0;
   return {
     input_tokens: input,
-    input_tokens_details: { cached_tokens: cached },
+    input_tokens_details: cacheDetails(cached),
     output_tokens: output,
     output_tokens_details: { reasoning_tokens: Number(usage.completion_tokens_details?.reasoning_tokens) || 0 },
     total_tokens: Number(usage.total_tokens) || input + output,
@@ -26714,6 +26794,15 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "已恢復": "Recovered",
 "恢復時間：{time}": "Recovered at: {time}",
 "遺失原因：{reason}": "History unavailable: {reason}",
+"未回報快取讀取": "Cache reads not reported",
+"尚無同對話比較資料": "No previous request for comparison",
+"前綴檢查未發現變動": "No changes in checked prefix",
+"與上次請求相隔 {seconds} 秒": "{seconds}s since previous request",
+"路由變更": "Route changed",
+"系統指令變更": "System instructions changed",
+"工具設定變更": "Tool settings changed",
+"歷史前綴變更": "History prefix changed",
+"增量請求，無法比對完整歷史": "Incremental request; full history unavailable",
 "快取已過期": "The cached history expired",
 "快取容量不足，舊歷史已淘汰": "The history was evicted to stay within the cache size limit",
 "同一連線保存的回應數已達上限": "The response limit for this connection was reached",
@@ -27244,7 +27333,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "已添加，可重新設定": "Added; can be reconfigured",
 "已添加": "Added",
 "正在查詢模型清單…": "Fetching the model list…",
-"每個模型最多送出五次小型請求來確認可用的推理強度（Claude 模型另有幾次能力探測），可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Each model gets up to five small requests to check supported reasoning efforts (Claude models get a few extra capability probes), which the provider may bill. {count} models in total; only those that pass are added.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. {count} models in total; only those that pass are added.",
 "完成後會重新啟動路由器，進行中的對話會短暫重新連線。": " The router then restarts, and active chats reconnect briefly.",
 "目前設有全域 model_context_window = {value}，它會覆蓋各模型的上下文設定。": "A global model_context_window = {value} is set and overrides each model's context.",
 "例如 {value}": "e.g. {value}",
@@ -27373,7 +27462,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "會刪除它的 {count} 個模型：#one": "This deletes its only model:",
 "將用 Claude 訂閱帳號測試以下 {count} 個模型：#one": "This model will be tested with your Claude subscription:",
 "將用「{provider}」實際生圖測試以下 {count} 個模型：#one": "This model will be tested by generating an image with “{provider}”:",
-"每個模型最多送出五次小型請求來確認可用的推理強度（Claude 模型另有幾次能力探測），可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "The model gets up to five small requests to check supported reasoning efforts (Claude models get a few extra capability probes), which the provider may bill. It's added only if it passes.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. It's added only if it passes.",
 "已連接 {count} 個模型，可以再添加。#one": " {count} model connected; you can add more.",
 "已選 {count} 個模型#one": "{count} model selected",
 "將向「{provider}」探測以下 {count} 個模型：#one": "This model will be probed on “{provider}”:",
@@ -28755,6 +28844,20 @@ function usageFamily(item) {
   return modelFamily(model || { upstreamModel: item.model });
 }
 
+function cacheHint(entry) {
+  const info = entry.cacheTrace;
+  const lines = entry.cached == null ? [t("未回報快取讀取")] : [];
+  if (info?.baseline === false) lines.push(t("尚無同對話比較資料"));
+  if (Array.isArray(info?.changes)) {
+    const labels = { route: t("路由變更"), system: t("系統指令變更"), tools: t("工具設定變更"),
+      history: t("歷史前綴變更"), incremental: t("增量請求，無法比對完整歷史") };
+    lines.push(t("與上次請求相隔 {seconds} 秒", { seconds: Math.round(info.gapMs / 1000) }));
+    if (!info.changes.length) lines.push(t("前綴檢查未發現變動"));
+    for (const key of info.changes) if (Object.hasOwn(labels, key)) lines.push(labels[key]);
+  }
+  return lines.join("\n");
+}
+
 function cacheRate(item) {
   const knownInput = item.input - (item.unknownCacheInput || 0);
   return knownInput > 0 && item.cached != null ? item.cached / knownInput : null;
@@ -28878,7 +28981,7 @@ function renderUsage() {
           title: entry.status === "failed" ? (entry.error || null) : null,
           text: entry.status === "completed" ? t("完成") : entry.status === "failed" ? (entry.error || t("失敗")) : t("未完成") })),
         num(entry.hasUsage ? formatTokens(entry.input) : "—"),
-        num(entry.hasUsage ? percent(cacheRate(entry)) : "—"),
+        h("td", { class: "nowrap num", title: cacheHint(entry), text: entry.hasUsage ? percent(cacheRate(entry)) : "—" }),
         num(entry.hasUsage ? formatTokens(entry.output) : "—"),
         firstOutputCell(entry),
         num(formatRequestDuration(entry.durationMs)),
@@ -30976,7 +31079,7 @@ function modelPicker({ onChange, allowConfigured = false, idPattern = MODEL_ID_P
 
 function probeWarning(count, restartNote) {
   return banner("warn", "alert",
-    t("每個模型最多送出五次小型請求來確認可用的推理強度（Claude 模型另有幾次能力探測），可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
+    t("Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
       (restartNote ? t("完成後會重新啟動路由器，進行中的對話會短暫重新連線。") : ""));
 }
 

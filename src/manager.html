@@ -660,6 +660,15 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "已恢復": "Recovered",
 "恢復時間：{time}": "Recovered at: {time}",
 "遺失原因：{reason}": "History unavailable: {reason}",
+"未回報快取讀取": "Cache reads not reported",
+"尚無同對話比較資料": "No previous request for comparison",
+"前綴檢查未發現變動": "No changes in checked prefix",
+"與上次請求相隔 {seconds} 秒": "{seconds}s since previous request",
+"路由變更": "Route changed",
+"系統指令變更": "System instructions changed",
+"工具設定變更": "Tool settings changed",
+"歷史前綴變更": "History prefix changed",
+"增量請求，無法比對完整歷史": "Incremental request; full history unavailable",
 "快取已過期": "The cached history expired",
 "快取容量不足，舊歷史已淘汰": "The history was evicted to stay within the cache size limit",
 "同一連線保存的回應數已達上限": "The response limit for this connection was reached",
@@ -1190,7 +1199,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "已添加，可重新設定": "Added; can be reconfigured",
 "已添加": "Added",
 "正在查詢模型清單…": "Fetching the model list…",
-"每個模型最多送出五次小型請求來確認可用的推理強度（Claude 模型另有幾次能力探測），可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Each model gets up to five small requests to check supported reasoning efforts (Claude models get a few extra capability probes), which the provider may bill. {count} models in total; only those that pass are added.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. {count} models in total; only those that pass are added.",
 "完成後會重新啟動路由器，進行中的對話會短暫重新連線。": " The router then restarts, and active chats reconnect briefly.",
 "目前設有全域 model_context_window = {value}，它會覆蓋各模型的上下文設定。": "A global model_context_window = {value} is set and overrides each model's context.",
 "例如 {value}": "e.g. {value}",
@@ -1319,7 +1328,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "會刪除它的 {count} 個模型：#one": "This deletes its only model:",
 "將用 Claude 訂閱帳號測試以下 {count} 個模型：#one": "This model will be tested with your Claude subscription:",
 "將用「{provider}」實際生圖測試以下 {count} 個模型：#one": "This model will be tested by generating an image with “{provider}”:",
-"每個模型最多送出五次小型請求來確認可用的推理強度（Claude 模型另有幾次能力探測），可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "The model gets up to five small requests to check supported reasoning efforts (Claude models get a few extra capability probes), which the provider may bill. It's added only if it passes.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. It's added only if it passes.",
 "已連接 {count} 個模型，可以再添加。#one": " {count} model connected; you can add more.",
 "已選 {count} 個模型#one": "{count} model selected",
 "將向「{provider}」探測以下 {count} 個模型：#one": "This model will be probed on “{provider}”:",
@@ -2701,6 +2710,20 @@ function usageFamily(item) {
   return modelFamily(model || { upstreamModel: item.model });
 }
 
+function cacheHint(entry) {
+  const info = entry.cacheTrace;
+  const lines = entry.cached == null ? [t("未回報快取讀取")] : [];
+  if (info?.baseline === false) lines.push(t("尚無同對話比較資料"));
+  if (Array.isArray(info?.changes)) {
+    const labels = { route: t("路由變更"), system: t("系統指令變更"), tools: t("工具設定變更"),
+      history: t("歷史前綴變更"), incremental: t("增量請求，無法比對完整歷史") };
+    lines.push(t("與上次請求相隔 {seconds} 秒", { seconds: Math.round(info.gapMs / 1000) }));
+    if (!info.changes.length) lines.push(t("前綴檢查未發現變動"));
+    for (const key of info.changes) if (Object.hasOwn(labels, key)) lines.push(labels[key]);
+  }
+  return lines.join("\n");
+}
+
 function cacheRate(item) {
   const knownInput = item.input - (item.unknownCacheInput || 0);
   return knownInput > 0 && item.cached != null ? item.cached / knownInput : null;
@@ -2824,7 +2847,7 @@ function renderUsage() {
           title: entry.status === "failed" ? (entry.error || null) : null,
           text: entry.status === "completed" ? t("完成") : entry.status === "failed" ? (entry.error || t("失敗")) : t("未完成") })),
         num(entry.hasUsage ? formatTokens(entry.input) : "—"),
-        num(entry.hasUsage ? percent(cacheRate(entry)) : "—"),
+        h("td", { class: "nowrap num", title: cacheHint(entry), text: entry.hasUsage ? percent(cacheRate(entry)) : "—" }),
         num(entry.hasUsage ? formatTokens(entry.output) : "—"),
         firstOutputCell(entry),
         num(formatRequestDuration(entry.durationMs)),
@@ -4922,7 +4945,7 @@ function modelPicker({ onChange, allowConfigured = false, idPattern = MODEL_ID_P
 
 function probeWarning(count, restartNote) {
   return banner("warn", "alert",
-    t("每個模型最多送出五次小型請求來確認可用的推理強度（Claude 模型另有幾次能力探測），可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
+    t("Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
       (restartNote ? t("完成後會重新啟動路由器，進行中的對話會短暫重新連線。") : ""));
 }
 

@@ -10,6 +10,7 @@
 // 直接用 claude-bridge.mjs 的同一份實作。
 
 import {
+  cacheDetails,
   COMPACTION_PROMPT,
   bridgeInputError,
   collectToolDefinitions,
@@ -783,15 +784,15 @@ export function toChatRequest(body, route) {
 
 // ---------------------------------------------------------------- 回應方向
 
-function mapChatUsage(usage) {
+export function mapChatUsage(usage) {
   if (!usage || typeof usage !== "object") return null;
   const input = Number(usage.prompt_tokens) || 0;
   // DeepSeek 以 prompt_cache_hit_tokens 回報快取命中。
-  const cached = Number(usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens) || 0;
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens;
   const output = Number(usage.completion_tokens) || 0;
   return {
     input_tokens: input,
-    input_tokens_details: { cached_tokens: cached },
+    input_tokens_details: cacheDetails(cached),
     output_tokens: output,
     output_tokens_details: { reasoning_tokens: Number(usage.completion_tokens_details?.reasoning_tokens) || 0 },
     total_tokens: Number(usage.total_tokens) || input + output,

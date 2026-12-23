@@ -1146,15 +1146,26 @@ export function randomId(prefix, length) {
   return out.slice(0, length);
 }
 
-function mapUsage(anthropicUsage) {
+// Codex 的 wire schema 要求 cached_tokens 為整數；僅在本機保留「未回報」。
+export const cacheUnknown = Symbol("cacheUnknown");
+export function cacheDetails(value) {
+  const known = (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) &&
+    Number.isSafeInteger(Number(value)) && Number(value) >= 0;
+  const details = { cached_tokens: known ? Number(value) : 0 };
+  if (!known) Object.defineProperty(details, cacheUnknown, { value: true });
+  return details;
+}
+
+export function mapUsage(anthropicUsage) {
   const u = anthropicUsage || {};
   const input = Number(u.input_tokens) || 0;
-  const cached = Number(u.cache_read_input_tokens) || 0;
+  const details = cacheDetails(u.cache_read_input_tokens);
+  const cached = details.cached_tokens;
   const cacheWrite = Number(u.cache_creation_input_tokens) || 0;
   const output = Number(u.output_tokens) || 0;
   return {
     input_tokens: input + cached + cacheWrite,
-    input_tokens_details: { cached_tokens: cached, cache_write_tokens: cacheWrite },
+    input_tokens_details: Object.assign(details, { cache_write_tokens: cacheWrite }),
     output_tokens: output,
     output_tokens_details: {
       reasoning_tokens: Number(u.output_tokens_details?.thinking_tokens) || 0,

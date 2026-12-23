@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.54.1";
+const INSTALLER_VERSION = "1.55.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2158,8 +2158,7 @@ export async function probeChatModel(apiRoot, apiKey, model, log = consoleProbeL
       .then((probe) => ({ probe })).catch((error) => ({ error })),
     fixedEffort
       ? Promise.resolve({ fixed: fixedEffort })
-      : testChatCompletion(apiRoot, apiKey, model, { ...base, reasoning_effort: "low" })
-        .then((probe) => ({ probe })).catch((error) => ({ error })),
+      : probeChatEfforts(apiRoot, apiKey, model, base),
     probeServiceTier((tier) => testChatCompletion(apiRoot, apiKey, model, { ...base, service_tier: tier }), fastLog),
   ]);
 
@@ -2176,22 +2175,40 @@ export async function probeChatModel(apiRoot, apiKey, model, log = consoleProbeL
     log.line(`不支持（HTTP ${toolsRes.probe.status}），這個模型在 Codex 裡只能用文字回答`);
   }
 
-  let efforts = [];
-  log.write("  推理強度控制     ");
-  if (effortRes.fixed) {
-    log.line(`上游模型固定為 ${effortRes.fixed}`);
-  } else if (effortRes.error) {
-    log.line(`暫時無法確認（${describe(effortRes.error)}），使用模型預設`);
-  } else if (effortRes.probe.ok) {
-    efforts = ["low", "medium", "high", ...knownChatExtraEfforts(model)];
-    log.line(`reasoning_effort（${efforts.join("／")}）`);
-  } else {
-    log.line(isTransientProbeStatus(effortRes.probe.status)
-      ? `暫時無法確認（HTTP ${effortRes.probe.status}），使用模型預設`
-      : "不支持，使用模型預設");
+  const efforts = effortRes.efforts || [];
+  if (effortRes.fixed) log.line("  上游模型固定為 " + effortRes.fixed);
+  else {
+    for (const [level, result] of effortRes.results) {
+      log.line("  Chat " + level + "  " + (result.ok ? "接受" : "HTTP " + (result.status || "未知")));
+    }
+    if (!effortRes.validated) log.line("  無效檔位也被接受或無法驗證，僅保留通過的基本與已知檔位。");
+    log.line("  推理強度控制     " + (efforts.length ? "reasoning_effort（" + efforts.join("／") + "）" : "使用模型預設"));
   }
   log.write(fastLog.text());
-  return { supported: true, transient: false, tools, streamOptions, efforts, fastProbe };
+  const transientEfforts = effortRes.results ? EFFORTS.filter(level => {
+    const probe = effortRes.results.get(level);
+    return isTransientProbeStatus(probe.status) || (probe.ok && !efforts.includes(level) &&
+      isTransientProbeStatus(effortRes.results.get("invalid_control").status));
+  }) : [];
+  return { supported: true, transient: false, tools, streamOptions, efforts, fastProbe,
+    ...(transientEfforts.length ? { transientEfforts } : {}) };
+}
+
+// 每個模型最多兩個並行檔位探測，避免一次送出六個請求。
+async function probeChatEfforts(apiRoot, apiKey, model, base) {
+  const results = new Map();
+  const levels = [...EFFORTS, "invalid_control"];
+  for (let i = 0; i < levels.length; i += 2) {
+    const batch = levels.slice(i, i + 2);
+    const replies = await Promise.all(batch.map(reasoning_effort =>
+      testChatCompletion(apiRoot, apiKey, model, { ...base, reasoning_effort })
+        .catch(() => ({ ok: false, status: 0 }))));
+    batch.forEach((level, j) => results.set(level, replies[j]));
+  }
+  const validated = [400, 422].includes(results.get("invalid_control").status);
+  const known = ["low", "medium", "high", ...knownChatExtraEfforts(model)];
+  const efforts = EFFORTS.filter(level => results.get(level).ok && (validated || known.includes(level)));
+  return { results, efforts, validated };
 }
 
 // Chat Completions 的 low／medium／high 以外的檔位。很多閘道照收不存在的 reasoning_effort
@@ -4640,6 +4657,7 @@ function resolveRouteWithPreviousEfforts(outcome, previous) {
   // 模型本身通過了，但個別強度可能因暫時性錯誤沒測到；上次驗過的才補回來。
   const restored = transientEfforts.filter(
     (effort) =>
+      (route.translate !== "chat" || previous?.translate === "chat") &&
       Array.isArray(previous?.efforts) &&
       previous.efforts.includes(effort) &&
       !route.efforts.includes(effort),
@@ -4650,7 +4668,7 @@ function resolveRouteWithPreviousEfforts(outcome, previous) {
   const efforts = EFFORTS.filter(
     (effort) => route.efforts.includes(effort) || restored.includes(effort),
   );
-  return { route: { ...route, efforts }, kept: "efforts", restored };
+  return { route: { ...route, efforts, ...(route.translate === "chat" ? { stripReasoning: false } : {}) }, kept: "efforts", restored };
 }
 
 // 回傳 { route, transient, transientEfforts }：
@@ -4852,7 +4870,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   if (protocol === "chat") {
     const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
     return { route: chat.supported ? { ...chatRouteFor(chat), protocol, autoProtocol: defaultOpenAIProtocol(discovery.apiRoot, model) } : null,
-      transient: chat.transient, transientEfforts: [] };
+      transient: chat.transient, transientEfforts: chat.transientEfforts || [] };
   }
   const probe = await probeModel(discovery.apiRoot, apiKey, model, log);
   if (!probe.supported && !probe.transient && protocol === "auto") {
@@ -4861,7 +4879,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     log.line("  改探 Chat Completions（本機轉譯成 Codex 的 Responses 格式）");
     const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
     if (chat.supported) {
-      return { route: chatRouteFor(chat), transient: false, transientEfforts: [] };
+      return { route: chatRouteFor(chat), transient: false, transientEfforts: chat.transientEfforts || [] };
     }
     log.line(
       chat.transient
@@ -4904,7 +4922,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
       ? "  Responses 端點沒有讓模型看到 Codex 的工具，改探 Chat Completions（本機轉譯）"
       : "  Responses 端點不接受 Codex 的工具格式，改探 Chat Completions（本機轉譯）");
     const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
-    if (chat.supported) return { route: chatRouteFor(chat), transient: false, transientEfforts: [] };
+    if (chat.supported) return { route: chatRouteFor(chat), transient: false, transientEfforts: chat.transientEfforts || [] };
     log.line("  Chat Completions 也不可用，沿用 Responses；帶工具的對話可能會被上游拒絕。");
   }
   log.write(fastLog.text());
@@ -4996,7 +5014,7 @@ async function install(preset = null) {
     }
     console.log(`API 根地址：${discovery.apiRoot}`);
     selectedModels = preset ? preset.models : await selectModels(discovery.models);
-    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；同時最多探測 ${probeConcurrency()} 個模型。`);
+    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；Chat 另有五檔與無效值對照等探測，可能計費；同時最多探測 ${probeConcurrency()} 個模型。`);
     if (!preset && !(await confirm("是否繼續進行能力探測？", true))) {
       fail("已在修改配置前取消安裝。" );
     }
@@ -6304,7 +6322,7 @@ async function addProvider() {
     const prefixed = selectedModels.length > 0 && selectedModels.every((model) => model.includes("/"));
     const id = prefixed ? suggestProviderId(baseUrl, takenIds) : await askProviderId(baseUrl, takenIds);
     if (prefixed) console.log(`所選模型已有前綴，保留模型原名；供應商 ID 自動設為「${id}」。`);
-    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；同時最多探測 ${probeConcurrency()} 個模型。`);
+    console.log(`\n每個選中的模型最多會執行五次小型 Responses API 探測；Chat 另有五檔與無效值對照等探測，可能計費；同時最多探測 ${probeConcurrency()} 個模型。`);
     if (!(await confirm("是否繼續進行能力探測？", true))) fail("已在修改配置前取消。");
     const outcomes = await probeModelsInParallel(selectedModels,
       (model, log) => buildRouteForModel(discovery, apiKey, model, log, id));

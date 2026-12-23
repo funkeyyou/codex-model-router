@@ -287,7 +287,7 @@ DeepSeek、通义千问、GLM、Kimi、Gemini 的 OpenAI 兼容接口、Ollama�
 
 - **工具呼叫**：上游收不收 `tools` 参数。不收的模型在 Codex 里只能用文字回答，历史里的
   工具呼叫与结果会改成文字给它看。
-- **推理强度**：上游收不收 `reasoning_effort`。收的话 Codex 里可选 low／medium／high。
+- **推理强度**：逐一测试 low／medium／high／xhigh／max，另发无效值做对照。若无法验证，仅开启通过的基本档位及已知支持的额外档位。探测可能计费。
 - **用量**：上游收不收 `stream_options`。不收的网关不会反馈用量，Codex 显示的上下文用量会比较不准。
 
 转译时的几个规则：

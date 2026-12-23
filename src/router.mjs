@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
+  cacheUnknown,
   toAnthropicRequest,
   bridgeAnthropicStream,
   buildClaudeRefusalContinueRequest,
@@ -1409,6 +1410,42 @@ function usageContext({ requestHeaders, model, route, provider, transport, backg
   };
 }
 
+// 只保留最近成功請求的摘要；日誌只寫比較結果，不寫摘要或訊息。
+const cacheBaselines = new Map();
+export function traceCache(ctx, protocol, body) {
+  if (!ctx?.thread || ctx.backgroundKind || settings.usageLog === false) return;
+  const items = body.messages ?? body.input ?? [];
+  const list = Array.isArray(items) ? items : [items];
+  const system = [body.instructions, body.system];
+  const history = [];
+  for (const item of list) {
+    if (["system", "developer"].includes(item?.role)) system.push(item);
+    history.push(historyDigest(item ?? null));
+  }
+  const key = historyDigest([ctx.thread, ctx.comboRole]);
+  const previous = cacheBaselines.get(key);
+  const snapshot = {
+    route: historyDigest([protocol, ctx.provider, ctx.model, body.model, body.prompt_cache_key]),
+    system: historyDigest(system), tools: historyDigest([body.tools, body.tool_choice, body.parallel_tool_calls]),
+    size: history.length, prefix: historyDigest(history), at: Date.now(),
+  };
+  const changes = [];
+  if (previous) {
+    for (const part of ["route", "system", "tools"]) {
+      if (previous[part] !== snapshot[part]) changes.push(part);
+    }
+    if (body.previous_response_id) changes.push("incremental");
+    else if (previous.size > history.length || previous.prefix !== historyDigest(history.slice(0, previous.size))) changes.push("history");
+  }
+  ctx.cacheTrace = previous ? { changes, gapMs: snapshot.at - previous.at } : { baseline: false };
+  ctx.commitCache = () => {
+    if (cacheBaselines.get(key)?.at > snapshot.at) return;
+    cacheBaselines.delete(key);
+    cacheBaselines.set(key, snapshot);
+    if (cacheBaselines.size > 256) cacheBaselines.delete(cacheBaselines.keys().next().value);
+  };
+}
+
 const usageNumber = (value) => (Number.isFinite(Number(value)) && Number(value) >= 0 ? Math.round(Number(value)) : 0);
 
 // 輸出 TPS 沿用 vLLM、NVIDIA genai-perf、llmperf 與 tokps 的單次請求定義：
@@ -1703,12 +1740,15 @@ export function usageRecord(context, event, now = Date.now()) {
     ...httpTiming(context, firstOutputAt),
     outputTps: measurable ? (windowTokens - 1) * 1000 / generationMs : null,
     input: usageNumber(usage?.input_tokens),
-    cached: usageNumber(usage?.input_tokens_details?.cached_tokens),
+    cached: !usage?.input_tokens_details?.[cacheUnknown] && Number.isFinite(usage?.input_tokens_details?.cached_tokens) &&
+      usage.input_tokens_details.cached_tokens >= 0
+      ? usageNumber(usage.input_tokens_details.cached_tokens) : null,
+    ...(context.cacheTrace ? { cacheTrace: context.cacheTrace } : {}),
     cacheWrite: usageNumber(usage?.input_tokens_details?.cache_write_tokens),
     output,
     reasoning,
     hasUsage: Boolean(usage),
-    // ACP metadata stays local. The chat bridge normalizes missing cache counts to zero on the wire.
+    // ACP metadata stays local.
     ...acp,
     ...(status === "failed" && event.response?.error?.code ? { error: String(event.response.error.code).slice(0, 80) } : {}),
   };
@@ -1773,6 +1813,8 @@ export function recordUsageEvent(context, event) {
   }
   const record = usageRecord(context, event);
   if (!record) return;
+  if (record.status === "completed") context.commitCache?.();
+  delete context.commitCache;
   context.recorded = true;
   stats.usageRecords += 1;
   try {
@@ -5505,6 +5547,7 @@ export async function fetchModelUpstream(
         return oversizeResponse(anthropicBody.length);
       }
       const sendAnthropic = async (payload, payloadBody) => {
+        traceCache(meta.history.usage, "messages", payload);
         if (route.transport === "claude-cli") {
           const { fetchClaudeCli } = await import("./claude-cli.mjs");
           const translated = await fetchClaudeCli(payload, {
@@ -5596,6 +5639,7 @@ export async function fetchModelUpstream(
       meta.chatRequest = chatRequest;
       stats.chatTranslatedRequests += 1;
       if (parallelToolCallsRejectedRoutes.has(route.pickerSlug)) delete chatRequest.parallel_tool_calls;
+      traceCache(meta.history.usage, "chat", chatRequest);
       const chatBody = Buffer.from(JSON.stringify(chatRequest));
       if (upstreamRequestTooLarge(chatBody.length)) {
         return oversizeResponse(chatBody.length);
@@ -5636,6 +5680,7 @@ export async function fetchModelUpstream(
         void translated.body?.cancel().catch(() => {});
         delete chatRequest.parallel_tool_calls;
         stats.parallelToolCallsRetries += 1;
+        traceCache(meta.history.usage, "chat", chatRequest);
         translated = await sendChatBody(Buffer.from(JSON.stringify(chatRequest)));
         if (translated.ok) parallelToolCallsRejectedRoutes.add(route.pickerSlug);
       }
@@ -5685,6 +5730,7 @@ export async function fetchModelUpstream(
     const persistent = nativePersistent(route) && carriesPersistentEffort(nativeReq) ? { original: nativeReq } : null;
     const upstream = await sendNativeResponses(outboundBody, persistent);
     nativeReq = persistent?.sent ?? nativeReq;
+    traceCache(meta.history.usage, "responses", nativeReq);
     stats.lastCustomStatus = upstream.status;
     if (upstream.status === 400 || upstream.status === 422 || upstream.status === 502) {
       const text = await upstream.text();
@@ -5701,6 +5747,7 @@ export async function fetchModelUpstream(
         if (!rectified.applied && hasEncryptedTask) return unreadableAgentTaskResponse();
         if (rectified.applied) {
           stats.opaqueStateRectifications += 1;
+          traceCache(meta.history.usage, "responses", rectified.body);
           const retried = await sendNativeResponses(Buffer.from(JSON.stringify(rectified.body)));
           stats.lastCustomStatus = retried.status;
           if (retried.ok) return wrapNativeResponsesUpstream(retried, { functions, xaiRestoreMap, xaiNormalize: isXai });
@@ -5751,6 +5798,7 @@ export async function fetchModelUpstream(
     redirect: "manual",
     signal,
   });
+  traceCache(meta.history.usage, "responses", outboundBodyObject);
   let upstream = await sendOfficial(
     effectiveBody === body && bodyBuffer ? bodyBuffer : Buffer.from(JSON.stringify(outboundBodyObject)),
   );
@@ -5765,6 +5813,7 @@ export async function fetchModelUpstream(
       if (!rectified.applied && hasEncryptedTask) return unreadableAgentTaskResponse();
       if (rectified.applied) {
         stats.opaqueStateRectifications += 1;
+        traceCache(meta.history.usage, "responses", rectified.body);
         upstream = await sendOfficial(Buffer.from(JSON.stringify(rectified.body)));
         stats.lastOfficialStatus = upstream.status;
         recordOfficialQuotaHeaders(requestHeaders, upstream.headers);
@@ -6990,6 +7039,7 @@ async function tryUpstreamWebSocketTurn(
     outgoing.input = sanitized.input;
     outgoing = plaintextAgentPayloads(outgoing);
     outgoing.type = "response.create";
+    traceCache(history.usage, "responses", outgoing);
     return outgoing;
   };
 

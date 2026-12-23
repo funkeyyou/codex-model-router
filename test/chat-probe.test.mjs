@@ -9,7 +9,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { loadPayloads } from "./helpers/payloads.mjs";
 
-const { installer, router } = await loadPayloads();
+const { installer, router, bridge, chat } = await loadPayloads();
 const delta = (value, finish = null) => ({ choices: [{ index: 0, delta: value, finish_reason: finish }] });
 const chatRoute = {
   pickerSlug: "custom/deepseek-chat", upstreamModel: "deepseek-chat", displayName: "api/deepseek-chat",
@@ -33,6 +33,7 @@ async function fakeGateway(t, behavior = {}) {
     if (behavior.status) return reject(behavior.status);
     if (behavior.rejectStreamOptions && body.stream_options) return reject(400);
     if (behavior.rejectTools && body.tools) return reject(400);
+    if (behavior.reject?.includes(body.reasoning_effort)) return reject(422);
     if (behavior.rejectEffort && body.reasoning_effort) return reject(400);
     if (behavior.rejectInvalidTier && body.service_tier && body.service_tier !== "priority") return reject(400);
     response.writeHead(200, { "content-type": "text/event-stream" });
@@ -65,8 +66,15 @@ test("探測：已知支援 xhigh 的模型（gemini-4-hydrogen）額外加入�
   assert.deepEqual((await installer.probeChatModel(gateway.apiRoot, "key", "gemini-4-helium", silent)).efforts,
     ["low", "medium", "high"]);
   assert.deepEqual(installer.knownChatExtraEfforts("google/Gemini-4-Hydrogen"), ["xhigh"]);
-  assert.ok(!gateway.requests.some((request) => ["xhigh", "max"].includes(request.body?.reasoning_effort)),
-    "閘道多半照收不存在的檔位，不靠探測判斷 xhigh／max");
+  assert.ok(gateway.requests.some(({ body }) => body.reasoning_effort === "invalid_control"));
+});
+
+test("Chat 五檔獨立探測：拒絕 low 仍可啟用 max，無效對照被拒才信任額外檔位", async t => {
+  const server = await fakeGateway(t, { reject: ["invalid_control", "low"] });
+  const result = await installer.probeChatModel(server.apiRoot, "key", "deepseek/test", silent);
+  assert.deepEqual(result.efforts, ["medium", "high", "xhigh", "max"]);
+  assert.deepEqual(server.requests.map(r => r.body.reasoning_effort).filter(Boolean).sort(),
+    ["high", "invalid_control", "low", "max", "medium", "xhigh"]);
 });
 
 test("模型名稱含獨立檔位時，新增及更新時隱藏檔位，轉送時保留摘要設定", async (t) => {
@@ -169,4 +177,36 @@ test("目錄項目：Chat Completions 路由用一般函式工具，其他路由
   assert.equal("tool_mode" in chatEntry, false);
   const plainEntry = installer.customCatalogEntry(templates, { ...chatRoute, translate: undefined, contextWindow: 65536 }, 0);
   assert.equal(plainEntry.tool_mode, "code_mode_only");
+});
+
+test("Chat max 原樣送出，快取缺值不等於零", () => {
+  const route = { ...chatRoute, efforts: ["high", "max"] };
+  assert.equal(chat.toChatRequest({ input: "hi", reasoning: { effort: "max" } }, route).request.reasoning_effort, "max");
+  const read = usage => router.usageRecord({ startedAt: 0 }, { type: "response.completed", response: { usage } }).cached;
+  assert.deepEqual(JSON.parse(JSON.stringify(chat.mapChatUsage({}))).input_tokens_details, { cached_tokens: 0 });
+  for (const count of [undefined, null, 0, 123]) {
+    assert.equal(read(chat.mapChatUsage({ prompt_cache_hit_tokens: count })), count ?? null);
+    assert.equal(read(chat.mapChatUsage({ prompt_tokens_details: { cached_tokens: count } })), count ?? null);
+    assert.equal(read(bridge.mapUsage({ cache_read_input_tokens: count })), count ?? null);
+    assert.equal(read({ input_tokens_details: { cached_tokens: count } }), count ?? null);
+  }
+});
+
+test("快取前綴只與同對話成功請求比較，忽略背景與失敗，記錄不含原文", () => {
+  const body = { model: "test", messages: ["secret"], tools: ["lookup"], system: "private" };
+  function trace(extra = {}, overrides = {}) {
+    const ctx = { thread: "t1", provider: "a", ...overrides };
+    router.traceCache(ctx, "chat", { ...body, ...extra });
+    return ctx;
+  }
+  const first = trace();
+  assert.equal(first.cacheTrace.baseline, false);
+  first.commitCache();
+  assert.deepEqual(trace({ messages: ["secret", "b"] }).cacheTrace.changes, []);
+  assert.deepEqual(trace({ messages: ["b"] }).cacheTrace.changes, ["history"]);
+  assert.deepEqual(trace({ tools: [], system: "new" }, { provider: "b" }).cacheTrace.changes, ["route", "system", "tools"]);
+  assert.equal(trace({}, { thread: "t2" }).cacheTrace.baseline, false);
+  assert.equal(trace({}, { backgroundKind: "prediction" }).cacheTrace, undefined);
+  assert.deepEqual(trace().cacheTrace.changes, []);
+  assert.doesNotMatch(JSON.stringify(trace().cacheTrace), /secret|private|lookup|[a-f0-9]{32}/);
 });
