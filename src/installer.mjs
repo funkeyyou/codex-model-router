@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.55.0";
+const INSTALLER_VERSION = "1.56.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2075,7 +2075,7 @@ export async function probeCodexToolShapes(send, log = consoleProbeLog) {
       log.line("支持");
       return "supported";
     }
-    if (result.status === 400 || result.status === 422) {
+    if ([400, 404, 405, 422, 501].includes(result.status)) {
       log.line(`不支持（HTTP ${result.status}）`);
       return "unsupported";
     }
@@ -4872,6 +4872,34 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     return { route: chat.supported ? { ...chatRouteFor(chat), protocol, autoProtocol: defaultOpenAIProtocol(discovery.apiRoot, model) } : null,
       transient: chat.transient, transientEfforts: chat.transientEfforts || [] };
   }
+  // Responses 先驗證 Codex 實際工具形狀。這個請求若已被拒絕或模型完全沒看到工具，
+  // 就不必再浪費 low／medium／high／xhigh／max 的推理檔位探測。
+  let earlyShapes = null;
+  if (protocol === "auto" || protocol === "responses") {
+    const shapeLog = bufferedProbeLog();
+    earlyShapes = await probeCodexToolShapes(
+      (extra) => testResponse(discovery.apiRoot, apiKey, model, null, extra), shapeLog,
+    );
+    log.write(shapeLog.text());
+    if (earlyShapes === "unsupported" || earlyShapes === "ignored") {
+      log.line(earlyShapes === "ignored"
+        ? "  Responses 端點沒有讓模型看到 Codex 的工具，改探 Chat Completions（本機轉譯）"
+        : "  Responses 端點不接受 Codex 的工具格式，改探 Chat Completions（本機轉譯）");
+      if (protocol === "auto") {
+        const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
+        if (chat.supported) return { route: chatRouteFor(chat), transient: false, transientEfforts: chat.transientEfforts || [] };
+        log.line("  Chat Completions 也不可用，跳過這個模型。");
+        return { route: null, transient: chat.transient, transientEfforts: [] };
+      }
+      await testResponse(discovery.apiRoot, apiKey, model, null, {
+        input: "Call report_status exactly once.", tools: [{ type: "function", ...CHAT_PROBE_TOOL.function }],
+        tool_choice: "required", max_output_tokens: 1024,
+      }).catch(() => ({ ok: false, status: 0 }));
+      log.line("Responses 工具呼叫未通過，沒有切換至 Chat。");
+      return { route: null, transient: false, transientEfforts: [] };
+    }
+  }
+
   const probe = await probeModel(discovery.apiRoot, apiKey, model, log);
   if (!probe.supported && !probe.transient && protocol === "auto") {
     // 只有 /chat/completions 的模型（DeepSeek、通義千問、GLM、Kimi、Ollama、vLLM 等）
@@ -4910,13 +4938,11 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     return { route: { ...route, efforts: probe.efforts, stripReasoning: probe.stripReasoning },
       transient: false, transientEfforts: probe.transientEfforts || [] };
   }
-  const shapeLog = bufferedProbeLog();
   const fastLog = bufferedProbeLog();
-  const [shapes, fastProbe] = await Promise.all([
-    probeCodexToolShapes((extra) => testResponse(discovery.apiRoot, apiKey, model, probeEffort, extra), shapeLog),
-    probeServiceTier((tier) => testResponse(discovery.apiRoot, apiKey, model, probeEffort, { service_tier: tier }), fastLog),
-  ]);
-  log.write(shapeLog.text());
+  const fastProbe = await probeServiceTier(
+    (tier) => testResponse(discovery.apiRoot, apiKey, model, probeEffort, { service_tier: tier }), fastLog,
+  );
+  const shapes = earlyShapes;
   if (shapes === "unsupported" || shapes === "ignored") {
     log.line(shapes === "ignored"
       ? "  Responses 端點沒有讓模型看到 Codex 的工具，改探 Chat Completions（本機轉譯）"
