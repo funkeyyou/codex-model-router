@@ -400,7 +400,7 @@ test("管理頁腳本可編譯，且符合 CSP：無行內事件、無 style 屬
   jobTypes.add("update");
   jobTypes.add("apply-update");
   assert.deepEqual([...jobTypes].sort(), ["add-backup-key", "add-models", "add-provider", "antigravity-add", "antigravity-cli-install", "antigravity-cli-update", "apply-update", "chatgpt-login", "claude-cli-add", "claude-cli-install",
-    "claude-cli-login", "claude-cli-update", "connect-claude-desktop", "connect-codex", "detect-fast", "edit-model", "edit-provider", "imagegen-disable", "imagegen-setup", "install", "install-antigravity", "install-claude", "remove-backup-key", "remove-models",
+    "claude-cli-login", "claude-cli-update", "connect-claude-desktop", "connect-codex", "detect-fast", "detect-websocket", "edit-model", "edit-provider", "imagegen-disable", "imagegen-setup", "install", "install-antigravity", "install-claude", "remove-backup-key", "remove-models",
     "remove-provider", "reorder-models", "repair-models", "restart-desktop", "restart-router", "restore-claude-desktop", "save-combo",
     "set-background-model", "set-classic-subagents", "set-claude-desktop", "set-claude-refusal-auto-continue", "set-default-subagent", "set-global-context", "set-gpt-instruct",
     "set-hidden-models", "set-keysmith", "set-official-model-visibility", "set-privacy-filter", "set-quota-mode",

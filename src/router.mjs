@@ -1267,6 +1267,12 @@ const stats = {
   upstreamWebSocketReplays: 0,
   upstreamWebSocketFallbacks: 0,
   upstreamWebSocketCooldowns: 0,
+  customWebSocketConnects: 0,
+  customWebSocketTurns: 0,
+  customWebSocketIncremental: 0,
+  customWebSocketReplays: 0,
+  customWebSocketFallbacks: 0,
+  customWebSocketCooldowns: 0,
   imagesSaved: 0,
   imageRequests: 0,
   arkImageRequests: 0,
@@ -3856,10 +3862,15 @@ export async function streamUpstream(upstream, response, history = null, respons
 // 單把 Key 的一次請求。上游回 401／403 時重讀這把 Key（可能剛在管理頁換過）；
 // 只有內容真的變了才重送，Key 本身無效時不會白白多打一次。
 async function fetchWithKeySlot(provider, slot, target, headers, body, signal, {
-  route, headerBuilder = buildCustomHeaders, usage, persistent,
+  route, headerBuilder = buildCustomHeaders, usage, persistent, webSocket = null,
 }) {
   const send = (apiKey, builder = headerBuilder) => {
-    const submit = (payload = body) => sendCustomRequest(usage, target, builder(headers, apiKey, target), payload, signal);
+    const submit = async (payload = body) => {
+      const outgoing = builder(headers, apiKey, target);
+      // WebSocket 沒接手（未啟用、冷卻中、連不上）時回 null，且上游沒有任何輸出送到 Codex。
+      return (webSocket && await sendCustomWebSocket(webSocket, target, outgoing, payload, signal, usage))
+        || sendCustomRequest(usage, target, outgoing, payload, signal);
+    };
     if (!persistent) return submit();
     const key = createHash("sha256").update(JSON.stringify([
       provider.id, provider.apiRoot, target.pathname, route.upstreamModel, apiKey,
@@ -5717,13 +5728,16 @@ export async function fetchModelUpstream(
     }
     const sendNativeResponses = async (reqBuf, persistent) => {
       if (upstreamRequestTooLarge(reqBuf.length)) return oversizeResponse(reqBuf.length);
+      const webSocket = route.webSocket === true && upstreamWebSocketEnabled && meta.upstreamState &&
+        !compactEndpoint && nativeReq.stream === true
+        ? { state: meta.upstreamState, provider, model: route.upstreamModel, chain: route.webSocketProbe === "supported" } : null;
       return fetchCustom(
         provider,
         compactEndpoint ? new URL(provider.apiRoot + "/responses") : targetUrl(true, incomingUrl, provider),
         requestHeaders,
         reqBuf,
         signal,
-        { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage, persistent },
+        { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage, persistent, webSocket },
       );
     };
     const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
@@ -6853,6 +6867,300 @@ function streamBridgeFor(meta) {
   return meta.translate === "chat" ? bridgeChatStream : bridgeAnthropicStream;
 }
 
+// --- 自訂 Responses 路由的上游 WebSocket ----------------------------------------
+//
+// route.webSocket 開啟時，在選好 Key 之後以 WebSocket 取代 HTTP POST。上游事件轉回 SSE 形狀的
+// Response，歷史、工具轉換、錯誤處理、Key 輪替與用量統計都沿用 HTTP 那一套。
+//
+// 增量不看 Codex 給的 previous_response_id，而是比對實際要送出的內容：這次的 input 必須以
+// 「上次送出的 input＋上次的輸出」開頭，才只送後面新增的項目；任何一項不同（壓縮、圖片縮減、
+// 切換模型、編輯訊息）就送完整歷史。因此最壞情況只是多傳資料，不會讓模型看到錯的前文。
+// 有些閘道會默默忽略 previous_response_id，所以只有探測時確認能接續的路由（chain）才送增量。
+//
+// 冷卻狀態依供應商分開記，與官方的上游 WebSocket 互不影響。
+const customWebSocketBeta = "responses_websockets=2026-02-06";
+const customWebSocketHandshakeMs = 10_000;
+// 電腦睡眠或 NAT 逾時後，舊連線可能早就斷了卻沒有通知；閒置太久就重連。OpenAI 單條連線上限 60 分鐘。
+const customWebSocketIdleMs = 5 * 60 * 1000;
+const customWebSocketMaxAgeMs = 55 * 60 * 1000;
+// 與 fetch 的 bodyTimeout 相同：這麼久沒有任何事件就視為中斷。
+const customWebSocketSilenceMs = 5 * 60 * 1000;
+const customWebSocketHealth = new Map();
+
+// null、空陣列與欄位順序不影響語意；id 與 status 由上游產生，Codex 重送時不一定帶上。
+function canonicalInputValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalInputValue);
+  if (!value || typeof value !== "object") return value;
+  const result = {};
+  for (const key of Object.keys(value).sort()) {
+    const entry = value[key];
+    if (entry == null || (Array.isArray(entry) && entry.length === 0)) continue;
+    result[key] = canonicalInputValue(entry);
+  }
+  return result;
+}
+
+export function inputItemDigest(item) {
+  let value = item;
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    const { id: _id, status: _status, ...rest } = item;
+    value = canonicalInputValue(rest);
+    if (item.type === "function_call" && typeof item.arguments === "string") {
+      // 工具名稱轉換會重新序列化參數，只有空白或跳脫不同時仍是同一次呼叫。
+      try { value.arguments = JSON.stringify(JSON.parse(item.arguments)); } catch {}
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(value) ?? "").digest("base64");
+}
+
+function customWebSocketCoolingDown(key) {
+  const health = customWebSocketHealth.get(key);
+  if (!health?.until) return false;
+  if (Date.now() < health.until) return true;
+  customWebSocketHealth.delete(key);
+  return false;
+}
+
+function noteCustomWebSocketFailure(key, providerId) {
+  const health = customWebSocketHealth.get(key) || { streak: 0, until: 0 };
+  health.streak += 1;
+  if (health.streak >= upstreamWebSocketFailureThreshold) {
+    health.until = Date.now() + upstreamWebSocketCooldownMs;
+    stats.customWebSocketCooldowns += 1;
+    process.stderr.write(`model-router-upstream-ws-cooldown:${providerId} 連續 ${health.streak} 次失敗，暫停 ${Math.round(upstreamWebSocketCooldownMs / 1000)} 秒內的上游 WebSocket 嘗試\n`);
+  }
+  customWebSocketHealth.set(key, health);
+}
+
+// 使用內建 WebSocket：與 fetch 共用全域 dispatcher，NODE_USE_ENV_PROXY 的代理設定同樣適用。
+function openCustomWebSocket(target, headers, signal) {
+  const url = new URL(target);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  const handshake = Object.fromEntries(headers);
+  delete handshake.accept;
+  delete handshake["content-type"];
+  handshake["openai-beta"] = customWebSocketBeta;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const socket = new WebSocket(url, { headers: handshake });
+    const session = {
+      closed: false, openedAt: Date.now(), lastUsedAt: Date.now(), previous: null, onEvent: null, onClosed: null,
+      send(payload) {
+        if (session.closed || socket.readyState !== WebSocket.OPEN) {
+          throw Object.assign(new Error("上游 WebSocket 不可寫"), { code: "ECONNRESET" });
+        }
+        socket.send(JSON.stringify(payload));
+      },
+      destroy() {
+        session.closed = true;
+        session.onEvent = session.onClosed = null;
+        try { socket.close(); } catch {}
+      },
+    };
+    let opened = false;
+    const settle = (error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (!error) { opened = true; resolve(session); return; }
+      session.destroy();
+      reject(error);
+    };
+    const onAbort = () => settle(signal.reason);
+    const timer = setTimeout(() => settle(Object.assign(new Error("上游 WebSocket 握手逾時"), { code: "ETIMEDOUT" })),
+      customWebSocketHandshakeMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const onClosed = (event) => {
+      if (session.closed) return;
+      session.closed = true;
+      const detail = Number.isInteger(event?.code) ? `（代碼 ${event.code}）` : "";
+      const error = Object.assign(new Error(opened ? `上游 WebSocket 連線結束${detail}` : "上游 WebSocket 握手失敗"), { code: "ECONNRESET" });
+      if (!opened) settle(error);
+      else session.onClosed?.(error);
+    };
+    socket.addEventListener("open", () => { if (!session.closed) settle(); });
+    socket.addEventListener("error", onClosed);
+    socket.addEventListener("close", onClosed);
+    socket.addEventListener("message", ({ data }) => {
+      if (typeof data !== "string") return;
+      let event;
+      try { event = JSON.parse(data); } catch { return; }
+      session.onEvent?.(event, data);
+    });
+  });
+}
+
+// 送出一輪。開始輸出前就能判斷的結果直接回報：retry（接續失效或連線到期，可安全重送）、
+// 帶 HTTP 狀態碼的錯誤（交給 Key 輪替與錯誤處理）；其餘以 SSE 串流回傳。
+function runCustomWebSocketTurn(session, payload, digests, signal) {
+  return new Promise((resolve, reject) => {
+    const encoder = new TextEncoder();
+    const held = [];
+    let outputItems = [];
+    let controller = null;
+    let done = false;
+    let silence = null;
+    const stop = () => {
+      done = true;
+      clearTimeout(silence);
+      signal?.removeEventListener("abort", onAbort);
+      session.onEvent = session.onClosed = null;
+      session.lastUsedAt = Date.now();
+    };
+    const abandon = (error) => {
+      if (done) return;
+      stop();
+      session.destroy();
+      if (controller) controller.error(error);
+      else reject(error);
+    };
+    const onAbort = () => {
+      try { session.send({ type: "response.cancel" }); } catch {}
+      abandon(signal.reason);
+    };
+    const touch = () => {
+      clearTimeout(silence);
+      silence = setTimeout(() => abandon(Object.assign(new Error("上游 WebSocket 太久沒有回應"), { code: "ETIMEDOUT" })),
+        customWebSocketSilenceMs);
+    };
+    const write = (event, raw) => {
+      const data = /[\r\n]/.test(raw) ? JSON.stringify(event) : raw;
+      controller.enqueue(encoder.encode(`event: ${event.type}\ndata: ${data}\n\n`));
+    };
+    const respond = () => {
+      const body = new ReadableStream({
+        start(value) { controller = value; },
+        cancel() { if (!done) { stop(); session.destroy(); } },
+      });
+      for (const [event, raw] of held.splice(0)) write(event, raw);
+      resolve({ response: new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }) });
+    };
+    session.onClosed = abandon;
+    session.onEvent = (event, raw) => {
+      touch();
+      const type = String(event?.type || "");
+      // codex.rate_limits 等協定事件描述的是中轉站自己的帳號，不能顯示成使用者的官方額度。
+      if (type !== "error" && !type.startsWith("response.")) return;
+      if (!controller) {
+        const error = event.error || event.response?.error || {};
+        if (type === "error" || type === "response.failed") {
+          if (payload.previous_response_id && (error.code === "previous_response_not_found" ||
+              error.param === "previous_response_id" || String(error.message || "").includes("previous_response_id"))) {
+            stop();
+            resolve({ retry: true });
+            return;
+          }
+          if (error.code === "websocket_connection_limit_reached") {
+            stop();
+            session.destroy();
+            resolve({ retry: true });
+            return;
+          }
+        }
+        const status = event.status ?? event.status_code;
+        if (type === "error" && Number.isInteger(status) && status >= 400 && status <= 599) {
+          stop();
+          const headers = new Headers({ "content-type": "application/json" });
+          const retryAfter = event.headers?.["retry-after"];
+          if (typeof retryAfter === "string" || typeof retryAfter === "number") headers.set("retry-after", String(retryAfter));
+          resolve({ response: new Response(JSON.stringify({ error }), { status, headers }) });
+          return;
+        }
+        if (type === "response.created" || type === "response.queued") {
+          held.push([event, raw]);
+          return;
+        }
+        respond();
+      }
+      write(event, raw);
+      if (type === "response.output_item.done" && event.item) outputItems.push(event.item);
+      const finished = type === "response.completed" || type === "response.incomplete";
+      if (!finished && type !== "response.failed" && type !== "error") return;
+      if (finished && digests && typeof event.response?.id === "string" && event.response.id) {
+        // 與 rememberHistoryEvent 保存的輸出一致，下一輪重建的歷史才對得上。
+        if (event.response.output?.length) outputItems = event.response.output;
+        session.previous = { id: event.response.id, digests: [...digests, ...outputItems
+          .filter((item) => item && typeof item === "object" && (item.type !== "reasoning" || item.encrypted_content))
+          .map(inputItemDigest)] };
+      }
+      stop();
+      controller.close();
+    };
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    touch();
+    try { session.send(payload); } catch (error) { abandon(error); }
+  });
+}
+
+async function sendCustomWebSocket({ state, provider, model, chain }, target, headers, body, signal, usage) {
+  const health = `${provider.id}\0${provider.apiRoot}`;
+  if (customWebSocketCoolingDown(health) || (state.customRetry?.key === health && state.customRetry.at > Date.now())) return null;
+  const request = JSON.parse(Buffer.from(body).toString("utf8"));
+  const digests = Array.isArray(request.input) ? request.input.map(inputItemDigest) : null;
+  const sessionKey = historyDigest([health, String(target), model, headers.get("authorization"), headers.get("user-agent")]);
+  const giveUp = (error) => {
+    if (signal?.aborted) throw error;
+    state.customSession = null;
+    state.customRetry = { key: health, at: Date.now() + upstreamWebSocketRetryMs };
+    stats.customWebSocketFallbacks += 1;
+    noteCustomWebSocketFailure(health, provider.id);
+    recordRouterError(error, { transport: "upstream-websocket", route: "custom", model: usage?.model, provider }, false);
+    return null;
+  };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let session = state.customSession;
+    const now = Date.now();
+    if (session && (session.closed || session.key !== sessionKey || now - session.lastUsedAt > customWebSocketIdleMs ||
+        now - session.openedAt > customWebSocketMaxAgeMs)) {
+      session.destroy();
+      session = state.customSession = null;
+    }
+    const reused = Boolean(session);
+    if (!session) {
+      try {
+        session = await openCustomWebSocket(target, headers, signal);
+      } catch (error) {
+        return giveUp(error);
+      }
+      session.key = sessionKey;
+      state.customSession = session;
+      stats.customWebSocketConnects += 1;
+    }
+    const previous = session.previous;
+    session.previous = null;
+    const incremental = chain && attempt === 0 && previous && digests && digests.length > previous.digests.length &&
+      previous.digests.every((digest, index) => digest === digests[index]);
+    const payload = { ...request, type: "response.create" };
+    if (incremental) {
+      payload.previous_response_id = previous.id;
+      payload.input = request.input.slice(previous.digests.length);
+    }
+    let outcome;
+    try {
+      outcome = await runCustomWebSocketTurn(session, payload, digests, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // 閒置連線可能剛好被上游關閉：還沒收到任何事件，換一條新連線重送一次。
+      if (reused && attempt === 0 && error?.code === "ECONNRESET") continue;
+      giveUp(error);
+      // 等了五分鐘都沒有回應時，上游可能仍在處理，不自動用 HTTP 再送一次。
+      if (error?.code === "ETIMEDOUT") throw error;
+      return null;
+    }
+    if (outcome.retry) continue;
+    customWebSocketHealth.delete(health);
+    stats.customWebSocketTurns += 1;
+    if (incremental) stats.customWebSocketIncremental += 1;
+    else if (reused || attempt > 0) stats.customWebSocketReplays += 1;
+    if (usage) {
+      usage.transport = "upstream-websocket";
+      delete usage.httpAttempts;
+    }
+    return outcome.response;
+  }
+  return giveUp(new Error("上游 WebSocket 連續要求重送"));
+}
+
 function recordClaudeBridgeFailure(event, meta) {
   // Chat 轉譯在串流中產生的失敗（例如工具參數無法解析）只會回給 Codex，
   // 不會經過 HTTP 錯誤路徑；這裡補記一筆，管理頁「最近的錯誤」與診斷包才看得到。
@@ -7211,7 +7519,8 @@ export async function handleWebSocketResponseInner(
   );
   if (captureId) captureWrite(captureId, "request.json", JSON.stringify(body, null, 2));
   const stopHeartbeat = startWebSocketHeartbeat(socket);
-  const meta = { connectionNamespace: connectionState?.connectionNamespace ?? null, transport: "websocket", startedAt };
+  const meta = { connectionNamespace: connectionState?.connectionNamespace ?? null, transport: "websocket", startedAt,
+    upstreamState: connectionState };
   try {
     const upstream = await fetchModelUpstream(
       request.headers,
@@ -7467,6 +7776,8 @@ function handleWebSocketUpgrade(request, socket, head) {
     activeAbortController?.abort();
     connectionState.session?.destroy();
     connectionState.session = null;
+    connectionState.customSession?.destroy();
+    connectionState.customSession = null;
   };
   socket.on("close", teardown);
   socket.on("error", teardown);

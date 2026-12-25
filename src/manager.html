@@ -995,6 +995,13 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "偵測結果：上游不檢查 service_tier，無法確認是否生效，因此沒有自動開啟。": "Test result: the provider doesn't validate service_tier, so there's no way to confirm it works; Fast was not turned on automatically.",
 "偵測結果：上次沒有問到結果，可以重新偵測。": "Test result: the last test got no answer. You can test again.",
 "尚未偵測（新增這個模型時還沒有這項偵測），可以按「重新偵測」。": "Not tested yet (this model was added before this test existed). Click “Test again”.",
+"偵測 WebSocket": "Test WebSocket",
+"偵測 WebSocket：{name}": "Test WebSocket: {name}",
+"使用 WebSocket 連線上游": "Connect to the provider over WebSocket",
+"偵測結果：上游支援 WebSocket 並能接續對話，已自動開啟。": "Test result: the provider supports WebSocket and can continue a conversation, so it was turned on automatically.",
+"偵測結果：上游不支援 WebSocket，或無法接續對話。": "Test result: the provider doesn't support WebSocket or can't continue a conversation over it.",
+"開啟後，同一對話後續只傳送新增內容，不必每輪重傳完整歷史；token 計費方式不變。連不上時自動改用 HTTP。": "When on, later turns in a chat send only new content instead of the full history; token billing doesn't change. If the connection fails, HTTP is used automatically.",
+"偵測沒有確認能接續對話，因此每輪仍會傳送完整歷史。": "The test hasn't confirmed that conversations can be continued, so every turn still sends the full history.",
 "偵測並啟用": "Test and enable",
 "多選時由 AI 依需求挑選：GPT Image 裡一般生圖偏好 Flare、精細改圖偏好 Sunburst，2.6 優先於 2.5；Nano Banana 裡一般生圖用 2.1、複雜構圖與圖中文字用 Pro、大量求快用 2 Lite。Image 2、Nano Banana 2 與初代給指定或相容需求使用。": "With several models selected, the AI chooses as needed: among GPT Image, Flare for general generation and Sunburst for precise edits, with 2.6 ahead of 2.5; among Nano Banana, 2.1 for general use, Pro for complex compositions and in-image text, and 2 Lite for fast bulk output. Image 2, Nano Banana 2 and the original Nano Banana are for explicit requests or compatibility.",
 "正在讀取供應商模型清單（不生圖、不計費）…": "Reading the provider's model list (no images generated, no charge)…",
@@ -1199,7 +1206,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "已添加，可重新設定": "Added; can be reconfigured",
 "已添加": "Added",
 "正在查詢模型清單…": "Fetching the model list…",
-"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. {count} models in total; only those that pass are added.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有 WebSocket、工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, WebSocket, and other capabilities, which the provider may bill. {count} models in total; only those that pass are added.",
 "完成後會重新啟動路由器，進行中的對話會短暫重新連線。": " The router then restarts, and active chats reconnect briefly.",
 "目前設有全域 model_context_window = {value}，它會覆蓋各模型的上下文設定。": "A global model_context_window = {value} is set and overrides each model's context.",
 "例如 {value}": "e.g. {value}",
@@ -1241,7 +1248,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "由上游決定：這個介面不送出輸出上限，因此不需要設定。": "Decided upstream: this interface doesn't send an output limit, so there's nothing to set.",
 "顯示名稱": "Display name",
 "只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。": "Only changes the name shown in the picker; the upstream model ID and picker ID stay the same.",
-"修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to the API, reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
+"修改介面、推理強度、工作模式、Fast、WebSocket 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to the API, reasoning effort, modes, Fast, WebSocket, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
 "顯示名稱不能是空白。": "The display name can't be empty.",
 "修改模型：{name}": "Edit model: {name}",
 "查詢模型": "Fetch models",
@@ -1328,7 +1335,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "會刪除它的 {count} 個模型：#one": "This deletes its only model:",
 "將用 Claude 訂閱帳號測試以下 {count} 個模型：#one": "This model will be tested with your Claude subscription:",
 "將用「{provider}」實際生圖測試以下 {count} 個模型：#one": "This model will be tested by generating an image with “{provider}”:",
-"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. It's added only if it passes.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有 WebSocket、工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, WebSocket, and other capabilities, which the provider may bill. It's added only if it passes.",
 "已連接 {count} 個模型，可以再添加。#one": " {count} model connected; you can add more.",
 "已選 {count} 個模型#one": "{count} model selected",
 "將向「{provider}」探測以下 {count} 個模型：#one": "This model will be probed on “{provider}”:",
@@ -4588,6 +4595,7 @@ function jobTitle(type, fallback) {
     "repair-models": t("同步與修復模型清單"), "add-models": t("添加模型"), "remove-models": t("刪除模型"),
     "reorder-models": t("調整模型順序"), "edit-model": t("修改模型"), "add-provider": t("新增供應商"), install: t("首次設定"), "install-claude": t("首次設定"),
     "detect-fast": t("偵測 Fast"),
+    "detect-websocket": t("偵測 WebSocket"),
     "edit-provider": t("修改供應商"), "remove-provider": t("移除供應商"), "replace-key": t("更換 API Key"),
     "add-backup-key": t("新增備用 API Key"), "remove-backup-key": t("移除備用 API Key"),
     "restart-router": t("重新啟動路由器"), "restart-desktop": t("重新啟動桌面版"), update: t("更新路由器"),
@@ -4945,7 +4953,7 @@ function modelPicker({ onChange, allowConfigured = false, idPattern = MODEL_ID_P
 
 function probeWarning(count, restartNote) {
   return banner("warn", "alert",
-    t("Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
+    t("Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有 WebSocket、工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
       (restartNote ? t("完成後會重新啟動路由器，進行中的對話會短暫重新連線。") : ""));
 }
 
@@ -5201,6 +5209,17 @@ function fastStatusText(model) {
   }
 }
 
+// 上次 WebSocket 偵測的結果。
+function webSocketStatusText(model) {
+  if (model.webSocketManual) return model.webSocket ? t("目前：手動開啟。") : t("目前：手動關閉。");
+  switch (model.webSocketProbe) {
+    case "supported": return t("偵測結果：上游支援 WebSocket 並能接續對話，已自動開啟。");
+    case "unsupported": return t("偵測結果：上游不支援 WebSocket，或無法接續對話。");
+    case "unknown": return t("偵測結果：上次沒有問到結果，可以重新偵測。");
+    default: return t("尚未偵測（新增這個模型時還沒有這項偵測），可以按「重新偵測」。");
+  }
+}
+
 function modeEffortFields(model, boxes) {
   const fields = [
     { key: "ultra", name: "Ultra", note: t("自動分工") },
@@ -5327,6 +5346,18 @@ function openEditModel(model) {
       modal.close();
       runJob("detect-fast", { slug: model.slug }, { title: t("偵測 Fast：{name}", { name: model.displayName }) });
     } }, icon("refresh"), t("重新偵測")))) : null;
+  // WebSocket：只有 Responses 路由可以切換。
+  const webSocketBox = model.webSocketConfigurable ? h("input", { type: "checkbox", checked: Boolean(model.webSocket) }) : null;
+  const webSocketField = webSocketBox ? h("div", { class: "field" },
+    h("label", { class: "check-line" }, webSocketBox, h("span", { text: t("使用 WebSocket 連線上游") })),
+    h("span", { class: "hint", text: webSocketStatusText(model) }),
+    h("span", { class: "hint", text: t("開啟後，同一對話後續只傳送新增內容，不必每輪重傳完整歷史；token 計費方式不變。連不上時自動改用 HTTP。") }),
+    model.webSocket && model.webSocketProbe !== "supported"
+      ? h("span", { class: "hint warn", text: t("偵測沒有確認能接續對話，因此每輪仍會傳送完整歷史。") }) : null,
+    h("div", {}, h("button", { type: "button", class: "button small", onclick: () => {
+      modal.close();
+      runJob("detect-websocket", { slug: model.slug }, { title: t("偵測 WebSocket：{name}", { name: model.displayName }) });
+    } }, icon("refresh"), t("重新偵測")))) : null;
   // 推理強度：探測只認得標準檔位，其他檔位（例如 Gemini 的 Extra High）讓使用者自行勾選。
   const effortBoxes = model.effortsConfigurable
     ? EFFORTS.map((effort) => ({ effort, box: h("input", { type: "checkbox", checked: (model.efforts || []).includes(effort) }) }))
@@ -5346,9 +5377,10 @@ function openEditModel(model) {
     effortField,
     modes.node,
     fastField,
+    webSocketField,
     globalContextBanner(),
     info,
-    paragraph(t("修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
+    paragraph(t("修改介面、推理強度、工作模式、Fast、WebSocket 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
   ];
   const modal = openModal({ title: t("修改模型"), body });
   modal.setFoot(h("span", { class: "grow" }),
@@ -5366,6 +5398,8 @@ function openEditModel(model) {
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
+      // 同時改成 Chat 介面時不送出：Chat 沒有 WebSocket。
+      if (webSocketBox && webSocketBox.checked !== Boolean(model.webSocket) && params.protocol !== "chat") params.webSocket = webSocketBox.checked;
       if (effortBoxes) {
         const efforts = modes.available();
         if (!efforts.length && model.efforts?.length) { toast(t("至少要保留一個推理強度。"), "error"); return; }

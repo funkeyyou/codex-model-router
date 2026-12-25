@@ -88,6 +88,8 @@ test("探測提速：/responses 回 404 時只打一次就立刻改走 Chat，�
     }
     res.writeHead(404); res.end();
   });
+  // WebSocket 探測的握手：和不支援的閘道一樣直接拒絕，不算一次 /responses 請求。
+  server.on("upgrade", (_req, socket) => socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => new Promise((resolve) => server.close(resolve)));

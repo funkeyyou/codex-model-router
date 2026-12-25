@@ -178,7 +178,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.56.0";
+const INSTALLER_VERSION = "1.56.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2111,6 +2111,98 @@ export function fastFieldsFromProbe(fastProbe) {
   return fastProbe ? { fast: fastProbe === "supported", fastProbe } : {};
 }
 
+// 探測 Responses 的 WebSocket 模式：握手、完成一輪，再用 previous_response_id 接續一輪。
+// 有些閘道會收下 previous_response_id 卻不接續前文，只看狀態碼分辨不出來，所以第二輪要答出
+// 第一輪給的隨機代碼才算支援。請求不帶 max_output_tokens：部分上游的 WebSocket 不接受。
+// 回傳 "supported"、"unsupported" 或 "unknown"（暫時性故障，問不到結果）。
+export async function probeWebSocket(apiRoot, apiKey, model, log = consoleProbeLog, {
+  WebSocketImpl = globalThis.WebSocket, handshakeMs = 10000, turnMs = 60000,
+} = {}) {
+  log.write("  WebSocket ");
+  if (typeof WebSocketImpl !== "function") {
+    log.line("無法確認（目前的 Node.js 沒有 WebSocket）");
+    return "unknown";
+  }
+  const code = String(100000 + randomBytes(4).readUInt32BE(0) % 900000);
+  return await new Promise((resolve) => {
+    let socket = null;
+    let timer = null;
+    let settled = false;
+    let opened = false;
+    let turn = 0;
+    let output = "";
+    const finish = (result, message) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.close(); } catch {}
+      log.line(message);
+      resolve(result);
+    };
+    const limit = (ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish("unknown", "暫時無法確認（逾時），先使用 HTTP"), ms);
+    };
+    const send = (text, previousId = null) => {
+      turn += 1;
+      output = "";
+      limit(turnMs);
+      socket.send(JSON.stringify({
+        type: "response.create", model, store: false, stream: true, instructions: "Reply briefly.",
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }],
+        ...(previousId ? { previous_response_id: previousId } : {}),
+      }));
+    };
+    const closed = () => finish("unsupported", opened ? "不支援（上游中斷連線），使用 HTTP" : "不支援（握手失敗），使用 HTTP");
+    limit(handshakeMs);
+    try {
+      const url = new URL(`${apiRoot.replace(/\/$/, "")}/responses`);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocketImpl(url, {
+        headers: { authorization: `Bearer ${apiKey}`, "openai-beta": "responses_websockets=2026-02-06" },
+      });
+    } catch {
+      closed();
+      return;
+    }
+    socket.addEventListener("open", () => {
+      if (settled) return;
+      opened = true;
+      send(`Remember this number: ${code}. Reply with exactly OK.`);
+    });
+    socket.addEventListener("error", closed);
+    socket.addEventListener("close", closed);
+    socket.addEventListener("message", ({ data }) => {
+      if (settled) return;
+      let event;
+      try { event = JSON.parse(data); } catch { return; }
+      if (event?.type === "response.output_text.delta" && typeof event.delta === "string") output += event.delta;
+      if (event?.type === "error" || event?.type === "response.failed") {
+        const error = event.error || event.response?.error || {};
+        const status = event.status ?? event.status_code;
+        if (isTransientProbeStatus(status) || /server_error|overloaded|rate_limit|unavailable/i.test(`${error.code} ${error.type}`)) {
+          finish("unknown", "暫時無法確認（上游忙碌或限流），先使用 HTTP");
+        } else {
+          finish("unsupported", turn > 1 ? "不支援接續對話，使用 HTTP" : "不支援（上游拒絕請求），使用 HTTP");
+        }
+      } else if (event?.type === "response.incomplete") {
+        finish("unknown", "暫時無法確認（回應不完整），先使用 HTTP");
+      } else if (event?.type === "response.completed") {
+        if (turn === 1 && event.response?.id) {
+          send("What was the number? Reply with only the number.", event.response.id);
+          return;
+        }
+        const recalled = turn > 1 && (output + JSON.stringify(event.response?.output ?? "")).includes(code);
+        finish(recalled ? "supported" : "unsupported", recalled ? "支援，已開啟" : "上游沒有接續前文，使用 HTTP");
+      }
+    });
+  });
+}
+
+export function webSocketFieldsFromProbe(webSocketProbe) {
+  return webSocketProbe ? { webSocket: webSocketProbe === "supported", webSocketProbe } : {};
+}
+
 async function probeModel(apiRoot, apiKey, model, log = consoleProbeLog) {
   const supportedEfforts = [];
   const transientEfforts = [];
@@ -3161,6 +3253,11 @@ export function fastConfigurable(route) {
     && route.transport !== "combo" && route.translate !== "anthropic";
 }
 
+// 上游 WebSocket 只有 Responses 協定才有；Chat、Claude、CLI 與組合模型沒有這個開關。
+export function webSocketConfigurable(route) {
+  return Boolean(route) && !route.transport && !route.translate && route.protocol !== "chat";
+}
+
 export function customSpeedTiers(route) {
   const cliFast = route?.transport === "claude-cli" && /opus/i.test(route.upstreamModel || "");
   const apiFast = fastConfigurable(route) && route.fast === true;
@@ -3441,7 +3538,7 @@ function withProtocol(route, protocol) {
 }
 
 // 名稱與上下文只影響目錄。路由器在轉送時還會讀取輸出上限、Fast 和推理設定。
-export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
+export function planEditModel(manifest, settings, catalog, slug, { displayName, contextWindow, maxOutputTokens, fast, webSocket, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
   if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
     fail("安裝設定或模型目錄不完整，無法修改模型。");
   }
@@ -3466,6 +3563,10 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   if (fast !== undefined && fast !== null) {
     if (typeof fast !== "boolean") fail("Fast 設定必須是開或關。");
     if (!fastConfigurable(route)) fail("這個模型的介面不支援在這裡切換 Fast。");
+  }
+  if (webSocket !== undefined && webSocket !== null) {
+    if (typeof webSocket !== "boolean") fail("WebSocket 設定必須是開或關。");
+    if (!webSocketConfigurable(selectedRoute)) fail("只有 Responses 介面可以使用 WebSocket。");
   }
 
   // 推理強度：手動指定的檔位記成 effortsManual，之後更新或重新探測都不覆蓋。
@@ -3544,9 +3645,12 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
   // service_tier，所以要重啟路由器；選擇器的 Fast 按鈕要重新啟動桌面版才會出現或消失。
   const fastPatch = typeof fast === "boolean" ? { fast, fastManual: true } : null;
   const fastChanged = Boolean(fastPatch) && (route.fast !== fast || route.fastManual !== true);
+  // WebSocket 只影響路由器到上游的連線，與模型目錄無關，不必重新啟動桌面版。
+  const webSocketPatch = typeof webSocket === "boolean" ? { webSocket, webSocketManual: true } : null;
+  const webSocketChanged = Boolean(webSocketPatch) && (route.webSocket !== webSocket || route.webSocketManual !== true);
   const editRoute = (item) => item.pickerSlug !== slug ? item : {
     ...withProtocol(item, protocol), ...backgroundPatch, displayName: name, ...(context != null ? { contextWindow: context } : {}), ...(outputChanged ? outputPatch : {}),
-    ...(fastChanged ? fastPatch : {}), ...effortsPatch,
+    ...(fastChanged ? fastPatch : {}), ...(webSocketChanged ? webSocketPatch : {}), ...effortsPatch,
     ...(modes && (modesChanged || effortsPatch) ? { modeEfforts: modes } : {}),
   };
   const routes = settings.routes.map(editRoute);
@@ -3563,9 +3667,9 @@ export function planEditModel(manifest, settings, catalog, slug, { displayName, 
     catalogEntry.supports_search_tool = customToolSearch(nextRoute, catalogEntry, template);
   }
   return {
-    changed: backgroundChanged || nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || effortsChanged || protocolChanged,
+    changed: backgroundChanged || nameChanged || contextChanged || routeContextChanged || outputChanged || fastChanged || webSocketChanged || effortsChanged || protocolChanged,
     // 路由器依 route.efforts 夾住請求的檔位，改了要重啟才會套用。
-    restartRouter: outputChanged || fastChanged || effortsChanged || protocolChanged,
+    restartRouter: outputChanged || fastChanged || webSocketChanged || effortsChanged || protocolChanged,
     restartDesktop: protocolChanged || nameChanged || contextChanged || routeContextChanged || fastChanged || catalogEffortsChanged,
     settings: { ...settings, routes },
     manifest: { ...manifest, routes: Array.isArray(manifest.routes) ? manifest.routes.map(editRoute) : routes },
@@ -3670,6 +3774,31 @@ export function planDetectedFast(manifest, settings, catalog, slug, fastProbe) {
     settings: { ...settings, routes },
     manifest: { ...manifest, routes: Array.isArray(manifest.routes) ? manifest.routes.map(editRoute) : routes },
     catalog: { ...catalog, models: catalog.models.map((model) => model.slug !== slug ? model : { ...model, ...tiers }) },
+  };
+}
+
+// 重新偵測 WebSocket 的結果寫回：清掉手動設定，改用探測結果。unknown 不改任何東西。
+export function planDetectedWebSocket(manifest, settings, catalog, slug, webSocketProbe) {
+  if (!manifest || !Array.isArray(settings?.routes) || !Array.isArray(catalog?.models)) {
+    fail("安裝設定或模型目錄不完整，無法修改模型。");
+  }
+  const route = settings.routes.find((item) => item.pickerSlug === slug);
+  if (!route || !webSocketConfigurable(route)) fail(`所選模型不支援偵測 WebSocket：${slug}`);
+  if (webSocketProbe === "unknown") return { changed: false, webSocket: route.webSocket === true };
+  const editRoute = (item) => {
+    if (item.pickerSlug !== slug) return item;
+    const { webSocketManual: _manual, ...rest } = item;
+    return { ...rest, ...webSocketFieldsFromProbe(webSocketProbe) };
+  };
+  const routes = settings.routes.map(editRoute);
+  const updated = routes.find((item) => item.pickerSlug === slug);
+  return {
+    changed: !isDeepStrictEqual(updated, route),
+    webSocket: updated.webSocket === true,
+    restartDesktop: false,
+    settings: { ...settings, routes },
+    manifest: { ...manifest, routes: Array.isArray(manifest.routes) ? manifest.routes.map(editRoute) : routes },
+    catalog,
   };
 }
 
@@ -4769,7 +4898,8 @@ export function resolveRouteWithPrevious(outcome, previous) {
       if (previous[key] && result.route[key] === undefined) result.route = { ...result.route, [key]: previous[key] };
     }
   }
-  return result.route ? { ...result, route: keepManualEfforts(keepPreviousFast(result.route, previous), previous) } : result;
+  return result.route ? { ...result,
+    route: keepManualEfforts(keepPreviousWebSocket(keepPreviousFast(result.route, previous), previous), previous) } : result;
 }
 
 // 使用者在管理頁手動改過推理強度的，重新探測時沿用手動設定。
@@ -4790,6 +4920,15 @@ export function keepPreviousFast(route, previous) {
     return { ...route, fast: previous.fast, fastProbe: previous.fastProbe };
   }
   return route;
+}
+
+// WebSocket 開關同樣保留手動設定；這次問不到時沿用上次結果。改走 Chat 之後就不再適用。
+// 手動設定不蓋掉新的探測結果：路由器依 webSocketProbe 決定能不能只送增量。
+export function keepPreviousWebSocket(route, previous) {
+  if (!previous || route === previous || typeof previous.webSocket !== "boolean" || !webSocketConfigurable(route)) return route;
+  const probe = (!route.webSocketProbe || route.webSocketProbe === "unknown") && previous.webSocketProbe
+    ? { webSocket: previous.webSocketProbe === "supported", webSocketProbe: previous.webSocketProbe } : {};
+  return { ...route, ...probe, ...(previous.webSocketManual ? { webSocket: previous.webSocket, webSocketManual: true } : {}) };
 }
 
 function resolveRouteWithPreviousEfforts(outcome, previous) {
@@ -5022,11 +5161,16 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   // Responses 先驗證 Codex 實際工具形狀。這個請求若已被拒絕或模型完全沒看到工具，
   // 就不必再浪費 low／medium／high／xhigh／max 的推理檔位探測。
   let earlyShapes = null;
+  let webSocketProbe = null;
   if (protocol === "auto" || protocol === "responses") {
+    // 先探 WebSocket；與工具格式同時送出，結果先列出。
+    const webSocketLog = bufferedProbeLog();
     const shapeLog = bufferedProbeLog();
-    earlyShapes = await probeCodexToolShapes(
-      (extra) => testResponse(discovery.apiRoot, apiKey, model, null, extra), shapeLog,
-    );
+    [webSocketProbe, earlyShapes] = await Promise.all([
+      probeWebSocket(discovery.apiRoot, apiKey, model, webSocketLog),
+      probeCodexToolShapes((extra) => testResponse(discovery.apiRoot, apiKey, model, null, extra), shapeLog),
+    ]);
+    log.write(webSocketLog.text());
     log.write(shapeLog.text());
     if (earlyShapes === "unsupported" || earlyShapes === "ignored") {
       log.line(earlyShapes === "ignored"
@@ -5082,7 +5226,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
       return { route: null, transient: isTransientProbeStatus(test.status), transientEfforts: [] };
     }
     const route = buildQuickRouteForModel(discovery, model, providerId, modelsDevCap, { protocol });
-    return { route: { ...route, efforts: probe.efforts, stripReasoning: probe.stripReasoning },
+    return { route: { ...route, efforts: probe.efforts, stripReasoning: probe.stripReasoning, ...webSocketFieldsFromProbe(webSocketProbe) },
       transient: false, transientEfforts: probe.transientEfforts || [] };
   }
   const fastLog = bufferedProbeLog();
@@ -5110,6 +5254,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     ...(fixedReasoning ? { fixedReasoning } : {}),
     contextWindow: null,
     ...fastFieldsFromProbe(fastProbe),
+    ...webSocketFieldsFromProbe(webSocketProbe),
   };
   return { route, transient: false, transientEfforts: probe.transientEfforts || [] };
 }
@@ -8676,6 +8821,11 @@ async function managerState() {
       fastConfigurable: fastConfigurable(route),
       fastProbe: typeof route.fastProbe === "string" ? route.fastProbe : null,
       fastManual: route.fastManual === true,
+      // WebSocket：能否切換、是否開啟、上次偵測結果與是否手動設定。
+      webSocketConfigurable: webSocketConfigurable(route),
+      webSocket: webSocketConfigurable(route) && route.webSocket === true,
+      webSocketProbe: typeof route.webSocketProbe === "string" ? route.webSocketProbe : null,
+      webSocketManual: route.webSocketManual === true,
       effortsConfigurable: effortsConfigurable(route),
       modeEfforts: modeEffortsFor(route),
       nativePersistent: canUseNativePersistent(route),
@@ -9292,10 +9442,10 @@ async function managerSaveCombo(params = {}) {
   return { slug: route.pickerSlug, created: plan.created, backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
-async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
+async function managerEditModel({ slug, displayName, contextWindow, maxOutputTokens, fast, webSocket, efforts, modeEfforts, protocol, predictionModel, suggestionsModel } = {}) {
   assertManagerWritable();
   const { manifest, settings, catalog } = requireInstallation();
-  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, efforts, modeEfforts, protocol, predictionModel, suggestionsModel });
+  const plan = planEditModel(manifest, settings, catalog, String(slug || ""), { displayName, contextWindow, maxOutputTokens, fast, webSocket, efforts, modeEfforts, protocol, predictionModel, suggestionsModel });
   if (!plan.changed) {
     console.log("沒有任何變更。");
     return { changed: false };
@@ -9342,6 +9492,33 @@ async function managerDetectFast({ slug } = {}) {
   console.log(plan.fast ? "已開啟 Fast。" : "已關閉 Fast。");
   console.log(`備份：${backupDir}`);
   return { changed: true, fastProbe, fast: plan.fast, backupDir, restartDesktop: plan.restartDesktop };
+}
+
+// 對已添加的模型重新偵測 WebSocket：送兩輪很短的對話，依結果開關。
+async function managerDetectWebSocket({ slug } = {}) {
+  assertManagerWritable();
+  const { manifest, settings, catalog, providers } = requireInstallation();
+  const target = String(slug || "");
+  const route = settings.routes.find((item) => item.pickerSlug === target);
+  if (!route || !webSocketConfigurable(route)) fail(`所選模型不支援偵測 WebSocket：${target}`);
+  const provider = managerProvider(providers, routeProviderId(route));
+  const apiKey = readApiKey(provider.keychainService);
+  console.log(`供應商：${providerName(provider)}（${provider.baseUrl}）`);
+  console.log("正在查詢模型清單…");
+  const { discovery, keysFor } = await discoverProviderModels(provider, apiKey);
+  console.log(`正在偵測 ${route.upstreamModel} 的 WebSocket，會送出兩輪很短的對話…`);
+  const [{ key }] = keysFor(route.upstreamModel, route.preferredKeyId);
+  const webSocketProbe = await probeWebSocket(discovery.apiRoot, key, route.upstreamModel);
+  const plan = planDetectedWebSocket(manifest, settings, catalog, target, webSocketProbe);
+  if (!plan.changed) {
+    console.log(webSocketProbe === "unknown" ? "這次問不到結果，設定維持不變。" : "結果與目前設定相同，沒有變更。");
+    return { changed: false, webSocketProbe, webSocket: plan.webSocket };
+  }
+  console.log("正在寫入結果並重新啟動路由器…");
+  const backupDir = await commitRouterChange("detect-websocket", plan);
+  console.log(plan.webSocket ? "已開啟 WebSocket。" : "已關閉 WebSocket。");
+  console.log(`備份：${backupDir}`);
+  return { changed: true, webSocketProbe, webSocket: plan.webSocket, backupDir, restartDesktop: plan.restartDesktop };
 }
 
 // 網頁送來的供應商修改欄位：undefined 不修改，null 或空字串恢復預設（或留空不更換），其他型別一律拒絕。
@@ -11642,6 +11819,7 @@ function managerOperations() {
       "reorder-models": job("調整模型順序", managerReorderModels),
       "edit-model": job("修改模型", managerEditModel),
       "detect-fast": job("偵測 Fast", managerDetectFast),
+      "detect-websocket": job("偵測 WebSocket", managerDetectWebSocket),
       "add-provider": addJob("新增供應商", managerAddProvider),
       install: addJob("首次設定", managerFirstInstall),
       "install-antigravity": addJob("Antigravity CLI", params => managerAntigravityAdd({ ...params, firstInstall: true })),
@@ -13537,6 +13715,12 @@ const stats = {
   upstreamWebSocketReplays: 0,
   upstreamWebSocketFallbacks: 0,
   upstreamWebSocketCooldowns: 0,
+  customWebSocketConnects: 0,
+  customWebSocketTurns: 0,
+  customWebSocketIncremental: 0,
+  customWebSocketReplays: 0,
+  customWebSocketFallbacks: 0,
+  customWebSocketCooldowns: 0,
   imagesSaved: 0,
   imageRequests: 0,
   arkImageRequests: 0,
@@ -16126,10 +16310,15 @@ export async function streamUpstream(upstream, response, history = null, respons
 // 單把 Key 的一次請求。上游回 401／403 時重讀這把 Key（可能剛在管理頁換過）；
 // 只有內容真的變了才重送，Key 本身無效時不會白白多打一次。
 async function fetchWithKeySlot(provider, slot, target, headers, body, signal, {
-  route, headerBuilder = buildCustomHeaders, usage, persistent,
+  route, headerBuilder = buildCustomHeaders, usage, persistent, webSocket = null,
 }) {
   const send = (apiKey, builder = headerBuilder) => {
-    const submit = (payload = body) => sendCustomRequest(usage, target, builder(headers, apiKey, target), payload, signal);
+    const submit = async (payload = body) => {
+      const outgoing = builder(headers, apiKey, target);
+      // WebSocket 沒接手（未啟用、冷卻中、連不上）時回 null，且上游沒有任何輸出送到 Codex。
+      return (webSocket && await sendCustomWebSocket(webSocket, target, outgoing, payload, signal, usage))
+        || sendCustomRequest(usage, target, outgoing, payload, signal);
+    };
     if (!persistent) return submit();
     const key = createHash("sha256").update(JSON.stringify([
       provider.id, provider.apiRoot, target.pathname, route.upstreamModel, apiKey,
@@ -17987,13 +18176,16 @@ export async function fetchModelUpstream(
     }
     const sendNativeResponses = async (reqBuf, persistent) => {
       if (upstreamRequestTooLarge(reqBuf.length)) return oversizeResponse(reqBuf.length);
+      const webSocket = route.webSocket === true && upstreamWebSocketEnabled && meta.upstreamState &&
+        !compactEndpoint && nativeReq.stream === true
+        ? { state: meta.upstreamState, provider, model: route.upstreamModel, chain: route.webSocketProbe === "supported" } : null;
       return fetchCustom(
         provider,
         compactEndpoint ? new URL(provider.apiRoot + "/responses") : targetUrl(true, incomingUrl, provider),
         requestHeaders,
         reqBuf,
         signal,
-        { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage, persistent },
+        { route, headerBuilder: responsesHeaderBuilder(provider), usage: meta.history.usage, persistent, webSocket },
       );
     };
     const outboundBody = nativeModified ? Buffer.from(JSON.stringify(nativeReq)) : budget.buffer;
@@ -19123,6 +19315,300 @@ function streamBridgeFor(meta) {
   return meta.translate === "chat" ? bridgeChatStream : bridgeAnthropicStream;
 }
 
+// --- 自訂 Responses 路由的上游 WebSocket ----------------------------------------
+//
+// route.webSocket 開啟時，在選好 Key 之後以 WebSocket 取代 HTTP POST。上游事件轉回 SSE 形狀的
+// Response，歷史、工具轉換、錯誤處理、Key 輪替與用量統計都沿用 HTTP 那一套。
+//
+// 增量不看 Codex 給的 previous_response_id，而是比對實際要送出的內容：這次的 input 必須以
+// 「上次送出的 input＋上次的輸出」開頭，才只送後面新增的項目；任何一項不同（壓縮、圖片縮減、
+// 切換模型、編輯訊息）就送完整歷史。因此最壞情況只是多傳資料，不會讓模型看到錯的前文。
+// 有些閘道會默默忽略 previous_response_id，所以只有探測時確認能接續的路由（chain）才送增量。
+//
+// 冷卻狀態依供應商分開記，與官方的上游 WebSocket 互不影響。
+const customWebSocketBeta = "responses_websockets=2026-02-06";
+const customWebSocketHandshakeMs = 10_000;
+// 電腦睡眠或 NAT 逾時後，舊連線可能早就斷了卻沒有通知；閒置太久就重連。OpenAI 單條連線上限 60 分鐘。
+const customWebSocketIdleMs = 5 * 60 * 1000;
+const customWebSocketMaxAgeMs = 55 * 60 * 1000;
+// 與 fetch 的 bodyTimeout 相同：這麼久沒有任何事件就視為中斷。
+const customWebSocketSilenceMs = 5 * 60 * 1000;
+const customWebSocketHealth = new Map();
+
+// null、空陣列與欄位順序不影響語意；id 與 status 由上游產生，Codex 重送時不一定帶上。
+function canonicalInputValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalInputValue);
+  if (!value || typeof value !== "object") return value;
+  const result = {};
+  for (const key of Object.keys(value).sort()) {
+    const entry = value[key];
+    if (entry == null || (Array.isArray(entry) && entry.length === 0)) continue;
+    result[key] = canonicalInputValue(entry);
+  }
+  return result;
+}
+
+export function inputItemDigest(item) {
+  let value = item;
+  if (item && typeof item === "object" && !Array.isArray(item)) {
+    const { id: _id, status: _status, ...rest } = item;
+    value = canonicalInputValue(rest);
+    if (item.type === "function_call" && typeof item.arguments === "string") {
+      // 工具名稱轉換會重新序列化參數，只有空白或跳脫不同時仍是同一次呼叫。
+      try { value.arguments = JSON.stringify(JSON.parse(item.arguments)); } catch {}
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(value) ?? "").digest("base64");
+}
+
+function customWebSocketCoolingDown(key) {
+  const health = customWebSocketHealth.get(key);
+  if (!health?.until) return false;
+  if (Date.now() < health.until) return true;
+  customWebSocketHealth.delete(key);
+  return false;
+}
+
+function noteCustomWebSocketFailure(key, providerId) {
+  const health = customWebSocketHealth.get(key) || { streak: 0, until: 0 };
+  health.streak += 1;
+  if (health.streak >= upstreamWebSocketFailureThreshold) {
+    health.until = Date.now() + upstreamWebSocketCooldownMs;
+    stats.customWebSocketCooldowns += 1;
+    process.stderr.write(`model-router-upstream-ws-cooldown:${providerId} 連續 ${health.streak} 次失敗，暫停 ${Math.round(upstreamWebSocketCooldownMs / 1000)} 秒內的上游 WebSocket 嘗試\n`);
+  }
+  customWebSocketHealth.set(key, health);
+}
+
+// 使用內建 WebSocket：與 fetch 共用全域 dispatcher，NODE_USE_ENV_PROXY 的代理設定同樣適用。
+function openCustomWebSocket(target, headers, signal) {
+  const url = new URL(target);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  const handshake = Object.fromEntries(headers);
+  delete handshake.accept;
+  delete handshake["content-type"];
+  handshake["openai-beta"] = customWebSocketBeta;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const socket = new WebSocket(url, { headers: handshake });
+    const session = {
+      closed: false, openedAt: Date.now(), lastUsedAt: Date.now(), previous: null, onEvent: null, onClosed: null,
+      send(payload) {
+        if (session.closed || socket.readyState !== WebSocket.OPEN) {
+          throw Object.assign(new Error("上游 WebSocket 不可寫"), { code: "ECONNRESET" });
+        }
+        socket.send(JSON.stringify(payload));
+      },
+      destroy() {
+        session.closed = true;
+        session.onEvent = session.onClosed = null;
+        try { socket.close(); } catch {}
+      },
+    };
+    let opened = false;
+    const settle = (error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (!error) { opened = true; resolve(session); return; }
+      session.destroy();
+      reject(error);
+    };
+    const onAbort = () => settle(signal.reason);
+    const timer = setTimeout(() => settle(Object.assign(new Error("上游 WebSocket 握手逾時"), { code: "ETIMEDOUT" })),
+      customWebSocketHandshakeMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const onClosed = (event) => {
+      if (session.closed) return;
+      session.closed = true;
+      const detail = Number.isInteger(event?.code) ? `（代碼 ${event.code}）` : "";
+      const error = Object.assign(new Error(opened ? `上游 WebSocket 連線結束${detail}` : "上游 WebSocket 握手失敗"), { code: "ECONNRESET" });
+      if (!opened) settle(error);
+      else session.onClosed?.(error);
+    };
+    socket.addEventListener("open", () => { if (!session.closed) settle(); });
+    socket.addEventListener("error", onClosed);
+    socket.addEventListener("close", onClosed);
+    socket.addEventListener("message", ({ data }) => {
+      if (typeof data !== "string") return;
+      let event;
+      try { event = JSON.parse(data); } catch { return; }
+      session.onEvent?.(event, data);
+    });
+  });
+}
+
+// 送出一輪。開始輸出前就能判斷的結果直接回報：retry（接續失效或連線到期，可安全重送）、
+// 帶 HTTP 狀態碼的錯誤（交給 Key 輪替與錯誤處理）；其餘以 SSE 串流回傳。
+function runCustomWebSocketTurn(session, payload, digests, signal) {
+  return new Promise((resolve, reject) => {
+    const encoder = new TextEncoder();
+    const held = [];
+    let outputItems = [];
+    let controller = null;
+    let done = false;
+    let silence = null;
+    const stop = () => {
+      done = true;
+      clearTimeout(silence);
+      signal?.removeEventListener("abort", onAbort);
+      session.onEvent = session.onClosed = null;
+      session.lastUsedAt = Date.now();
+    };
+    const abandon = (error) => {
+      if (done) return;
+      stop();
+      session.destroy();
+      if (controller) controller.error(error);
+      else reject(error);
+    };
+    const onAbort = () => {
+      try { session.send({ type: "response.cancel" }); } catch {}
+      abandon(signal.reason);
+    };
+    const touch = () => {
+      clearTimeout(silence);
+      silence = setTimeout(() => abandon(Object.assign(new Error("上游 WebSocket 太久沒有回應"), { code: "ETIMEDOUT" })),
+        customWebSocketSilenceMs);
+    };
+    const write = (event, raw) => {
+      const data = /[\r\n]/.test(raw) ? JSON.stringify(event) : raw;
+      controller.enqueue(encoder.encode(`event: ${event.type}\ndata: ${data}\n\n`));
+    };
+    const respond = () => {
+      const body = new ReadableStream({
+        start(value) { controller = value; },
+        cancel() { if (!done) { stop(); session.destroy(); } },
+      });
+      for (const [event, raw] of held.splice(0)) write(event, raw);
+      resolve({ response: new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }) });
+    };
+    session.onClosed = abandon;
+    session.onEvent = (event, raw) => {
+      touch();
+      const type = String(event?.type || "");
+      // codex.rate_limits 等協定事件描述的是中轉站自己的帳號，不能顯示成使用者的官方額度。
+      if (type !== "error" && !type.startsWith("response.")) return;
+      if (!controller) {
+        const error = event.error || event.response?.error || {};
+        if (type === "error" || type === "response.failed") {
+          if (payload.previous_response_id && (error.code === "previous_response_not_found" ||
+              error.param === "previous_response_id" || String(error.message || "").includes("previous_response_id"))) {
+            stop();
+            resolve({ retry: true });
+            return;
+          }
+          if (error.code === "websocket_connection_limit_reached") {
+            stop();
+            session.destroy();
+            resolve({ retry: true });
+            return;
+          }
+        }
+        const status = event.status ?? event.status_code;
+        if (type === "error" && Number.isInteger(status) && status >= 400 && status <= 599) {
+          stop();
+          const headers = new Headers({ "content-type": "application/json" });
+          const retryAfter = event.headers?.["retry-after"];
+          if (typeof retryAfter === "string" || typeof retryAfter === "number") headers.set("retry-after", String(retryAfter));
+          resolve({ response: new Response(JSON.stringify({ error }), { status, headers }) });
+          return;
+        }
+        if (type === "response.created" || type === "response.queued") {
+          held.push([event, raw]);
+          return;
+        }
+        respond();
+      }
+      write(event, raw);
+      if (type === "response.output_item.done" && event.item) outputItems.push(event.item);
+      const finished = type === "response.completed" || type === "response.incomplete";
+      if (!finished && type !== "response.failed" && type !== "error") return;
+      if (finished && digests && typeof event.response?.id === "string" && event.response.id) {
+        // 與 rememberHistoryEvent 保存的輸出一致，下一輪重建的歷史才對得上。
+        if (event.response.output?.length) outputItems = event.response.output;
+        session.previous = { id: event.response.id, digests: [...digests, ...outputItems
+          .filter((item) => item && typeof item === "object" && (item.type !== "reasoning" || item.encrypted_content))
+          .map(inputItemDigest)] };
+      }
+      stop();
+      controller.close();
+    };
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    touch();
+    try { session.send(payload); } catch (error) { abandon(error); }
+  });
+}
+
+async function sendCustomWebSocket({ state, provider, model, chain }, target, headers, body, signal, usage) {
+  const health = `${provider.id}\0${provider.apiRoot}`;
+  if (customWebSocketCoolingDown(health) || (state.customRetry?.key === health && state.customRetry.at > Date.now())) return null;
+  const request = JSON.parse(Buffer.from(body).toString("utf8"));
+  const digests = Array.isArray(request.input) ? request.input.map(inputItemDigest) : null;
+  const sessionKey = historyDigest([health, String(target), model, headers.get("authorization"), headers.get("user-agent")]);
+  const giveUp = (error) => {
+    if (signal?.aborted) throw error;
+    state.customSession = null;
+    state.customRetry = { key: health, at: Date.now() + upstreamWebSocketRetryMs };
+    stats.customWebSocketFallbacks += 1;
+    noteCustomWebSocketFailure(health, provider.id);
+    recordRouterError(error, { transport: "upstream-websocket", route: "custom", model: usage?.model, provider }, false);
+    return null;
+  };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let session = state.customSession;
+    const now = Date.now();
+    if (session && (session.closed || session.key !== sessionKey || now - session.lastUsedAt > customWebSocketIdleMs ||
+        now - session.openedAt > customWebSocketMaxAgeMs)) {
+      session.destroy();
+      session = state.customSession = null;
+    }
+    const reused = Boolean(session);
+    if (!session) {
+      try {
+        session = await openCustomWebSocket(target, headers, signal);
+      } catch (error) {
+        return giveUp(error);
+      }
+      session.key = sessionKey;
+      state.customSession = session;
+      stats.customWebSocketConnects += 1;
+    }
+    const previous = session.previous;
+    session.previous = null;
+    const incremental = chain && attempt === 0 && previous && digests && digests.length > previous.digests.length &&
+      previous.digests.every((digest, index) => digest === digests[index]);
+    const payload = { ...request, type: "response.create" };
+    if (incremental) {
+      payload.previous_response_id = previous.id;
+      payload.input = request.input.slice(previous.digests.length);
+    }
+    let outcome;
+    try {
+      outcome = await runCustomWebSocketTurn(session, payload, digests, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // 閒置連線可能剛好被上游關閉：還沒收到任何事件，換一條新連線重送一次。
+      if (reused && attempt === 0 && error?.code === "ECONNRESET") continue;
+      giveUp(error);
+      // 等了五分鐘都沒有回應時，上游可能仍在處理，不自動用 HTTP 再送一次。
+      if (error?.code === "ETIMEDOUT") throw error;
+      return null;
+    }
+    if (outcome.retry) continue;
+    customWebSocketHealth.delete(health);
+    stats.customWebSocketTurns += 1;
+    if (incremental) stats.customWebSocketIncremental += 1;
+    else if (reused || attempt > 0) stats.customWebSocketReplays += 1;
+    if (usage) {
+      usage.transport = "upstream-websocket";
+      delete usage.httpAttempts;
+    }
+    return outcome.response;
+  }
+  return giveUp(new Error("上游 WebSocket 連續要求重送"));
+}
+
 function recordClaudeBridgeFailure(event, meta) {
   // Chat 轉譯在串流中產生的失敗（例如工具參數無法解析）只會回給 Codex，
   // 不會經過 HTTP 錯誤路徑；這裡補記一筆，管理頁「最近的錯誤」與診斷包才看得到。
@@ -19481,7 +19967,8 @@ export async function handleWebSocketResponseInner(
   );
   if (captureId) captureWrite(captureId, "request.json", JSON.stringify(body, null, 2));
   const stopHeartbeat = startWebSocketHeartbeat(socket);
-  const meta = { connectionNamespace: connectionState?.connectionNamespace ?? null, transport: "websocket", startedAt };
+  const meta = { connectionNamespace: connectionState?.connectionNamespace ?? null, transport: "websocket", startedAt,
+    upstreamState: connectionState };
   try {
     const upstream = await fetchModelUpstream(
       request.headers,
@@ -19737,6 +20224,8 @@ function handleWebSocketUpgrade(request, socket, head) {
     activeAbortController?.abort();
     connectionState.session?.destroy();
     connectionState.session = null;
+    connectionState.customSession?.destroy();
+    connectionState.customSession = null;
   };
   socket.on("close", teardown);
   socket.on("error", teardown);
@@ -27224,6 +27713,13 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "偵測結果：上游不檢查 service_tier，無法確認是否生效，因此沒有自動開啟。": "Test result: the provider doesn't validate service_tier, so there's no way to confirm it works; Fast was not turned on automatically.",
 "偵測結果：上次沒有問到結果，可以重新偵測。": "Test result: the last test got no answer. You can test again.",
 "尚未偵測（新增這個模型時還沒有這項偵測），可以按「重新偵測」。": "Not tested yet (this model was added before this test existed). Click “Test again”.",
+"偵測 WebSocket": "Test WebSocket",
+"偵測 WebSocket：{name}": "Test WebSocket: {name}",
+"使用 WebSocket 連線上游": "Connect to the provider over WebSocket",
+"偵測結果：上游支援 WebSocket 並能接續對話，已自動開啟。": "Test result: the provider supports WebSocket and can continue a conversation, so it was turned on automatically.",
+"偵測結果：上游不支援 WebSocket，或無法接續對話。": "Test result: the provider doesn't support WebSocket or can't continue a conversation over it.",
+"開啟後，同一對話後續只傳送新增內容，不必每輪重傳完整歷史；token 計費方式不變。連不上時自動改用 HTTP。": "When on, later turns in a chat send only new content instead of the full history; token billing doesn't change. If the connection fails, HTTP is used automatically.",
+"偵測沒有確認能接續對話，因此每輪仍會傳送完整歷史。": "The test hasn't confirmed that conversations can be continued, so every turn still sends the full history.",
 "偵測並啟用": "Test and enable",
 "多選時由 AI 依需求挑選：GPT Image 裡一般生圖偏好 Flare、精細改圖偏好 Sunburst，2.6 優先於 2.5；Nano Banana 裡一般生圖用 2.1、複雜構圖與圖中文字用 Pro、大量求快用 2 Lite。Image 2、Nano Banana 2 與初代給指定或相容需求使用。": "With several models selected, the AI chooses as needed: among GPT Image, Flare for general generation and Sunburst for precise edits, with 2.6 ahead of 2.5; among Nano Banana, 2.1 for general use, Pro for complex compositions and in-image text, and 2 Lite for fast bulk output. Image 2, Nano Banana 2 and the original Nano Banana are for explicit requests or compatibility.",
 "正在讀取供應商模型清單（不生圖、不計費）…": "Reading the provider's model list (no images generated, no charge)…",
@@ -27428,7 +27924,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "已添加，可重新設定": "Added; can be reconfigured",
 "已添加": "Added",
 "正在查詢模型清單…": "Fetching the model list…",
-"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. {count} models in total; only those that pass are added.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有 WebSocket、工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, WebSocket, and other capabilities, which the provider may bill. {count} models in total; only those that pass are added.",
 "完成後會重新啟動路由器，進行中的對話會短暫重新連線。": " The router then restarts, and active chats reconnect briefly.",
 "目前設有全域 model_context_window = {value}，它會覆蓋各模型的上下文設定。": "A global model_context_window = {value} is set and overrides each model's context.",
 "例如 {value}": "e.g. {value}",
@@ -27470,7 +27966,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "由上游決定：這個介面不送出輸出上限，因此不需要設定。": "Decided upstream: this interface doesn't send an output limit, so there's nothing to set.",
 "顯示名稱": "Display name",
 "只影響選擇器裡顯示的名稱；上游模型 ID 與選擇器 ID 不變。": "Only changes the name shown in the picker; the upstream model ID and picker ID stay the same.",
-"修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to the API, reasoning effort, modes, Fast, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
+"修改介面、推理強度、工作模式、Fast、WebSocket 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。": "Changes to the API, reasoning effort, modes, Fast, WebSocket, or output limits restart the router. After saving, you’ll see a prompt if {app} also needs to restart.",
 "顯示名稱不能是空白。": "The display name can't be empty.",
 "修改模型：{name}": "Edit model: {name}",
 "查詢模型": "Fetch models",
@@ -27557,7 +28053,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "會刪除它的 {count} 個模型：#one": "This deletes its only model:",
 "將用 Claude 訂閱帳號測試以下 {count} 個模型：#one": "This model will be tested with your Claude subscription:",
 "將用「{provider}」實際生圖測試以下 {count} 個模型：#one": "This model will be tested by generating an image with “{provider}”:",
-"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, and other capabilities, which the provider may bill. It's added only if it passes.",
+"Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有 WebSocket、工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。#one": "Probes cover up to five Responses levels, five Chat levels plus an invalid control, WebSocket, and other capabilities, which the provider may bill. It's added only if it passes.",
 "已連接 {count} 個模型，可以再添加。#one": " {count} model connected; you can add more.",
 "已選 {count} 個模型#one": "{count} model selected",
 "將向「{provider}」探測以下 {count} 個模型：#one": "This model will be probed on “{provider}”:",
@@ -30817,6 +31313,7 @@ function jobTitle(type, fallback) {
     "repair-models": t("同步與修復模型清單"), "add-models": t("添加模型"), "remove-models": t("刪除模型"),
     "reorder-models": t("調整模型順序"), "edit-model": t("修改模型"), "add-provider": t("新增供應商"), install: t("首次設定"), "install-claude": t("首次設定"),
     "detect-fast": t("偵測 Fast"),
+    "detect-websocket": t("偵測 WebSocket"),
     "edit-provider": t("修改供應商"), "remove-provider": t("移除供應商"), "replace-key": t("更換 API Key"),
     "add-backup-key": t("新增備用 API Key"), "remove-backup-key": t("移除備用 API Key"),
     "restart-router": t("重新啟動路由器"), "restart-desktop": t("重新啟動桌面版"), update: t("更新路由器"),
@@ -31174,7 +31671,7 @@ function modelPicker({ onChange, allowConfigured = false, idPattern = MODEL_ID_P
 
 function probeWarning(count, restartNote) {
   return banner("warn", "alert",
-    t("Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
+    t("Responses 最多探測五檔推理強度，Chat 另測五檔和一個無效值，還有 WebSocket、工具等能力探測，可能依供應商計費。共 {count} 個模型；只有通過探測的才會加入。", { count }) +
       (restartNote ? t("完成後會重新啟動路由器，進行中的對話會短暫重新連線。") : ""));
 }
 
@@ -31430,6 +31927,17 @@ function fastStatusText(model) {
   }
 }
 
+// 上次 WebSocket 偵測的結果。
+function webSocketStatusText(model) {
+  if (model.webSocketManual) return model.webSocket ? t("目前：手動開啟。") : t("目前：手動關閉。");
+  switch (model.webSocketProbe) {
+    case "supported": return t("偵測結果：上游支援 WebSocket 並能接續對話，已自動開啟。");
+    case "unsupported": return t("偵測結果：上游不支援 WebSocket，或無法接續對話。");
+    case "unknown": return t("偵測結果：上次沒有問到結果，可以重新偵測。");
+    default: return t("尚未偵測（新增這個模型時還沒有這項偵測），可以按「重新偵測」。");
+  }
+}
+
 function modeEffortFields(model, boxes) {
   const fields = [
     { key: "ultra", name: "Ultra", note: t("自動分工") },
@@ -31556,6 +32064,18 @@ function openEditModel(model) {
       modal.close();
       runJob("detect-fast", { slug: model.slug }, { title: t("偵測 Fast：{name}", { name: model.displayName }) });
     } }, icon("refresh"), t("重新偵測")))) : null;
+  // WebSocket：只有 Responses 路由可以切換。
+  const webSocketBox = model.webSocketConfigurable ? h("input", { type: "checkbox", checked: Boolean(model.webSocket) }) : null;
+  const webSocketField = webSocketBox ? h("div", { class: "field" },
+    h("label", { class: "check-line" }, webSocketBox, h("span", { text: t("使用 WebSocket 連線上游") })),
+    h("span", { class: "hint", text: webSocketStatusText(model) }),
+    h("span", { class: "hint", text: t("開啟後，同一對話後續只傳送新增內容，不必每輪重傳完整歷史；token 計費方式不變。連不上時自動改用 HTTP。") }),
+    model.webSocket && model.webSocketProbe !== "supported"
+      ? h("span", { class: "hint warn", text: t("偵測沒有確認能接續對話，因此每輪仍會傳送完整歷史。") }) : null,
+    h("div", {}, h("button", { type: "button", class: "button small", onclick: () => {
+      modal.close();
+      runJob("detect-websocket", { slug: model.slug }, { title: t("偵測 WebSocket：{name}", { name: model.displayName }) });
+    } }, icon("refresh"), t("重新偵測")))) : null;
   // 推理強度：探測只認得標準檔位，其他檔位（例如 Gemini 的 Extra High）讓使用者自行勾選。
   const effortBoxes = model.effortsConfigurable
     ? EFFORTS.map((effort) => ({ effort, box: h("input", { type: "checkbox", checked: (model.efforts || []).includes(effort) }) }))
@@ -31575,9 +32095,10 @@ function openEditModel(model) {
     effortField,
     modes.node,
     fastField,
+    webSocketField,
     globalContextBanner(),
     info,
-    paragraph(t("修改介面、推理強度、工作模式、Fast 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
+    paragraph(t("修改介面、推理強度、工作模式、Fast、WebSocket 或輸出上限會重新啟動路由器。若需重新啟動 {app}，儲存後會提示你。", { app: desktopName() }), "note"),
   ];
   const modal = openModal({ title: t("修改模型"), body });
   modal.setFoot(h("span", { class: "grow" }),
@@ -31595,6 +32116,8 @@ function openEditModel(model) {
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
+      // 同時改成 Chat 介面時不送出：Chat 沒有 WebSocket。
+      if (webSocketBox && webSocketBox.checked !== Boolean(model.webSocket) && params.protocol !== "chat") params.webSocket = webSocketBox.checked;
       if (effortBoxes) {
         const efforts = modes.available();
         if (!efforts.length && model.efforts?.length) { toast(t("至少要保留一個推理強度。"), "error"); return; }
