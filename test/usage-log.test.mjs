@@ -28,19 +28,25 @@ test("summarizeUsage 依模型彙整並計算快取命中率", () => {
   assert.equal(installer.summarizeUsage([]).total.cacheHitRate, null);
 });
 
-test("unknown ACP cache reads do not count as misses or hide a reported zero", () => {
+test("所有模型未回報快取讀取時按零命中統計，保留原始紀錄", () => {
   const missing = { at: "2026-12-11T00:00:01Z", model: "neon", input: 500, cached: null };
   const known = { ...missing, input: 100, cached: 80 };
   const zero = { ...missing, input: 100, cached: 0 };
-  assert.equal(installer.summarizeUsage([missing]).total.cacheHitRate, null);
+  assert.equal(installer.summarizeUsage([missing]).total.cacheHitRate, 0);
   assert.equal(installer.summarizeUsage([missing, zero]).total.cacheHitRate, 0);
   const rows = [known, missing, zero];
   const { total, models } = installer.summarizeUsage(rows);
   assert.equal(total.input, 700);
-  assert.equal(total.cacheHitRate, 0.4);
-  assert.equal(models[0].cacheHitRate, 0.4);
+  assert.equal(total.cacheHitRate, 80 / 700);
+  assert.equal(models[0].cacheHitRate, 80 / 700);
   const [bucket] = installer.usageSeries(rows, Date.parse(missing.at), Date.parse(missing.at) + 1000, 1);
-  assert.equal(bucket.unknownCacheInput, 500);
+  assert.equal(bucket.input, 700);
+  assert.equal(bucket.cached, 80);
+  assert.equal(missing.cached, null);
+  const sharkora = { ...missing, provider: "sharkora", model: "custom/sharkora-gemini-4-neon", hasUsage: true };
+  const mixed = installer.summarizeUsage([known, sharkora, { ...missing, input: 0, hasUsage: false }]);
+  assert.equal(mixed.total.cacheHitRate, 80 / 600);
+  assert.equal(mixed.models.find(item => item.provider === "sharkora").cacheHitRate, 0);
 });
 
 test("各模型的首次輸出與總耗時取平均，TPS 取中位數，各自採計有數值的請求", () => {
@@ -249,4 +255,18 @@ test("HTTP 分段：兩個並行請求、換 Key 重試，以及標頭後延遲�
     assert.equal(m.dispatchToHeadersMs, m.sendMs + m.waitHeadersMs);
     assert.equal(r.firstOutputMs, m.beforeDispatchMs + m.previousAttemptsMs + m.dispatchToHeadersMs + m.headersToFirstOutputMs);
   }
+});
+
+test("最近請求先按模型篩選再分頁，保留其他模型選項與原始順序", () => {
+  const rows = Array.from({ length: 205 }, (_, i) => ({
+    at: new Date(1700000000000 + i * 1000).toISOString(), model: i % 2 ? "a" : "b",
+  }));
+  const result = installer.recentUsagePage(rows, { model: "a", page: 2 });
+  assert.deepEqual(result.pagination, { page: 2, pages: 2, total: 102 });
+  assert.deepEqual(result.entries.map(r => r.at), [rows[3].at, rows[1].at]);
+  assert.deepEqual(result.recentModels.sort(), ["a", "b"]);
+  assert.equal(installer.recentUsagePage(rows, { model: "" }).pagination.total, 205);
+  assert.deepEqual(installer.recentUsagePage(rows, { model: "gone", page: 3 }).pagination,
+    { page: 1, pages: 1, total: 0 });
+  assert.equal(installer.recentUsagePage(rows, { includeEntries: false }).entries.length, 0);
 });

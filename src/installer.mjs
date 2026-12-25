@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.56.1";
+const INSTALLER_VERSION = "1.57.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10473,13 +10473,7 @@ function recordedOutputTps(record) {
   return windowMs >= usageMinGenerationMs && tokens >= 2 ? (tokens - 1) * 1000 / windowMs : null;
 }
 
-// 未回報快取的輸入仍計入用量，計算命中率時才從分母扣掉。
-function trackUnknownCache(target, record) {
-  if (record.cached === null && record.input > 0) {
-    target.unknownCacheInput = (target.unknownCacheInput || 0) + Number(record.input);
-  }
-}
-
+// 所有輸入都計入命中率分母，未回報的快取讀取量按零計算，原始日誌保留 null。
 // 使用記錄頁的趨勢小圖：把時間範圍切成固定數量的區段，各自累計請求、失敗、快取與耗時。
 export function usageSeries(records, since, until, count = 24) {
   const span = Math.max(1, until - since) / count;
@@ -10489,7 +10483,6 @@ export function usageSeries(records, since, until, count = 24) {
     if (!Number.isFinite(at) || at < since || at > until) continue;
     const bucket = buckets[Math.min(count - 1, Math.floor((at - since) / span))];
     bucket.requests += 1;
-    trackUnknownCache(bucket, record);
     if (record.status === "failed") bucket.failed += 1;
     for (const field of ["input", "cached", "output"]) bucket[field] += Number(record[field]) || 0;
     if (Number.isFinite(record.durationMs) && record.durationMs >= 0) {
@@ -10513,7 +10506,6 @@ export function summarizeUsage(records) {
       durationSamples: 0, firstOutputMs: 0, firstOutputSamples: 0, outputTps: [] };
     for (const target of [entry, total]) {
       target.requests += 1;
-      trackUnknownCache(target, record);
       for (const field of ["input", "cached", "cacheWrite", "output", "reasoning"]) target[field] += Number(record[field]) || 0;
       if (record.status === "failed") target.failed += 1;
     }
@@ -10535,10 +10527,7 @@ export function summarizeUsage(records) {
     if (record.background) entry.background += 1;
     byModel.set(key, entry);
   }
-  const rate = (item) => {
-    const knownInput = item.input - (item.unknownCacheInput || 0);
-    return knownInput > 0 ? item.cached / knownInput : null;
-  };
+  const rate = (item) => item.input > 0 ? item.cached / item.input : null;
   return {
     total: { ...total, cacheHitRate: rate(total), avgDurationMs: usageAverage(total.durationMs, totalDurationSamples),
       avgFirstOutputMs: usageAverage(totalFirstOutputMs, totalFirstOutputSamples) },
@@ -10554,7 +10543,7 @@ export function summarizeUsage(records) {
   };
 }
 
-function managerUsage({ page = 1, sinceHours = 24, asOf, entries: includeEntries = true } = {}) {
+function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, entries: includeEntries = true } = {}) {
   const now = Date.now();
   const snapshot = Number.isSafeInteger(asOf) && asOf <= now && asOf >= now - hourMs ? asOf : now;
   const hours = Math.min(Math.max(Number(sinceHours) || 24, 1), usageHistoryHours);
@@ -10582,16 +10571,25 @@ function managerUsage({ page = 1, sinceHours = 24, asOf, entries: includeEntries
       } catch { /* 寫到一半的行 */ }
     }
   }
-  recent.sort((left, right) => right.at.localeCompare(left.at));
-  const pages = Math.max(1, Math.ceil(recent.length / usagePageSize));
-  const current = Number.isSafeInteger(page) ? Math.min(Math.max(1, page), pages) : 1;
-  const offset = (current - 1) * usagePageSize;
   return {
     sinceHours: hours, summary: summarizeUsage(summaryRecords), asOf: snapshot,
     series: usageSeries(summaryRecords, summarySince, snapshot),
-    entries: includeEntries === false ? [] : recent.slice(offset, offset + usagePageSize).map((record) => ({ ...record, outputTps: recordedOutputTps(record) })),
-    pagination: { page: current, pages, total: recent.length },
+    ...recentUsagePage(recent, { model, page, includeEntries }),
     logPath: usageLogPath,
+  };
+}
+
+export function recentUsagePage(recent, { model = "", page = 1, includeEntries = true } = {}) {
+  const recentModels = [...new Set(recent.map(record => record.model).filter(Boolean))];
+  const filtered = model ? recent.filter(record => record.model === model) : recent;
+  const pages = Math.max(1, Math.ceil(filtered.length / usagePageSize));
+  const current = Number.isSafeInteger(page) ? Math.min(Math.max(1, page), pages) : 1;
+  const offset = (current - 1) * usagePageSize;
+  return {
+    recentModels,
+    entries: includeEntries === false ? [] : filtered.toSorted((left, right) => right.at.localeCompare(left.at))
+      .slice(offset, offset + usagePageSize).map(record => ({ ...record, outputTps: recordedOutputTps(record) })),
+    pagination: { page: current, pages, total: filtered.length },
   };
 }
 

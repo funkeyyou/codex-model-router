@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.56.1";
+const INSTALLER_VERSION = "1.57.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10551,13 +10551,7 @@ function recordedOutputTps(record) {
   return windowMs >= usageMinGenerationMs && tokens >= 2 ? (tokens - 1) * 1000 / windowMs : null;
 }
 
-// 未回報快取的輸入仍計入用量，計算命中率時才從分母扣掉。
-function trackUnknownCache(target, record) {
-  if (record.cached === null && record.input > 0) {
-    target.unknownCacheInput = (target.unknownCacheInput || 0) + Number(record.input);
-  }
-}
-
+// 所有輸入都計入命中率分母，未回報的快取讀取量按零計算，原始日誌保留 null。
 // 使用記錄頁的趨勢小圖：把時間範圍切成固定數量的區段，各自累計請求、失敗、快取與耗時。
 export function usageSeries(records, since, until, count = 24) {
   const span = Math.max(1, until - since) / count;
@@ -10567,7 +10561,6 @@ export function usageSeries(records, since, until, count = 24) {
     if (!Number.isFinite(at) || at < since || at > until) continue;
     const bucket = buckets[Math.min(count - 1, Math.floor((at - since) / span))];
     bucket.requests += 1;
-    trackUnknownCache(bucket, record);
     if (record.status === "failed") bucket.failed += 1;
     for (const field of ["input", "cached", "output"]) bucket[field] += Number(record[field]) || 0;
     if (Number.isFinite(record.durationMs) && record.durationMs >= 0) {
@@ -10591,7 +10584,6 @@ export function summarizeUsage(records) {
       durationSamples: 0, firstOutputMs: 0, firstOutputSamples: 0, outputTps: [] };
     for (const target of [entry, total]) {
       target.requests += 1;
-      trackUnknownCache(target, record);
       for (const field of ["input", "cached", "cacheWrite", "output", "reasoning"]) target[field] += Number(record[field]) || 0;
       if (record.status === "failed") target.failed += 1;
     }
@@ -10613,10 +10605,7 @@ export function summarizeUsage(records) {
     if (record.background) entry.background += 1;
     byModel.set(key, entry);
   }
-  const rate = (item) => {
-    const knownInput = item.input - (item.unknownCacheInput || 0);
-    return knownInput > 0 ? item.cached / knownInput : null;
-  };
+  const rate = (item) => item.input > 0 ? item.cached / item.input : null;
   return {
     total: { ...total, cacheHitRate: rate(total), avgDurationMs: usageAverage(total.durationMs, totalDurationSamples),
       avgFirstOutputMs: usageAverage(totalFirstOutputMs, totalFirstOutputSamples) },
@@ -10632,7 +10621,7 @@ export function summarizeUsage(records) {
   };
 }
 
-function managerUsage({ page = 1, sinceHours = 24, asOf, entries: includeEntries = true } = {}) {
+function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, entries: includeEntries = true } = {}) {
   const now = Date.now();
   const snapshot = Number.isSafeInteger(asOf) && asOf <= now && asOf >= now - hourMs ? asOf : now;
   const hours = Math.min(Math.max(Number(sinceHours) || 24, 1), usageHistoryHours);
@@ -10660,16 +10649,25 @@ function managerUsage({ page = 1, sinceHours = 24, asOf, entries: includeEntries
       } catch { /* 寫到一半的行 */ }
     }
   }
-  recent.sort((left, right) => right.at.localeCompare(left.at));
-  const pages = Math.max(1, Math.ceil(recent.length / usagePageSize));
-  const current = Number.isSafeInteger(page) ? Math.min(Math.max(1, page), pages) : 1;
-  const offset = (current - 1) * usagePageSize;
   return {
     sinceHours: hours, summary: summarizeUsage(summaryRecords), asOf: snapshot,
     series: usageSeries(summaryRecords, summarySince, snapshot),
-    entries: includeEntries === false ? [] : recent.slice(offset, offset + usagePageSize).map((record) => ({ ...record, outputTps: recordedOutputTps(record) })),
-    pagination: { page: current, pages, total: recent.length },
+    ...recentUsagePage(recent, { model, page, includeEntries }),
     logPath: usageLogPath,
+  };
+}
+
+export function recentUsagePage(recent, { model = "", page = 1, includeEntries = true } = {}) {
+  const recentModels = [...new Set(recent.map(record => record.model).filter(Boolean))];
+  const filtered = model ? recent.filter(record => record.model === model) : recent;
+  const pages = Math.max(1, Math.ceil(filtered.length / usagePageSize));
+  const current = Number.isSafeInteger(page) ? Math.min(Math.max(1, page), pages) : 1;
+  const offset = (current - 1) * usagePageSize;
+  return {
+    recentModels,
+    entries: includeEntries === false ? [] : filtered.toSorted((left, right) => right.at.localeCompare(left.at))
+      .slice(offset, offset + usagePageSize).map(record => ({ ...record, outputTps: recordedOutputTps(record) })),
+    pagination: { page: current, pages, total: filtered.length },
   };
 }
 
@@ -26762,6 +26760,8 @@ button { font: inherit; color: inherit; }
 
 .panel { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 16px; overflow: hidden; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.panel-head.recent-head { flex-wrap: wrap; }
+.recent-head .actions > select { max-width: min(320px, 65vw); }
 .panel-head h2 { margin: 0; font-size: 14.5px; font-weight: 600; }
 .panel-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .tile { width: 32px; height: 32px; flex: none; border-radius: 9px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-text); }
@@ -27309,7 +27309,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "已恢復": "Recovered",
 "恢復時間：{time}": "Recovered at: {time}",
 "遺失原因：{reason}": "History unavailable: {reason}",
-"未回報快取讀取": "Cache reads not reported",
+"未回報快取讀取，按零命中計算": "Cache reads not reported, counted as zero hits",
 "尚無同對話比較資料": "No previous request for comparison",
 "前綴檢查未發現變動": "No changes in checked prefix",
 "與上次請求相隔 {seconds} 秒": "{seconds}s since previous request",
@@ -27770,6 +27770,9 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "快取寫入": "Cache writes",
 "官方": "Official",
 "最近的請求": "Recent requests",
+"篩選請求模型": "Filter requests by model",
+"全部模型": "All models",
+"此模型近 30 天沒有請求記錄。": "No requests for this model in the last 30 days.",
 "首次輸出": "First output",
 "HTTP 分段計時": "HTTP timing breakdown",
 "首次送出前": "Before first dispatch",
@@ -29333,6 +29336,7 @@ function modelStatCells(stats) {
 // ---- 使用記錄 -------------------------------------------------------------------
 // 與「最近的錯誤」分開：每一輪的模型、token 用量、快取命中與耗時，方便回頭排查用量與快取情況。
 let usageData = null;
+let usageModel = "";
 let usageHours = 24;
 let usageLoading = false;
 
@@ -29346,7 +29350,7 @@ async function loadUsage(page = 1, asOf) {
   usageLoading = true;
   renderView();
   try {
-    usageData = await api("/api/query", { method: "POST", body: { type: "usage", params: { sinceHours: usageHours, page, asOf } } });
+    usageData = await api("/api/query", { method: "POST", body: { type: "usage", params: { sinceHours: usageHours, page, asOf, model: usageModel } } });
   } catch (error) {
     usageData = { error: error.message };
   } finally {
@@ -29368,7 +29372,7 @@ function usageFamily(item) {
 
 function cacheHint(entry) {
   const info = entry.cacheTrace;
-  const lines = entry.cached == null ? [t("未回報快取讀取")] : [];
+  const lines = entry.hasUsage && entry.input > 0 && entry.cached == null ? [t("未回報快取讀取，按零命中計算")] : [];
   if (info?.baseline === false) lines.push(t("尚無同對話比較資料"));
   if (Array.isArray(info?.changes)) {
     const labels = { route: t("路由變更"), system: t("系統指令變更"), tools: t("工具設定變更"),
@@ -29381,8 +29385,7 @@ function cacheHint(entry) {
 }
 
 function cacheRate(item) {
-  const knownInput = item.input - (item.unknownCacheInput || 0);
-  return knownInput > 0 && item.cached != null ? item.cached / knownInput : null;
+  return item.input > 0 ? (item.cached ?? 0) / item.input : null;
 }
 
 function percent(value) {
@@ -29474,7 +29477,16 @@ function renderUsage() {
         num(formatTokens(item.output)), num(formatRequestDuration(item.avgFirstOutputMs)),
         num(formatRequestDuration(item.avgDurationMs)), num(formatOutputTps(item.medianOutputTps)))))))));
   const { entries, pagination, asOf } = usageData;
-  const paging = pagination.pages > 1 ? h("div", { class: "actions", "aria-busy": String(usageLoading) },
+  const slugs = new Set(usageData.recentModels || []);
+  if (usageModel) slugs.add(usageModel);
+  const options = [...slugs].map(slug => ({ slug, label: modelLabel(slug) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const filter = h("select", { "aria-label": t("篩選請求模型"), disabled: usageLoading,
+    onchange: event => { usageModel = event.target.value; loadUsage(1, asOf); } },
+    h("option", { value: "", selected: !usageModel, text: t("全部模型") }),
+    options.map(({ slug, label }, i) => h("option", { value: slug, selected: slug === usageModel, title: slug,
+      text: options[i - 1]?.label === label || options[i + 1]?.label === label ? label + " (" + slug + ")" : label })));
+  const paging = pagination.pages > 1 || usageModel ? h("div", { class: "actions", "aria-busy": String(usageLoading) },
     h("span", { class: "faint", "aria-live": "polite", text: t("第 {page} / {pages} 頁 · 共 {total} 筆", pagination) }),
     h("div", { class: "actions" },
       h("button", { type: "button", class: "button small", disabled: usageLoading || pagination.page <= 1,
@@ -29482,10 +29494,10 @@ function renderUsage() {
       h("button", { type: "button", class: "button small", disabled: usageLoading || pagination.page >= pagination.pages,
         onclick: () => loadUsage(pagination.page + 1, asOf) }, t("下一頁")))) : null;
   parts.push(h("div", { class: "panel" },
-    h("div", { class: "panel-head" },
+    h("div", { class: "panel-head recent-head" },
       h("div", {}, h("h2", { text: t("最近的請求") }), h("span", { class: "faint", text: t("近 30 天 · 每頁 100 筆") })),
-      paging),
-    entries.length === 0 ? h("div", { class: "empty", text: t("近 30 天沒有請求記錄。") }) : h("div", { class: "table-wrap" }, h("table", { class: "fixed-table" },
+      h("div", { class: "actions" }, filter, paging)),
+    entries.length === 0 ? h("div", { class: "empty", text: usageModel ? t("此模型近 30 天沒有請求記錄。") : t("近 30 天沒有請求記錄。") }) : h("div", { class: "table-wrap" }, h("table", { class: "fixed-table" },
       h("thead", {}, h("tr", {}, h("th", { class: "w-time", text: t("時間") }), h("th", { text: t("模型") }),
         h("th", { class: "w-state", text: t("狀態") }), h("th", { class: "w-num", text: t("輸入") }),
         h("th", { class: "w-num", text: t("快取命中") }), h("th", { class: "w-num", text: t("輸出") }),
