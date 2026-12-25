@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.57.0";
+const INSTALLER_VERSION = "1.57.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -13423,7 +13423,8 @@ function isAutomationBootstrap(item, text) {
     /^<heartbeat>\s*<automation_id>[^<>\s]+<\/automation_id>\s*<instructions>[\s\S]+<\/instructions>\s*<\/heartbeat>$/.test(text);
 }
 
-const HOST_CONTEXT_SNAPSHOT_NAME = /^codex_apps_(?:open_page|selected_page_part_[1-9]\d{0,3}_of_[1-9]\d{0,3})$/;
+// Pages 與 MCP App 都會在接續回合注入無 call_id 的快照，只接受已知名稱。
+const HOST_CONTEXT_SNAPSHOT_NAME = /^(?:codex_apps_(?:open_page|selected_page_part_[1-9]\d{0,3}_of_[1-9]\d{0,3})|mcp_app_(?:context|sessions|state))$/;
 
 function codexStandaloneOutputText(item, allowBootstrap) {
   if (item.type !== "function_call_output" || (item.call_id != null && typeof item.call_id !== "string")) return null;

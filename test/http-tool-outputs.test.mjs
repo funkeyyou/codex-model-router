@@ -15,6 +15,11 @@ const openPage = (extra = {}) => output({ id: "fco_open", name: "codex_apps_open
   output: '{"page_id":null}', ...extra });
 const selectedPage = (extra = {}) => output({ id: "fco_selected", name: "codex_apps_selected_page_part_1_of_1",
   namespace: "agent", output: 'Companion Page snapshot part 1 of 1:\n{"page_id":null,"document_view":null}', ...extra });
+const mcpSnapshots = [
+  ["mcp_app_context", '{"sessionId":"session:fixture","context":null}'],
+  ["mcp_app_sessions", 'Current MCP app sessions: ["session:fixture"].'],
+  ["mcp_app_state", '{"sessionId":"session:fixture","app":"Fixture","placement":"inline","visible":true}'],
+].map(([name, text]) => output({ namespace: "agent", id: `fco_${name}`, name, output: text }));
 const automation = (extra = {}) => output({ name: "automation_update", namespace: "codex_app",
   output: "Automation: Daily review\nAutomation ID: fixture", ...extra });
 const automationRun = (extra = {}) => output({ id: "fco_run", name: "automation_run", namespace: "agent",
@@ -38,6 +43,24 @@ test("Codex Page snapshots become context messages, including incremental contin
   assert.equal(router.normalizeHttpToolOutputs({ input: [multi] }).input[0].type, "message");
   // 快照不會吃掉真正的工具結果配對，之後的結果仍需要正確 call_id。
   assert.throws(() => router.normalizeHttpToolOutputs({ input: [call, openPage(), output()] }), { code: "tool_output_call_id_missing" });
+});
+
+test("MCP app snapshots survive replay without consuming real tool calls", () => {
+  const expected = mcpSnapshots.map(item => ({ type: "message", role: "user",
+    content: [{ type: "input_text", text: `[${item.name}]\n${item.output}` }] }));
+  assert.deepEqual(router.normalizeHttpToolOutputs({ input: mcpSnapshots }, true).input, expected);
+  const body = { input: [call, ...mcpSnapshots, output({ id: call.id })] };
+  const fixed = router.normalizeHttpToolOutputs(body);
+  assert.deepEqual(fixed.input.slice(1, -1), expected);
+  assert.equal(fixed.input.at(-1).call_id, call.call_id);
+  assert.strictEqual(router.normalizeHttpToolOutputs(fixed), fixed);
+  const paired = { input: [call, { ...mcpSnapshots[0], call_id: call.call_id }] };
+  assert.strictEqual(router.normalizeHttpToolOutputs(paired), paired);
+  for (const change of [{ namespace: "functions" }, { name: "mcp_app_state_extra" }, { name: "mcp_app_tool" },
+    { type: "custom_tool_call_output" }, { call_id: 12 }, { output: " " }, { output: [{ type: "input_image" }] }]) {
+    assert.throws(() => router.normalizeHttpToolOutputs({ input: [{ ...mcpSnapshots[0], ...change }] }),
+      { status: 422, code: "tool_output_call_id_missing" });
+  }
 });
 
 test("ambient browser context preserves content without consuming pending tool results", () => {
@@ -75,7 +98,7 @@ test("known standalone outputs accept missing, null and blank call IDs and struc
   const browser = output({ name: "browser_tabs", namespace: "agent",
     output: '<in-app-browser-context source="ambient-ui-state">Fixture</in-app-browser-context>' });
   const delegated = delegation();
-  const items = [openPage(), selectedPage(), browser, delegated, automation(), automation({ output: heartbeat }), automationRun()];
+  const items = [openPage(), selectedPage(), ...mcpSnapshots, browser, delegated, automation(), automation({ output: heartbeat }), automationRun()];
   for (const callId of [undefined, null, "", " \t"]) {
     for (const item of items) {
       const text = item === delegated ? item.output : `[${item.name}]\n${item.output}`;
@@ -242,6 +265,7 @@ for (const model of ["official-test", route.pickerSlug]) {
     await turn({ model, input: [{ role: "user", content: "lookup" }] });
     const next = { model, previous_response_id: "resp_1", input: [
       output({ id: call.id }), delegation(), openPage({ call_id: "" }), selectedPage(), automation(), automationRun(),
+      ...mcpSnapshots,
     ] };
     await turn(next);
     await turn(next);
@@ -258,14 +282,17 @@ for (const model of ["official-test", route.pickerSlug]) {
     assert.match(sent[1].input[5].content[0].text, /^\[codex_apps_selected_page_part_1_of_1\]\n/);
     assert.equal(sent[1].input[6].content[0].text, `[automation_update]\n${automation().output}`);
     assert.equal(sent[1].input[7].content[0].text, `[automation_run]\n${automationRun().output}`);
+    assert.deepEqual(sent[1].input.slice(8).map(item => item.content[0].text),
+      mcpSnapshots.map(item => `[${item.name}]\n${item.output}`));
     const response = await originalFetch(`http://127.0.0.1:${port}/v1/responses/compact`, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ model, input: [delegation("summary"), automationRun()] }),
+      body: JSON.stringify({ model, input: [delegation("summary"), automationRun(), ...mcpSnapshots] }),
     });
     assert.equal(response.status, 200);
     await response.text();
     assert.equal(sent.at(-1).input[0].type, "message");
     assert.equal(sent.at(-1).input[1].content[0].text, `[automation_run]\n${automationRun().output}`);
+    assert.deepEqual(sent.at(-1).input.slice(2), sent[1].input.slice(8));
     const count = sent.length;
     const rejected = await originalFetch(`http://127.0.0.1:${port}/v1/responses`, {
       method: "POST", headers: { ...headers, "content-type": "application/json" },
