@@ -109,7 +109,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.57.1";
+const INSTALLER_VERSION = "1.57.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10621,7 +10621,7 @@ export function summarizeUsage(records) {
   };
 }
 
-function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, entries: includeEntries = true } = {}) {
+function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, hideBackground = false, entries: includeEntries = true } = {}) {
   const now = Date.now();
   const snapshot = Number.isSafeInteger(asOf) && asOf <= now && asOf >= now - hourMs ? asOf : now;
   const hours = Math.min(Math.max(Number(sinceHours) || 24, 1), usageHistoryHours);
@@ -10652,12 +10652,13 @@ function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, entries: in
   return {
     sinceHours: hours, summary: summarizeUsage(summaryRecords), asOf: snapshot,
     series: usageSeries(summaryRecords, summarySince, snapshot),
-    ...recentUsagePage(recent, { model, page, includeEntries }),
+    ...recentUsagePage(recent, { model, page, includeEntries, hideBackground }),
     logPath: usageLogPath,
   };
 }
 
-export function recentUsagePage(recent, { model = "", page = 1, includeEntries = true } = {}) {
+export function recentUsagePage(recent, { model = "", page = 1, includeEntries = true, hideBackground = false } = {}) {
+  if (hideBackground === true) recent = recent.filter(record => !record.background);
   const recentModels = [...new Set(recent.map(record => record.model).filter(Boolean))];
   const filtered = model ? recent.filter(record => record.model === model) : recent;
   const pages = Math.max(1, Math.ceil(filtered.length / usagePageSize));
@@ -27790,6 +27791,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "輸出 TPS": "Output TPS",
 "從路由器收到請求到第一段串流思考、文字或第一個工具呼叫。": "From router request receipt to the first streamed thinking, text or tool call.",
 "（輸出 tokens − 1）÷ 第一段到最後一段串流輸出的秒數，與 vLLM、genai-perf 相同；沒有串流出來的推理 tokens 不計入。整段一次送達或不到 0.5 秒的回覆不計算。": "(Output tokens − 1) ÷ seconds from the first to the last streamed output, as in vLLM and genai-perf. Reasoning tokens that weren't streamed are excluded. Replies delivered in one burst or spanning under 0.5 s aren't measured.",
+"顯示背景任務": "Show background tasks",
 "近 30 天 · 每頁 100 筆": "Last 30 days · 100 per page",
 "上一頁": "Previous",
 "下一頁": "Next",
@@ -29339,6 +29341,7 @@ function modelStatCells(stats) {
 let usageData = null;
 let usageModel = "";
 let usageHours = 24;
+let showUsageBackground = false;
 let usageLoading = false;
 
 function backgroundKindLabel(kind) {
@@ -29351,7 +29354,7 @@ async function loadUsage(page = 1, asOf) {
   usageLoading = true;
   renderView();
   try {
-    usageData = await api("/api/query", { method: "POST", body: { type: "usage", params: { sinceHours: usageHours, page, asOf, model: usageModel } } });
+    usageData = await api("/api/query", { method: "POST", body: { type: "usage", params: { sinceHours: usageHours, page, asOf, model: usageModel, hideBackground: !showUsageBackground } } });
   } catch (error) {
     usageData = { error: error.message };
   } finally {
@@ -29497,7 +29500,12 @@ function renderUsage() {
   parts.push(h("div", { class: "panel" },
     h("div", { class: "panel-head recent-head" },
       h("div", {}, h("h2", { text: t("最近的請求") }), h("span", { class: "faint", text: t("近 30 天 · 每頁 100 筆") })),
-      h("div", { class: "actions" }, filter, paging)),
+      h("div", { class: "actions" },
+        h("label", { class: "check-line" },
+          h("input", { type: "checkbox", checked: showUsageBackground, disabled: usageLoading,
+            onchange: event => { showUsageBackground = event.target.checked; loadUsage(1, asOf); } }),
+          t("顯示背景任務")),
+        filter, paging)),
     entries.length === 0 ? h("div", { class: "empty", text: usageModel ? t("此模型近 30 天沒有請求記錄。") : t("近 30 天沒有請求記錄。") }) : h("div", { class: "table-wrap" }, h("table", { class: "fixed-table" },
       h("thead", {}, h("tr", {}, h("th", { class: "w-time", text: t("時間") }), h("th", { text: t("模型") }),
         h("th", { class: "w-state", text: t("狀態") }), h("th", { class: "w-num", text: t("輸入") }),

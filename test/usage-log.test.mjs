@@ -270,3 +270,18 @@ test("最近請求先按模型篩選再分頁，保留其他模型選項與原�
     { page: 1, pages: 1, total: 0 });
   assert.equal(installer.recentUsagePage(rows, { includeEntries: false }).entries.length, 0);
 });
+
+test("隱藏背景任務時，模型清單和分頁只計入一般請求，仍可切回完整記錄", () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({
+    at: new Date(1700000000000 + i * 1000).toISOString(), model: "a", background: null,
+  }));
+  for (const background of ["memory", "suggestions", "title", "prediction", "fork-description"]) {
+    rows.push({ at: "2026-12-28T03:20:18Z", model: background === "memory" ? "a" : "b", background });
+  }
+  const result = installer.recentUsagePage(rows, { hideBackground: true, model: "a", page: 2 });
+  assert.deepEqual(result.pagination, { page: 1, pages: 1, total: 100 });
+  assert.deepEqual(result.recentModels, ["a"]);
+  assert.equal(result.entries.length, 100);
+  assert.ok(result.entries.every(row => !row.background));
+  assert.equal(installer.recentUsagePage(rows, { hideBackground: false }).pagination.total, 105);
+});

@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.57.1";
+const INSTALLER_VERSION = "1.57.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10543,7 +10543,7 @@ export function summarizeUsage(records) {
   };
 }
 
-function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, entries: includeEntries = true } = {}) {
+function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, hideBackground = false, entries: includeEntries = true } = {}) {
   const now = Date.now();
   const snapshot = Number.isSafeInteger(asOf) && asOf <= now && asOf >= now - hourMs ? asOf : now;
   const hours = Math.min(Math.max(Number(sinceHours) || 24, 1), usageHistoryHours);
@@ -10574,12 +10574,13 @@ function managerUsage({ page = 1, model = "", sinceHours = 24, asOf, entries: in
   return {
     sinceHours: hours, summary: summarizeUsage(summaryRecords), asOf: snapshot,
     series: usageSeries(summaryRecords, summarySince, snapshot),
-    ...recentUsagePage(recent, { model, page, includeEntries }),
+    ...recentUsagePage(recent, { model, page, includeEntries, hideBackground }),
     logPath: usageLogPath,
   };
 }
 
-export function recentUsagePage(recent, { model = "", page = 1, includeEntries = true } = {}) {
+export function recentUsagePage(recent, { model = "", page = 1, includeEntries = true, hideBackground = false } = {}) {
+  if (hideBackground === true) recent = recent.filter(record => !record.background);
   const recentModels = [...new Set(recent.map(record => record.model).filter(Boolean))];
   const filtered = model ? recent.filter(record => record.model === model) : recent;
   const pages = Math.max(1, Math.ceil(filtered.length / usagePageSize));
