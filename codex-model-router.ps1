@@ -178,7 +178,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.57.2";
+const INSTALLER_VERSION = "1.57.3";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -14344,6 +14344,16 @@ function backgroundPromptTexts(body) {
   return texts.map((text) => text.trimStart());
 }
 
+// 第一階段可能只帶摘要輸入模板。僅標記用量，避免將完整對話改送到其他供應商。
+const rolloutSummaryPrompt = /^Analyze this rollout and produce JSON with (?:`raw_memory`, `rollout_summary`, and `rollout_slug` \(use empty string when unknown\)|`rollout_summary` and `rollout_slug`)\.\s+rollout_context:\s+- rollout_path:/;
+function usageBackgroundKind(body, kind) {
+  if (kind) return kind;
+  const format = body.text?.format;
+  const fields = format?.type === "json_schema" && format.schema?.properties;
+  if (fields?.raw_memory && fields.rollout_summary && fields.rollout_slug) return "memory";
+  return backgroundPromptTexts(body).some(text => rolloutSummaryPrompt.test(text)) ? "memory" : null;
+}
+
 // thread/sample 複製聊天歷史，裡面可能有其他任務的提示詞。優先看本輪的來源標記。
 // WebSocket 把每輪的 metadata 放在訊息內，HTTP 則可能只帶同名標頭。
 function turnMetadata(body, headers) {
@@ -17912,7 +17922,7 @@ export async function fetchModelUpstream(
   meta.history.usage = usageContext({
     requestHeaders, model: body?.model, route: isCustom ? "custom" : "official",
     provider: isLocalCli(route) ? route.transport : provider?.id ?? null,
-    transport: meta.transport || "http", backgroundKind: meta.backgroundKind ?? null, startedAt,
+    transport: meta.transport || "http", backgroundKind: usageBackgroundKind(body, meta.backgroundKind), startedAt,
     combo: comboRole,
   });
   if (route?.transport === "antigravity-cli" && settings.usageLog !== false) {
@@ -19782,7 +19792,7 @@ async function tryUpstreamWebSocketTurn(
     history.usage = usageContext({
       requestHeaders: request.headers, model: message?.model, route: "official", provider: null,
       transport: "upstream-websocket", startedAt,
-      backgroundKind: message[BACKGROUND_KIND] ?? null,
+      backgroundKind: usageBackgroundKind(message, message[BACKGROUND_KIND]),
     });
     if (chain) {
       stats.upstreamWebSocketIncremental += 1;

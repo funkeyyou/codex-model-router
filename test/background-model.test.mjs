@@ -42,6 +42,26 @@ test("辨認 Codex 固定的背景任務提示詞（含自訂模型與預測分�
   assert.equal(kind({ model: "custom/antigravity-neon", input: [...chat, ...userText("請幫我" + titlePrompt)] }), null);
 });
 
+const stageOne = "Analyze this rollout and produce JSON with `raw_memory`, `rollout_summary`, and `rollout_slug` (use empty string when unknown).\n\nrollout_context:\n- rollout_path: fixture";
+const stageOneV2 = "Analyze this rollout and produce JSON with `rollout_summary` and `rollout_slug`.\n\nrollout_context:\n\n- rollout_path: fixture";
+
+test("第一階段摘要只標記使用記錄，保留原模型，普通 Luna 和歷史提示詞不算", async t => {
+  const { router, dir } = await setup(t);
+  writeFileSync(join(dir, "background-model.json"), JSON.stringify({ memory: customRoute.pickerSlug }));
+  const headers = { authorization: "Bearer fixture", "chatgpt-account-id": "fixture" };
+  t.mock.method(globalThis, "fetch", async (_, opts) => {
+    assert.equal(JSON.parse(opts.body).model, "gpt-6-luna");
+    return Response.json({ status: "completed", output: [] });
+  });
+  for (const [input, expected] of [[userText(stageOne), "memory"], [stageOneV2, "memory"],
+    [userText("請解釋 " + stageOne), null], [[...userText(stageOneV2), ...userText("hello")], null]]) {
+    const meta = {};
+    const body = { model: "gpt-6-luna", input };
+    await router.fetchModelUpstream(headers, new URL("http://localhost/v1/responses"), body, Buffer.from(JSON.stringify(body)), undefined, meta);
+    assert.equal(meta.history.usage.backgroundKind, expected);
+  }
+});
+
 test("選了代答模型才改送；模型已刪除或未設定時維持原樣", async (t) => {
   const { router, choose, clear } = await setup(t);
   const body = { model: "gpt-6-luna", input: userText(titlePrompt) };
@@ -270,9 +290,14 @@ test("官方 WebSocket 同時記錄強制改送和跟隨 Codex 的 Tab 預測", 
   rmSync(path);
   await send({ ...prediction, model: "gpt-test" });
   await send({ model: "gpt-test", input: userText("normal") });
-  assert.deepEqual(sent, ["gpt-6-luna", "gpt-test", "gpt-test"]);
+  await send({ model: "gpt-6-luna", input: userText(stageOne) });
+  await send({ model: "gpt-6-luna", input: userText(stageOneV2) });
+  await send({ model: "gpt-6-luna", input: userText("fixture"), text: { format: {
+    type: "json_schema", schema: { properties: { raw_memory: {}, rollout_summary: {}, rollout_slug: {} } },
+  } } });
+  assert.deepEqual(sent, ["gpt-6-luna", "gpt-test", "gpt-test", "gpt-6-luna", "gpt-6-luna", "gpt-6-luna"]);
   const records = readFileSync(join(dir, "usage.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-  assert.deepEqual(records.map(record => record.background), ["prediction", "prediction", null]);
+  assert.deepEqual(records.map(record => record.background), ["prediction", "prediction", null, "memory", "memory", "memory"]);
   assert.ok(records.every(record => record.transport === "upstream-websocket"));
 });
 
