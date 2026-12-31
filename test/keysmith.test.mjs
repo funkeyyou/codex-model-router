@@ -221,6 +221,30 @@ test("gpt-instruct and Keysmith exclude each other and disabling restores baseli
   await installer.setKeysmithEnabled(false, offline);
 });
 
+test("repository gpt-instruct profile installs offline from the embedded source and restores the baseline", async t => {
+  const f = fixture(t, "./original.md");
+  const version = "gpt-instruct-tom-release-v4";
+  const bundled = readFileSync(new URL("../assets/gpt-instruct/gpt-instruct-tom-release-v4.md", import.meta.url), "utf8");
+  const offline = { ...f.options, version, fetchImpl: () => assert.fail("bundled profile must not download") };
+  const statusBefore = await installer.gptInstructStatus(f.options);
+  assert.ok(statusBefore.versions.includes(version));
+  await installer.setGptInstructEnabled(true, offline);
+  const promptPath = join(f.root, "gpt-instruct-global.md");
+  assert.equal(f.config.model_instructions_file, promptPath);
+  assert.equal(readFileSync(promptPath, "utf8"), bundled);
+  assert.equal(hash(readFileSync(promptPath, "utf8")), "81fb8afd59936b78a036300a8eb7553b1bbd157195ccc2aff0f5cb2b39a8f1fc");
+  const record = JSON.parse(readFileSync(join(f.root, "gpt-instruct.json"), "utf8"));
+  assert.equal(record.version, version);
+  assert.equal(record.sources[0].bundled, true);
+  assert.match(record.licenses["gpt-instruct"], /MIT License/);
+  const status = await installer.gptInstructStatus(f.options);
+  assert.equal(status.enabled, true);
+  assert.equal(status.version, version);
+  await installer.setGptInstructEnabled(false, offline);
+  assert.equal(f.config.model_instructions_file, "./original.md");
+  assert.equal((await installer.gptInstructStatus(f.options)).enabled, false);
+});
+
 test("僅 Plus 管理頁建立兩個全域指令面板，其他設定維持可用", () => {
   const code = managerPage.slice(managerPage.indexOf("function renderSettings("), managerPage.indexOf("function renderCodexConnection("));
   for (const edition of ["standard", "plus", undefined]) {

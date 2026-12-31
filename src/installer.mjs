@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.57.3";
+const INSTALLER_VERSION = "1.58.0";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -10976,6 +10976,30 @@ const INSTRUCTION_PROFILES = {
 };
 
 const GPT_INSTRUCT_COMMIT = "80743f6f3fbf0a65afe7da2945f8391ee905603c";
+const BUNDLED_GPT_INSTRUCT_PROMPT = "__CODEX_MODEL_ROUTER_GPT_INSTRUCT_PROMPT__";
+const GPT_INSTRUCT_LICENSE = `MIT License
+
+Copyright (c) 2026 li lingbo
+Copyright (c) 2026 yynxxxxx
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+`;
 export const GPT_INSTRUCT_VERSIONS = [
   {
     "id": "gpt-5.6-sol-v45",
@@ -11012,12 +11036,32 @@ export const GPT_INSTRUCT_VERSIONS = [
     "archive": "gpt-6.2-astra-cyber-v1.zip",
     "archiveSha256": "b896ee772f2449172fef7929490de1e768b0a1d37930795e5bcb7948a338e39b",
     "promptSha256": "a631e81dc0a728b7a43fa38ba82952ef72ba604ff6866ec9378d7fb082d4efdf"
+  },
+  {
+    "id": "gpt-instruct-tom-release-v4",
+    "bundled": true,
+    "baseId": "gpt-6.2-astra-e3b16",
+    "baseSha256": "ac28f1df0dbde378461591500da905fb0f4e5839492e3c2214fe075470c5c776",
+    "promptSha256": "81fb8afd59936b78a036300a8eb7553b1bbd157195ccc2aff0f5cb2b39a8f1fc"
   }
 ];
 
-async function downloadGptInstructProfile(version, fetchImpl = fetchWithTimeout) {
+async function loadGptInstructProfile(version, fetchImpl = fetchWithTimeout) {
   const source = GPT_INSTRUCT_VERSIONS.find(item => item.id === version);
   if (!source) throw new Error("Unknown gpt-instruct version");
+  if (source.bundled) {
+    const prompt = BUNDLED_GPT_INSTRUCT_PROMPT;
+    if (Buffer.byteLength(prompt, "utf8") > 20480
+      || createHash("sha256").update(prompt, "utf8").digest("hex") !== source.promptSha256) {
+      throw new Error("gpt-instruct bundled prompt integrity mismatch");
+    }
+    return {
+      prompt, version,
+      licenses: { "gpt-instruct": GPT_INSTRUCT_LICENSE },
+      sources: [{ id: source.id, bundled: true, baseId: source.baseId, baseSha256: source.baseSha256,
+        promptSha256: source.promptSha256, modified: true }],
+    };
+  }
   const base = `https://raw.githubusercontent.com/MDX-Tom/gpt-instruct/${GPT_INSTRUCT_COMMIT}`;
   const response = await fetchImpl(`${base}/${source.archive}`, { redirect: "error" }, 15000);
   if (!response.ok) throw new Error(`gpt-instruct HTTP ${response.status}`);
@@ -11174,7 +11218,7 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
   if (enabled) {
     if (external) profile = { prompts: { gpt: external.text }, adoptedOriginal: true };
     else if (id === "keysmith") profile = await downloadKeysmithProfiles({ fetchImpl });
-    else profile = await downloadGptInstructProfile(selectedVersion, fetchImpl);
+    else profile = await loadGptInstructProfile(selectedVersion, fetchImpl);
   }
   const previousValue = enabled ? managed ? record.previousValue ?? null : external ? null : current : null;
   const nextValue = enabled ? promptPath : managed ? record.previousValue ?? null : external ? null : current;

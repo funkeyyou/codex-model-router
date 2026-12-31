@@ -1,6 +1,13 @@
 {
-  "latest": "1.57.3",
+  "latest": "1.58.0",
   "releases": [
+    {
+      "version": "1.58.0",
+      "date": "2027-01-01",
+      "changes": [
+        "在「Codex 設定」的 gpt-instruct 全域模式新增內建版本 gpt-instruct-tom-release-v4。"
+      ]
+    },
     {
       "version": "1.57.3",
       "date": "2026-12-28",

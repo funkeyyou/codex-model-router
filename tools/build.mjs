@@ -14,6 +14,7 @@
 //   - 各段負載要整批寫入，只更新其中一段會讓某個平台靜默停在舊版；
 //   - 負載裡不能出現標記行或 "#>"，否則 heredoc 或 PowerShell 註解會提早結束。
 
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +24,9 @@ const srcDir = join(repoRoot, "src");
 const shellPath = join(repoRoot, "codex-model-router.sh");
 const powershellPath = join(repoRoot, "codex-model-router.ps1");
 const releasesPath = join(repoRoot, "releases.json");
+const bundledGptInstructPath = join(repoRoot, "assets", "gpt-instruct", "gpt-instruct-tom-release-v4.md");
+const bundledGptInstructSha256 = "81fb8afd59936b78a036300a8eb7553b1bbd157195ccc2aff0f5cb2b39a8f1fc";
+const bundledGptInstructMarker = 'const BUNDLED_GPT_INSTRUCT_PROMPT = "__CODEX_MODEL_ROUTER_GPT_INSTRUCT_PROMPT__";';
 
 const BOM = "﻿";
 const END_MARKER = "__CODEX_MODEL_ROUTER_EMBEDDED__";
@@ -54,7 +58,15 @@ function readSource(name) {
   if (hasBom) throw new Error(`src/${name} 不可帶 BOM；.ps1 的 BOM 由建置工具加上`);
   if (!text.endsWith("\n")) throw new Error(`src/${name} 必須以換行結尾`);
   if (text.endsWith("\n\n")) throw new Error(`src/${name} 結尾多了空行；git diff --check 會報錯`);
-  return text;
+  if (name !== "installer.mjs") return text;
+  if (text.split(bundledGptInstructMarker).length !== 2) throw new Error("src/installer.mjs 必須恰有一個內建提示詞預留位置");
+  const bundled = readText(bundledGptInstructPath);
+  if (bundled.hasBom) throw new Error("內建 gpt-instruct 提示詞不可帶 BOM");
+  if (!bundled.text.endsWith("\n") || bundled.text.endsWith("\n\n")) throw new Error("內建 gpt-instruct 提示詞結尾格式無效");
+  if (Buffer.byteLength(bundled.text, "utf8") > 20480) throw new Error("內建 gpt-instruct 提示詞超過大小限制");
+  const digest = createHash("sha256").update(bundled.text, "utf8").digest("hex");
+  if (digest !== bundledGptInstructSha256) throw new Error("內建 gpt-instruct 提示詞 SHA-256 不符");
+  return text.replace(bundledGptInstructMarker, `const BUNDLED_GPT_INSTRUCT_PROMPT = ${JSON.stringify(bundled.text)};`);
 }
 
 export function buildPayload(sources) {
