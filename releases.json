@@ -1,6 +1,14 @@
 {
-  "latest": "1.58.1",
+  "latest": "1.59.0",
   "releases": [
+    {
+      "version": "1.59.0",
+      "date": "2027-01-02",
+      "changes": [
+        "Claude 和 Chat Completions 轉譯模型（含走 Chat 的 Gemini）也能探測閘道的 Responses WebSocket。既有模型可在「修改模型」重新偵測。",
+        "確認能接續才傳增量；只支援串流時傳完整歷史。握手失敗時回到原本的 Messages 或 Chat HTTP 轉譯。"
+      ]
+    },
     {
       "version": "1.58.1",
       "date": "2027-01-01",

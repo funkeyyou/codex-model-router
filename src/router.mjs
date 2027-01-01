@@ -3889,8 +3889,12 @@ async function fetchWithKeySlot(provider, slot, target, headers, body, signal, {
     const submit = async (payload = body) => {
       const outgoing = builder(headers, apiKey, target);
       // WebSocket 沒接手（未啟用、冷卻中、連不上）時回 null，且上游沒有任何輸出送到 Codex。
-      return (webSocket && await sendCustomWebSocket(webSocket, target, outgoing, payload, signal, usage))
-        || sendCustomRequest(usage, target, outgoing, payload, signal);
+      if (webSocket) {
+        const response = await sendCustomWebSocket(webSocket, target, outgoing, payload, signal, usage);
+        // 轉譯模型的 HTTP 回退要由呼叫端重新產生 /messages 或 /chat/completions。
+        if (response || webSocket.only) return response;
+      }
+      return sendCustomRequest(usage, target, outgoing, payload, signal);
     };
     if (!persistent) return submit();
     const key = createHash("sha256").update(JSON.stringify([
@@ -3905,12 +3909,14 @@ async function fetchWithKeySlot(provider, slot, target, headers, body, signal, {
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), { keyReadFailed: true });
   }
   let upstream = await send(apiKey);
+  if (!upstream) return null;
   if ((upstream.status === 401 || upstream.status === 403) && headerBuilder.fallback) {
     // 換了 User-Agent 被拒：先用原本的 User-Agent 重送，Key 本身沒問題時就不必動到 Key 輪替。
     await upstream.arrayBuffer().catch(() => {});
     const guarded = headerBuilder;
     headerBuilder = guarded.fallback;
     upstream = await send(apiKey, headerBuilder);
+    if (!upstream) return null;
     guarded.onFallback?.(upstream.status !== 401 && upstream.status !== 403);
   }
   if (upstream.status !== 401 && upstream.status !== 403) return upstream;
@@ -3968,6 +3974,7 @@ async function fetchCustom(provider, target, headers, body, signal, options = {}
       stats.keyReadFailures += 1;
       continue;
     }
+    if (!upstream) return null;
     if (KEY_ROTATION_STATUSES.has(upstream.status)) {
       keyRotation.fail(provider.id, slot.id, upstream.status, parseRetryAfter(upstream.headers.get("retry-after")));
       if (!hasNext) return upstream;
@@ -5549,6 +5556,39 @@ export async function fetchModelUpstream(
   if (isCustom) {
     await validateOfficialAuth(requestHeaders, signal);
     stats.custom += 1;
+    // 只探測／使用閘道前段 Responses WS。後段由閘道選協定；未接手時仍用原本
+    // 的本機轉譯和 HTTP/SSE，不能把 Responses JSON POST 到只收 Messages/Chat 的端點。
+    if ((route.translate === "anthropic" || route.translate === "chat") && !route.transport &&
+        route.webSocket === true && upstreamWebSocketEnabled && meta.upstreamState &&
+        outboundBodyObject.stream === true && !/\/responses\/compact\/?$/.test(incomingUrl.pathname)) {
+      let functions;
+      try {
+        const clean = stripBridgeArtifacts(normalizeHttpToolOutputs(outboundBodyObject, Boolean(body.previous_response_id)));
+        functions = prepareFunctionResponses(normalizeNativeResponsesHistory(clean));
+      } catch (error) {
+        // 僅 Responses 無法表示的工具格式，交回原先的轉譯器自行驗證。
+        if (error.name !== "BridgeRequestError" && error.code !== "tool_output_call_id_missing") throw error;
+      }
+      const gateway = functions && budgetToolImages(functions.request);
+      if (gateway && !upstreamRequestTooLarge(gateway.buffer.length, maxRelayRequestBytes)) {
+        const webSocket = { state: meta.upstreamState, provider, model: route.upstreamModel,
+          chain: route.webSocketProbe === "supported", only: true, translate: route.translate };
+        const response = await fetchCustom(provider, new URL(provider.apiRoot + "/responses"),
+          requestHeaders, gateway.buffer, signal,
+          { route, usage: meta.history.usage, webSocket, headerBuilder: responsesHeaderBuilder(provider) });
+        if (response && ![400, 404, 405, 422, 426, 501].includes(response.status)) {
+          recordImageBudget(gateway);
+          traceCache(meta.history.usage, "responses", gateway.request);
+          stats.lastCustomStatus = response.status;
+          recordUpstreamFailure(response, { transport: meta.transport, route: "custom", model: body?.model, provider });
+          return wrapNativeResponsesUpstream(response, { functions });
+        }
+        if (response) {
+          void response.body?.cancel().catch(() => {});
+          stats.customWebSocketFallbacks += 1;
+        }
+      }
+    }
     if (route.translate === "anthropic") {
       // 部分閘道的 Responses 相容層對 Claude 有缺陷，改走原生 /messages 並本機轉譯。
       const { request: anthropicRequest, freeform, toolTargets, compaction, imagesOmitted,
@@ -7116,8 +7156,8 @@ function runCustomWebSocketTurn(session, payload, digests, signal) {
   });
 }
 
-async function sendCustomWebSocket({ state, provider, model, chain }, target, headers, body, signal, usage) {
-  const health = `${provider.id}\0${provider.apiRoot}`;
+async function sendCustomWebSocket({ state, provider, model, chain, translate }, target, headers, body, signal, usage) {
+  const health = `${provider.id}\0${provider.apiRoot}\0${translate || "responses"}`;
   if (customWebSocketCoolingDown(health) || (state.customRetry?.key === health && state.customRetry.at > Date.now())) return null;
   const request = JSON.parse(Buffer.from(body).toString("utf8"));
   const digests = Array.isArray(request.input) ? request.input.map(inputItemDigest) : null;

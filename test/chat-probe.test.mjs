@@ -165,6 +165,8 @@ test("/responses 不通時改走 Chat Completions，路由標上 translate:chat 
     translate: "chat",
     chatTools: true,
     chatStreamOptions: true,
+    webSocket: false,
+    webSocketProbe: "unsupported",
     fast: false,
     fastProbe: "unvalidated",
   });

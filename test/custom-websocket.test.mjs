@@ -23,17 +23,35 @@ const events = (id, output = [answer(id)]) => [
 
 // 真的 WebSocket 上游。onRequest(payload, connection, index) 決定每一輪怎麼回。
 async function gateway(t, { onRequest = (_payload, connection, index) => connection.send(...events("resp_" + index)), reject = 0 } = {}) {
-  const state = { requests: [], connections: [], http: [], handshakes: 0 };
+  const state = { requests: [], connections: [], http: [], paths: [], upgrades: [], handshakes: 0 };
   const sockets = new Set();
   const server = createServer(async (request, response) => {
     let text = "";
     for await (const chunk of request) text += chunk;
+    state.paths.push(request.url);
     state.http.push(text ? JSON.parse(text) : null);
     response.writeHead(200, { "content-type": "text/event-stream" });
+    if (request.url === "/v1/messages") {
+      const messages = [
+        { type: "message_start", message: { id: "m", usage: { input_tokens: 1 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "http-claude" } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+        { type: "message_stop" },
+      ];
+      response.end(messages.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""));
+      return;
+    }
+    if (request.url === "/v1/chat/completions") {
+      response.end('data: {"choices":[{"index":0,"delta":{"content":"http-chat"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      return;
+    }
     response.end(events("http_" + state.http.length).map((event) => "data: " + JSON.stringify(event) + "\n\n").join(""));
   });
   server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
   server.on("upgrade", (request, socket) => {
+    state.upgrades.push(request.url);
     state.handshakes += 1;
     socket.on("error", () => {});
     if (reject) { socket.end("HTTP/1.1 " + reject + " No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
@@ -261,7 +279,8 @@ const probeGateway = (t, recall = true) => {
   let code = null;
   return gateway(t, { onRequest(payload, connection, index) {
     if (!payload.previous_response_id) code = /\d{6}/.exec(JSON.stringify(payload.input))[0];
-    connection.send(...events("resp_" + index, [answer(payload.previous_response_id && recall ? code : "OK")]));
+    const ack = /OK-[a-f0-9]{6}/.exec(JSON.stringify(payload.input))?.[0] || "OK";
+    connection.send(...events("resp_" + index, [answer(payload.previous_response_id && recall ? code : ack)]));
   } });
 };
 
@@ -278,9 +297,9 @@ test("探測要實際接續前文才算支援；忽略前文、握手失敗與�
   assert.equal(await installer.probeWebSocket(stuck.apiRoot, "key", "m", silent, { turnMs: 50 }), "unknown");
 });
 
-test("新增 Responses 模型時先列出 WebSocket 探測結果並寫入路由；Chat 不探測", async (t) => {
+test("新增 Responses、Chat、Claude 和 Gemini 模型均探測閘道前端 /responses", async (t) => {
   const upstream = await probeGateway(t);
-  t.mock.method(globalThis, "fetch", async () => Response.json({ output: [
+  t.mock.method(globalThis, "fetch", async () => Response.json({ choices: [], output: [
     { type: "function_call", name: "report_status", arguments: "{}", call_id: "1" },
     { type: "custom_tool_call", name: "exec", input: "1+1", call_id: "2" }] }));
   const lines = [];
@@ -292,8 +311,14 @@ test("新增 Responses 模型時先列出 WebSocket 探測結果並寫入路由�
   }
   assert.match(lines[1], /WebSocket/);
   assert.equal(upstream.handshakes, 2);
-  await installer.buildRouteForModel({ apiRoot: upstream.apiRoot }, "key", "gpt-6.1-sol", silent, "default", { protocol: "chat" });
-  assert.equal(upstream.handshakes, 2);
+  for (const [model, protocol, translate] of [["gemini-test", "chat", "chat"], ["claude-sonnet-5", "auto", "anthropic"]]) {
+    const { route } = await installer.buildRouteForModel({ apiRoot: upstream.apiRoot }, "key", model, silent, "default",
+      { protocol, modelsDevCap: { contextWindow: 200000 } });
+    assert.equal(route.translate, translate);
+    assert.equal(route.webSocketProbe, "supported");
+    assert.equal(route.webSocket, true);
+  }
+  assert.deepEqual(upstream.upgrades, Array(4).fill("/v1/responses"));
 });
 
 test("管理頁開關、重新偵測與重新探測", () => {
@@ -308,11 +333,21 @@ test("管理頁開關、重新偵測與重新探測", () => {
   assert.deepEqual(on.manifest.routes, on.settings.routes);
   assert.equal(edit(on.settings.routes[0], { webSocket: true }).changed, false);
   assert.throws(() => edit(route, { webSocket: "yes" }));
-  for (const other of [{ translate: "chat" }, { translate: "anthropic" }, { transport: "claude-cli" }]) {
+  for (const translate of ["chat", "anthropic"]) {
+    const item = { ...route, translate };
+    assert.equal(installer.webSocketConfigurable(item), true);
+    assert.equal(edit(item, { webSocket: true }).settings.routes[0].webSocket, true);
+    assert.equal(installer.planDetectedWebSocket(...state(item), slug, "full").webSocket, true);
+  }
+  for (const transport of ["claude-cli", "combo", "antigravity-cli"]) {
+    const other = { transport };
     assert.equal(installer.webSocketConfigurable({ ...route, ...other }), false);
     assert.throws(() => edit({ ...route, ...other }, { webSocket: true }));
   }
   const detect = (item, probe) => installer.planDetectedWebSocket(...state(item), slug, probe);
+  const switched = edit({ ...route, webSocket: true, webSocketProbe: "supported" }, { protocol: "chat" });
+  assert.equal(switched.settings.routes[0].webSocketProbe, undefined);
+  assert.equal(switched.settings.routes[0].webSocket, undefined);
   const detected = detect(on.settings.routes[0], "supported");
   assert.equal(detected.changed, true);
   assert.equal("webSocketManual" in detected.settings.routes[0], false);
@@ -325,4 +360,71 @@ test("管理頁開關、重新偵測與重新探測", () => {
   assert.deepEqual([manualOff.webSocket, manualOff.webSocketManual, manualOff.webSocketProbe], [false, true, "supported"]);
   assert.equal(again("unknown", { webSocket: true, webSocketProbe: "supported" }).webSocket, true);
   assert.equal(again("unsupported", { webSocket: true, webSocketProbe: "supported" }).webSocket, false);
+});
+
+test("只有首輪正確的轉譯路由可用完整歷史，不把單純握手當成支援", async (t) => {
+  const upstream = await probeGateway(t, false);
+  assert.equal(await installer.probeWebSocket(upstream.apiRoot, "key", "m", silent, { allowFull: true }), "full");
+  const wrong = await gateway(t);
+  assert.equal(await installer.probeWebSocket(wrong.apiRoot, "key", "m", silent, { allowFull: true }), "unsupported");
+});
+
+for (const [translate, upstreamModel, path] of [
+  ["chat", "gemini-test", "/v1/chat/completions"], ["anthropic", "claude-sonnet-5", "/v1/messages"],
+]) {
+  test(translate + " 閘道前段走 Responses WS，依探測結果傳增量或完整歷史", async (t) => {
+    for (const webSocketProbe of ["supported", "full"]) {
+      const upstream = await gateway(t);
+      const { run } = await setup(t, upstream, { translate, upstreamModel, webSocketProbe });
+      assert.equal((await run({ input: [user("a")] })).at(-1).type, "response.completed");
+      assert.equal((await run({ input: [user("b")], previous_response_id: "resp_1" })).at(-1).type, "response.completed");
+      assert.deepEqual(upstream.upgrades, ["/v1/responses"]);
+      assert.equal(upstream.http.length, 0);
+      assert.equal(upstream.requests[0].model, upstreamModel);
+      assert.equal(upstream.requests[0].messages, undefined);
+      assert.equal(upstream.requests[1].previous_response_id, webSocketProbe === "supported" ? "resp_1" : undefined);
+      assert.equal(upstream.requests[1].input.length, webSocketProbe === "supported" ? 1 : 3);
+    }
+  });
+  test(translate + " 握手失敗回原本的 HTTP 轉譯，已輸出不重送", async (t) => {
+    const upstream = await gateway(t, { reject: 404 });
+    const { run } = await setup(t, upstream, { translate, upstreamModel });
+    const received = await run({ input: [user("hello")] });
+    assert.equal(received.at(-1).type, "response.completed");
+    assert.deepEqual(upstream.paths, [path]);
+    assert.ok(upstream.http[0].messages.length);
+    assert.equal(upstream.http[0].input, undefined);
+    const partial = await gateway(t, { onRequest(_payload, connection) {
+      connection.send(...events("resp_x").slice(0, 3), { type: "response.output_text.delta", delta: "partial" });
+      setTimeout(connection.drop, 25);
+    } });
+    const relay = await setup(t, partial, { translate, upstreamModel });
+    await assert.rejects(relay.run({ input: [user("a")] }), error => error.received.some(event => event.delta === "partial"));
+    assert.equal(partial.http.length, 0);
+    assert.equal(partial.requests.length, 1);
+  });
+}
+
+test("自動切換 Chat 沿用同模型的閘道探測，只探測一次", async t => {
+  const upstream = await probeGateway(t, false);
+  t.mock.method(globalThis, "fetch", async target => String(target).endsWith("/responses")
+    ? new Response("missing", { status: 404 }) : Response.json({ choices: [] }));
+  const { route } = await installer.buildRouteForModel({ apiRoot: upstream.apiRoot }, "key", "gemini-test", silent);
+  assert.equal(route.translate, "chat");
+  assert.equal(route.webSocketProbe, "full");
+  assert.equal(route.webSocket, true);
+  assert.deepEqual(upstream.upgrades, ["/v1/responses"]);
+});
+
+test("轉譯 WebSocket 遇到 429 不轉 HTTP，關閉全域開關時直接走原協定", async t => {
+  const upstream = await gateway(t, { onRequest: (_, connection) =>
+    connection.send({ type: "error", status: 429, error: { code: "rate_limit_exceeded", message: "slow down" } }) });
+  const route = { translate: "chat", upstreamModel: "gemini-test" };
+  const { run } = await setup(t, upstream, route);
+  assert.equal((await run({ input: [user("a")] })).at(-1).type, "response.failed");
+  assert.equal(upstream.http.length, 0);
+  const disabled = await setup(t, upstream, route, { upstreamWebSocket: false });
+  await disabled.run({ input: [user("b")] });
+  assert.equal(upstream.handshakes, 1);
+  assert.deepEqual(upstream.paths, ["/v1/chat/completions"]);
 });

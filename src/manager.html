@@ -998,6 +998,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "偵測結果：上次沒有問到結果，可以重新偵測。": "Test result: the last test got no answer. You can test again.",
 "尚未偵測（新增這個模型時還沒有這項偵測），可以按「重新偵測」。": "Not tested yet (this model was added before this test existed). Click “Test again”.",
 "偵測 WebSocket": "Test WebSocket",
+"偵測結果：支援 WebSocket 串流，每輪傳送完整歷史。": "Test result: WebSocket streaming works with full history each turn.",
+"偵測路由器到閘道的 /responses WebSocket，不代表後端使用 WebSocket。連不上時改用原本的 HTTP 轉譯。": "Tests /responses WebSocket between the router and gateway, not its backend. Connection failures fall back to the original HTTP translation.",
 "偵測 WebSocket：{name}": "Test WebSocket: {name}",
 "使用 WebSocket 連線上游": "Connect to the provider over WebSocket",
 "偵測結果：上游支援 WebSocket 並能接續對話，已自動開啟。": "Test result: the provider supports WebSocket and can continue a conversation, so it was turned on automatically.",
@@ -5234,6 +5236,7 @@ function fastStatusText(model) {
 function webSocketStatusText(model) {
   if (model.webSocketManual) return model.webSocket ? t("目前：手動開啟。") : t("目前：手動關閉。");
   switch (model.webSocketProbe) {
+    case "full": return t("偵測結果：支援 WebSocket 串流，每輪傳送完整歷史。");
     case "supported": return t("偵測結果：上游支援 WebSocket 並能接續對話，已自動開啟。");
     case "unsupported": return t("偵測結果：上游不支援 WebSocket，或無法接續對話。");
     case "unknown": return t("偵測結果：上次沒有問到結果，可以重新偵測。");
@@ -5367,13 +5370,15 @@ function openEditModel(model) {
       modal.close();
       runJob("detect-fast", { slug: model.slug }, { title: t("偵測 Fast：{name}", { name: model.displayName }) });
     } }, icon("refresh"), t("重新偵測")))) : null;
-  // WebSocket：只有 Responses 路由可以切換。
+  const translatedSocket = ["anthropic", "chat"].includes(model.transport);
   const webSocketBox = model.webSocketConfigurable ? h("input", { type: "checkbox", checked: Boolean(model.webSocket) }) : null;
   const webSocketField = webSocketBox ? h("div", { class: "field" },
     h("label", { class: "check-line" }, webSocketBox, h("span", { text: t("使用 WebSocket 連線上游") })),
     h("span", { class: "hint", text: webSocketStatusText(model) }),
-    h("span", { class: "hint", text: t("開啟後，同一對話後續只傳送新增內容，不必每輪重傳完整歷史；token 計費方式不變。連不上時自動改用 HTTP。") }),
-    model.webSocket && model.webSocketProbe !== "supported"
+    h("span", { class: "hint", text: translatedSocket
+      ? t("偵測路由器到閘道的 /responses WebSocket，不代表後端使用 WebSocket。連不上時改用原本的 HTTP 轉譯。")
+      : t("開啟後，同一對話後續只傳送新增內容，不必每輪重傳完整歷史；token 計費方式不變。連不上時自動改用 HTTP。") }),
+    model.webSocket && !["supported", "full"].includes(model.webSocketProbe)
       ? h("span", { class: "hint warn", text: t("偵測沒有確認能接續對話，因此每輪仍會傳送完整歷史。") }) : null,
     h("div", {}, h("button", { type: "button", class: "button small", onclick: () => {
       modal.close();
@@ -5419,8 +5424,7 @@ function openEditModel(model) {
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
-      // 同時改成 Chat 介面時不送出：Chat 沒有 WebSocket。
-      if (webSocketBox && webSocketBox.checked !== Boolean(model.webSocket) && params.protocol !== "chat") params.webSocket = webSocketBox.checked;
+      if (webSocketBox && webSocketBox.checked !== Boolean(model.webSocket)) params.webSocket = webSocketBox.checked;
       if (effortBoxes) {
         const efforts = modes.available();
         if (!efforts.length && model.efforts?.length) { toast(t("至少要保留一個推理強度。"), "error"); return; }
