@@ -1,4 +1,4 @@
-// 官方額度耗盡前保護（防鎖死 Luna Reserve）與第三方請求隱私脫敏過濾器測試。
+// 官方額度耗盡前保護（防鎖死 Luna Reserve）測試。
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -121,35 +121,8 @@ test("端到端：官方回應標頭觸達門檻後擋下後續官方請求，�
   assert.equal(customCalls, 1);
 });
 
-test("隱私脫敏過濾器：脫敏 PII 與密鑰，保留工具定義、推理與預設不動工具輸出", () => {
-  const sample = "Email alice@example.com phone 13812345678 ip 8.8.8.8 local 127.0.0.1 key sk-ant-api03-1234567890abcdefghij123456 password=mySecretPass99";
-  const scrubbed = router.scrubSensitiveText(sample, { scrubPii: true, scrubSecrets: true });
-  assert.equal(scrubbed.text.includes("alice@example.com"), false);
-  assert.equal(scrubbed.text.includes("13812345678"), false);
-  assert.equal(scrubbed.text.includes("8.8.8.8"), false);
-  assert.equal(scrubbed.text.includes("127.0.0.1"), true, "本機回環 IP 不誤殺");
-  assert.equal(scrubbed.text.includes("sk-ant-api03-"), false);
-  assert.equal(scrubbed.text.includes("mySecretPass99"), false);
-  assert.ok(scrubbed.count >= 5);
-
-  const body = {
-    instructions: "Contact ops@company.org",
-    tools: [{ type: "function", name: "demo", description: "Example noreply@anthropic.com" }],
-    input: [
-      { type: "reasoning", summary: [{ type: "summary_text", text: "keep sk-123456789012345678901234" }] },
-      { type: "message", role: "user", content: [{ type: "input_text", text: "My token is ghp_1234567890abcdefghij123456" }] },
-      { type: "function_call", name: "demo", call_id: "c1", arguments: '{"email":"keep@example.com"}' },
-      { type: "function_call_output", call_id: "c1", output: "file contains dev@example.com" },
-    ],
-  };
-  const offTools = router.applyPrivacyFilter(body, { enabled: true, scrubPii: true, scrubSecrets: true, scrubToolResults: false });
-  assert.equal(offTools.body.instructions, "Contact [REDACTED:EMAIL]");
-  assert.equal(offTools.body.tools[0].description, "Example noreply@anthropic.com", "不碰工具定義");
-  assert.equal(offTools.body.input[0].summary[0].text.includes("sk-"), true, "不碰 reasoning");
-  assert.equal(offTools.body.input[1].content[0].text, "My token is [REDACTED:GITHUB_TOKEN]");
-  assert.equal(offTools.body.input[2].arguments, '{"email":"keep@example.com"}', "不碰工具呼叫參數");
-  assert.equal(offTools.body.input[3].output, "file contains dev@example.com", "預設不碰工具輸出");
-
-  const withTools = router.applyPrivacyFilter(body, { enabled: true, scrubPii: true, scrubSecrets: true, scrubToolResults: true });
-  assert.equal(withTools.body.input[3].output, "file contains [REDACTED:EMAIL]");
+test("第三方請求不再載入隱私脫敏模組", () => {
+  for (const name of ["applyPrivacyFilter", "normalizePrivacyFilter", "scrubSensitiveText"]) {
+    assert.equal(name in router, false);
+  }
 });

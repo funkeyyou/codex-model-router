@@ -182,7 +182,7 @@ test("沒有 Codex：首次安裝、Claude Gateway 對話、模型管理、更�
   await ops.jobs["remove-provider"].run({ providerId: "second", deleteKey: false });
   await ops.jobs["remove-models"].run({ slugs: [models[1].slug] });
   assert.equal((await managerState()).models.length, 1);
-  for (const type of ["set-global-context", "set-hidden-models", "set-quota-mode", "set-background-model", "connect-codex"]) {
+  for (const type of ["set-global-context", "set-quota-mode", "set-background-model", "connect-codex"]) {
     await assert.rejects(ops.jobs[type].run({ value: 1000000, slugs: [], enabled: true, kind: "light", model: null }), /Codex CLI/);
   }
   assert.equal((await ops.queries.imagegen()).upstreamImageGuard, true);

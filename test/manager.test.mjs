@@ -402,14 +402,14 @@ test("管理頁腳本可編譯，且符合 CSP：無行內事件、無 style 屬
   assert.deepEqual([...jobTypes].sort(), ["add-backup-key", "add-models", "add-provider", "antigravity-add", "antigravity-cli-install", "antigravity-cli-update", "apply-update", "chatgpt-login", "claude-cli-add", "claude-cli-install",
     "claude-cli-login", "claude-cli-update", "connect-claude-desktop", "connect-codex", "detect-fast", "detect-websocket", "edit-model", "edit-provider", "imagegen-disable", "imagegen-setup", "install", "install-antigravity", "install-claude", "remove-backup-key", "remove-models",
     "remove-provider", "reorder-models", "repair-models", "restart-desktop", "restart-router", "restore-claude-desktop", "save-combo",
-    "set-background-model", "set-classic-subagents", "set-claude-desktop", "set-claude-refusal-auto-continue", "set-default-subagent", "set-global-context", "set-gpt-instruct",
-    "set-hidden-models", "set-keysmith", "set-official-model-visibility", "set-privacy-filter", "set-quota-mode",
+    "set-background-model", "set-classic-subagents", "set-claude-desktop", "set-default-subagent", "set-global-context", "set-gpt-instruct",
+    "set-official-model-visibility", "set-quota-mode",
     "set-quota-protection", "set-search-model", "set-tool-output-budget", "set-upstream-image-guard",
     "uninstall", "update"]);
   // 頁面用到的查詢都要是安裝器提供的。
   const queryTypes = new Set([...managerPage.matchAll(/(?:ensureQuery|refreshButton|reloadQuery)\("([a-z-]+)"/g)].map((match) => match[1]));
   for (const match of managerPage.matchAll(/type: "([a-z-]+)" \} \}\)/g)) queryTypes.add(match[1]);
-  assert.deepEqual([...queryTypes].sort(), ["antigravity-cli", "antigravity-models", "claude-cli", "claude-cli-models", "claude-desktop", "claude-desktop-connection", "diagnostics", "global-context", "hidden-models", "imagegen",
+  assert.deepEqual([...queryTypes].sort(), ["antigravity-cli", "antigravity-models", "claude-cli", "claude-cli-models", "claude-desktop", "claude-desktop-connection", "diagnostics", "global-context", "imagegen",
     "provider-preview", "tool-output-budget"]);
 });
 
@@ -434,7 +434,7 @@ test("新增模型與新增供應商都提供 Claude 訂閱，並共用 Claude C
   assert.doesNotMatch(body("openModal"), /addEventListener\("keydown"/);
 });
 
-test("官方額度保護、跨供應商子 Agent 與隱私脫敏開關正確反映狀態並可雙向切換", () => {
+test("官方額度保護、跨供應商子 Agent 開關正確反映狀態並可雙向切換", () => {
   const script = /<script>([\s\S]*?)<\/script>/.exec(managerPage)[1];
   // 確認所有 switchLine 呼叫都傳 on，而非不存在的 checked 參數。
   for (const match of script.matchAll(/(?<!function\s)switchLine\(\{[\s\S]*?\}\)/g)) {
@@ -445,7 +445,7 @@ test("官方額度保護、跨供應商子 Agent 與隱私脫敏開關正確反�
     assert.ok(start >= 0, "缺少 " + name);
     return script.slice(start, script.indexOf("\nfunction ", start + 1));
   };
-  const code = ["switchLine", "renderQuotaProtectionPanel", "renderSubagentSettingsPanel", "renderPrivacyFilterPanel"].map(fn).join("\n");
+  const code = ["switchLine", "renderQuotaProtectionPanel", "renderSubagentSettingsPanel"].map(fn).join("\n");
   const jobs = [];
   const context = vm.createContext({
     state: {},
@@ -487,11 +487,6 @@ test("官方額度保護、跨供應商子 Agent 與隱私脫敏開關正確反�
       render: "renderSubagentSettingsPanel(false)",
       jobType: "set-classic-subagents",
       setState: (on) => { context.state = { classicSubagents: on, forcesMultiAgentV2: false, models: [], config: {} }; },
-    },
-    {
-      render: "renderPrivacyFilterPanel(false)",
-      jobType: "set-privacy-filter",
-      setState: (on) => { context.state = { privacyFilter: { enabled: on, scrubPii: true, scrubSecrets: true, scrubToolResults: false }, router: {} }; },
     },
   ];
   for (const item of cases) {
@@ -577,10 +572,10 @@ test("輕量開關與設定在背景佇列執行，不開彈窗；失敗時提�
   // 連續切換兩個開關：不開彈窗、依序排隊執行、成功後刷新並標記需重啟桌面版。
   jobViews.set("job-1", { id: "job-1", status: "succeeded", output: "ok", offset: 2, result: { changed: true } });
   jobViews.set("job-2", { id: "job-2", status: "succeeded", output: "ok", offset: 2, result: { changed: true, restartDesktop: true } });
-  const p1 = context.runJob("set-privacy-filter", { enabled: true }, { title: "設定隱私脫敏過濾" });
+  const p1 = context.runJob("set-quota-protection", { enabled: true }, { title: "設定官方額度保護" });
   const p2 = context.runJob("set-classic-subagents", { enabled: true }, { title: "設定跨供應商子 Agent 經典工具" });
   await Promise.all([p1, p2]);
-  assert.deepEqual(postOrder, ["set-privacy-filter", "set-classic-subagents"]);
+  assert.deepEqual(postOrder, ["set-quota-protection", "set-classic-subagents"]);
   assert.equal(watchCalls.length, 0, "背景設定不應開啟進度彈窗");
   assert.equal(modals.length, 0);
   assert.equal(refreshes, 2);

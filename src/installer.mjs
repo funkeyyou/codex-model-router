@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.59.1";
+const INSTALLER_VERSION = "1.59.2";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -2983,11 +2983,9 @@ export const preservedSettingKeys = [
   "hideOfficialModels",
   "classicSubagents",
   // Claude 觸發拒答時自動補送一句「繼續」重試一次，預設關閉。
-  "claudeRefusalAutoContinue",
   // 網頁搜尋（/v1/alpha/search）改用的官方模型；未設定時路由器依模型目錄自動挑選。
   "searchModel",
   "quotaProtection",
-  "privacyFilter",
   "heartbeatIntervalMs",
   "historyTtlMs",
   "maxHistoryBytes",
@@ -4800,7 +4798,7 @@ export function keepPreviousFast(route, previous) {
 }
 
 // WebSocket 開關同樣保留手動設定；這次問不到時沿用上次結果。不同介面的能力不能混用。
-// 手動設定不蓋掉新的探測結果：路由器依 webSocketProbe 決定能不能只送增量。
+// 手動開啟可試用增量；保留探測結果以區分已驗證與手動試用。
 export function keepPreviousWebSocket(route, previous) {
   if (!previous || route === previous || typeof previous.webSocket !== "boolean" || !webSocketConfigurable(route)) return route;
   if (routeTransport(route) !== routeTransport(previous)) return route;
@@ -6887,11 +6885,6 @@ async function update() {
   else if (previousCatalogPath) console.log("注意：保留了您自行設定的 model_catalog_json；該設定會停用啟動時同步模型清單。");
   console.log(`備份：${backupDir}`);
   if (serviceWarning) console.log(`\n注意：${serviceWarning}`);
-  if (plan.manifest.edition === "plus") {
-    try { migrateKeysmithGptOnly(); } catch (error) {
-      console.error(`Keysmith GPT-only migration: ${error.message}`);
-    }
-  }
   try { refreshRelayImagegen(); } catch (error) {
     console.error(`路由器已更新，中轉生圖技能保持原狀：${error.message}`);
   }
@@ -8591,9 +8584,7 @@ async function routerHealth(port) {
       uptimeSeconds: health.uptimeSeconds ?? null, stats: health.stats || {},
       keyPools: health.keyPools && typeof health.keyPools === "object" ? health.keyPools : {},
       classicSubagents: health.classicSubagents === true,
-      claudeRefusalAutoContinue: health.claudeRefusalAutoContinue === true,
       quotaProtection: health.quotaProtection && typeof health.quotaProtection === "object" ? health.quotaProtection : null,
-      privacyFilter: health.privacyFilter && typeof health.privacyFilter === "object" ? health.privacyFilter : null,
     };
   } catch (error) {
     return { ok: false, error: error?.name === "AbortError" ? "逾時" : (error?.cause?.code || error?.message || "無法連線") };
@@ -8756,10 +8747,8 @@ async function managerState() {
     quotaMode: codexIntegrationEnabled() ? quotaModeStatus() : null,
     hideOfficialModels: settings.hideOfficialModels === true,
     classicSubagents: settings.classicSubagents === true,
-    claudeRefusalAutoContinue: settings.claudeRefusalAutoContinue === true,
     forcesMultiAgentV2: readLocalCodexMultiAgentV2Override(),
     quotaProtection: normalizeQuotaProtectionSetting(settings.quotaProtection),
-    privacyFilter: normalizePrivacyFilterSetting(settings.privacyFilter),
     loopbackProxy: health.ok ? loopbackProxy : null,
     account: codexIntegrationEnabled() ? safeAccountPlan() : null,
     ...(edition === "plus" ? await managerInstructionStatuses() : {}),
@@ -10688,15 +10677,6 @@ export function normalizeQuotaProtectionSetting(raw) {
   };
 }
 
-export function normalizePrivacyFilterSetting(raw) {
-  return {
-    enabled: raw?.enabled === true,
-    scrubPii: raw?.scrubPii !== false,
-    scrubSecrets: raw?.scrubSecrets !== false,
-    scrubToolResults: raw?.scrubToolResults === true,
-  };
-}
-
 async function managerSetClassicSubagents({ enabled } = {}) {
   requireCodexIntegration();
   assertManagerWritable();
@@ -10796,44 +10776,6 @@ async function managerSetQuotaProtection({ enabled, fiveHourThreshold, weeklyThr
   return { changed: true, quotaProtection: next, backupDir };
 }
 
-async function managerSetPrivacyFilter({ enabled, scrubPii, scrubSecrets, scrubToolResults } = {}) {
-  assertManagerWritable();
-  const { settings } = requireInstallation();
-  const current = normalizePrivacyFilterSetting(settings.privacyFilter);
-  const next = {
-    enabled: typeof enabled === "boolean" ? enabled : current.enabled,
-    scrubPii: typeof scrubPii === "boolean" ? scrubPii : current.scrubPii,
-    scrubSecrets: typeof scrubSecrets === "boolean" ? scrubSecrets : current.scrubSecrets,
-    scrubToolResults: typeof scrubToolResults === "boolean" ? scrubToolResults : current.scrubToolResults,
-  };
-  if (JSON.stringify(current) === JSON.stringify(next)) return { changed: false, privacyFilter: next };
-  const backupDir = join(backupsRoot, `privacy-filter-${timestamp()}`);
-  ensureDirectory(backupDir);
-  if (!copyIfExists(settingsPath, join(backupDir, "settings.json"))) fail("無法備份 settings.json，已取消。");
-  writeJsonAtomic(settingsPath, { ...settings, privacyFilter: next });
-  console.log(next.enabled ? "已開啟第三方請求隱私脫敏過濾（立即生效）。" : "已關閉第三方請求隱私脫敏過濾（立即生效）。");
-  console.log(`備份：${backupDir}`);
-  return { changed: true, privacyFilter: next, backupDir };
-}
-
-async function managerSetClaudeRefusalAutoContinue({ enabled } = {}) {
-  requireCodexIntegration();
-  assertManagerWritable();
-  if (typeof enabled !== "boolean") fail("請指定是否開啟 Claude 拒答自動續寫。");
-  const { settings } = requireInstallation();
-  if ((settings.claudeRefusalAutoContinue === true) === enabled) {
-    return { changed: false, enabled };
-  }
-  const backupDir = join(backupsRoot, `claude-refusal-auto-continue-${timestamp()}`);
-  ensureDirectory(backupDir);
-  if (!copyIfExists(settingsPath, join(backupDir, "settings.json"))) fail("無法備份 settings.json，已取消。");
-  writeJsonAtomic(settingsPath, { ...settings, claudeRefusalAutoContinue: enabled });
-  console.log(enabled
-    ? "已開啟 Claude 拒答自動續寫（立即生效）。"
-    : "已關閉 Claude 拒答自動續寫（立即生效）。");
-  console.log(`備份：${backupDir}`);
-  return { changed: true, enabled, backupDir };
-}
 // 以 Codex 官方的 codex login 登入 ChatGPT：開啟瀏覽器授權，成功後由 Codex 自己寫入 auth.json。
 async function loginCodexWithChatgpt() {
   if (!codexBin) fail(`未找到 Codex CLI，請先安裝 ${desktopAppName} 或 Codex CLI。`);
@@ -10885,49 +10827,6 @@ async function configureQuotaMode(subcommand) {
   } else {
     fail("用法：api-key-mode [on|off|status]");
   }
-}
-
-// 與 loadBundledCatalog 相同，但不阻塞管理頁回應其他請求。
-async function readBundledCatalogAsync() {
-  if (!codexBin) fail(`未找到 Codex CLI，請先安裝 ${desktopAppName} 或 Codex CLI。`);
-  const result = await withCodexLock(() => commandOutput(codexBin,
-    ["debug", "models", "--bundled", "-c", "model_catalog_json=null", "-c", 'model_provider="openai"'],
-    { timeoutMs: 60000, environment: { ...env, CODEX_HOME: codexHome } }));
-  let catalog = null;
-  try { catalog = JSON.parse(result.stdout); } catch {}
-  if (result.status !== 0 || !Array.isArray(catalog?.models) || catalog.models.length === 0) {
-    fail("無法讀取 Codex 內建模型目錄。");
-  }
-  return catalog;
-}
-
-async function managerHiddenModels() {
-  requireCodexIntegration();
-  const settings = readSettingsIfExists();
-  return { models: hiddenModelChoices(await readBundledCatalogAsync(), settings.forceListedModels) };
-}
-
-async function managerSetHiddenModels({ slugs } = {}) {
-  requireCodexIntegration();
-  assertManagerWritable();
-  if (!Array.isArray(slugs)) fail("請提供要強制顯示的模型清單。");
-  const bundledCatalog = await withCodexLock(() => loadBundledCatalog());
-  const hidden = new Set(hiddenModelChoices(bundledCatalog).map((model) => model.slug));
-  const requested = [...new Set(slugs.map(String))];
-  const unknown = requested.filter((slug) => !hidden.has(slug));
-  if (unknown.length) fail(`不是可強制顯示的隱藏模型：${unknown.map((slug) => terminalSafeText(slug, 80)).join("、")}`);
-  console.log(requested.length
-    ? `正在設定強制顯示 ${requested.length} 個隱藏模型，並重新啟動路由器…`
-    : "正在恢復預設（不強制顯示任何隱藏模型），並重新啟動路由器…");
-  // executeHiddenModels 內部只用同步的 debug models 驗證，不會再取得這把鎖。
-  const result = await withCodexLock(() => executeHiddenModels(requested, { bundledCatalog }));
-  if (!result.changed) {
-    console.log("設定沒有變更，未重寫模型目錄或重啟路由器。");
-    return { changed: false, chosen: result.chosen };
-  }
-  console.log(result.chosen.length ? `已強制顯示：${result.chosen.join(", ")}` : "已恢復預設，不強制顯示任何隱藏模型。");
-  console.log(`備份：${result.backupDir}`);
-  return { changed: true, chosen: result.chosen, backupDir: result.backupDir, restartDesktop: codexIntegrationEnabled() };
 }
 
 function relayImagegenStatus() {
@@ -10988,14 +10887,7 @@ async function managerImagegenSetup({ providerId, models } = {}) {
 }
 
 // Optional global profile. Fetch only pinned text; never run an upstream installer.
-export const KEYSMITH_SOURCES = [
-  { family: "gpt", repo: "codex-keysmith", commit: "cfcd96eb727c324ee8649170c43aaa632ff53cb3", path: "examples/gpt-overlay.md", sha256: "7d306ae69d831dad21ed54252b563e173877eeebc0bc92e81970849a7ab8ac4a" },
-  { family: null, repo: "codex-keysmith", commit: "cfcd96eb727c324ee8649170c43aaa632ff53cb3", path: "LICENSE",
-    sha256: "3606450b38624daef7664208bf1dfa1bc3d3a47fd0044bfece6b560d6b85ef05" },
-];
-
 const INSTRUCTION_PROFILES = {
-  keysmith: { label: "Keysmith", filename: "keysmith" },
   gptInstruct: { label: "gpt-instruct", filename: "gpt-instruct" },
 };
 
@@ -11116,18 +11008,6 @@ async function fetchInstructionText(url, sha256, label, fetchImpl) {
   return text;
 }
 
-export async function downloadKeysmithProfiles({ fetchImpl = fetchWithTimeout, sources = KEYSMITH_SOURCES } = {}) {
-  const prompts = { gpt: "" };
-  const licenses = {};
-  for (const source of sources) {
-    const url = `https://raw.githubusercontent.com/Jia-Ethan/${source.repo}/${source.commit}/${source.path}`;
-    const text = await fetchInstructionText(url, source.sha256, "Keysmith", fetchImpl);
-    if (source.family) prompts[source.family] = [prompts[source.family], text].filter(Boolean).join("\n\n");
-    else licenses[source.repo] = text;
-  }
-  return { schema: 1, enabled: false, prompts, licenses, sources };
-}
-
 function readInstructionRecord(root, id) {
   const path = join(root, `${INSTRUCTION_PROFILES[id].filename}.json`);
   if (!existsSync(path)) return null;
@@ -11148,23 +11028,6 @@ function sameInstructionPath(value, target, home) {
   return normalized(canonical(resolve(home, value))) === normalized(canonical(resolve(home, target)));
 }
 
-// Recognize only an unchanged, manifest-owned upstream installation. Unknown files stay user-owned.
-export function originalKeysmithInstall(home, current) {
-  try {
-    const manifestPath = join(home, ".codex-keysmith-manifest.json");
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-    if (manifest.md?.path !== "gpt-overlay.md" || !sameInstructionPath(current, join(home, "gpt-overlay.md"), home)) return null;
-    const text = readFileSync(join(home, "gpt-overlay.md"), "utf8");
-    if (createHash("sha256").update(text).digest("hex") !== manifest.md?.after?.sha256) return null;
-    const backupName = manifest.config?.backup;
-    if (typeof backupName !== "string" || basename(backupName) !== backupName) return null;
-    const before = readFileSync(join(home, backupName), "utf8");
-    // If the original had another instruction file, don't guess its TOML value or erase it.
-    if (/^\s*model_instructions_file\s*=/m.test(before)) return null;
-    return { text, manifestPath };
-  } catch { return null; }
-}
-
 function instructionPromptPath(root, id) {
   return join(root, `${INSTRUCTION_PROFILES[id].filename}-global.md`);
 }
@@ -11176,16 +11039,11 @@ async function instructionStatus(id, { root = installRoot, home = codexHome, rea
     const record = readInstructionRecord(root, id);
     const promptPath = instructionPromptPath(root, id);
     const managed = record?.mode === "global" && sameInstructionPath(current, promptPath, home);
-    const external = id === "keysmith" && originalKeysmithInstall(home, current);
-    return { enabled: Boolean(managed || external), mode: "global", external: Boolean(external),
+    return { enabled: Boolean(managed), mode: "global",
       consistent: managed ? existsSync(promptPath) : true,
       ...(id === "gptInstruct" ? { version: record?.version ?? GPT_INSTRUCT_VERSIONS[0].id,
         versions: GPT_INSTRUCT_VERSIONS.map(item => item.id) } : {}) };
   } catch { return { enabled: false, mode: "global", error: `${INSTRUCTION_PROFILES[id].label} config could not be read` }; }
-}
-
-export function keysmithStatus(options) {
-  return instructionStatus("keysmith", options);
 }
 
 export function gptInstructStatus(options) {
@@ -11200,22 +11058,6 @@ async function managerInstructionStatuses() {
     [id, await instructionStatus(id, { readConfig: () => user })])));
 }
 
-export function migrateKeysmithGptOnly({ root = installRoot, backupRoot = backupsRoot } = {}) {
-  const path = join(root, "keysmith.json");
-  if (!existsSync(path)) return null;
-  const config = JSON.parse(readFileSync(path, "utf8"));
-  const next = { ...config };
-  if (config.prompts && typeof config.prompts === "object") next.prompts = typeof config.prompts.gpt === "string" ? { gpt: config.prompts.gpt } : {};
-  if (Array.isArray(config.sources)) next.sources = config.sources.filter(source => source?.repo === "codex-keysmith");
-  if (config.licenses && typeof config.licenses === "object") next.licenses = config.licenses["codex-keysmith"] ? { "codex-keysmith": config.licenses["codex-keysmith"] } : {};
-  if (JSON.stringify(config) === JSON.stringify(next)) return null;
-  const backupDir = join(backupRoot, `keysmith-gpt-only-${timestamp()}-${randomUUID()}`);
-  ensureDirectory(backupDir);
-  if (!copyIfExists(path, join(backupDir, "keysmith.json"))) fail("Keysmith backup failed");
-  writeJsonAtomic(path, next);
-  return { backupDir, enabled: next.enabled === true };
-}
-
 async function setGlobalInstructions(id, enabled, { root = installRoot, home = codexHome, backupRoot = backupsRoot,
   fetchImpl, readConfig = readUserConfig, writeConfig = writeConfigEdits, version } = {}) {
   const { label, filename } = INSTRUCTION_PROFILES[id];
@@ -11226,32 +11068,21 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
   const current = user.config.model_instructions_file ?? null;
   const record = readInstructionRecord(root, id);
   const managed = record?.mode === "global" && sameInstructionPath(current, promptPath, home);
-  const originalKeysmith = originalKeysmithInstall(home, current);
-  const external = id === "keysmith" && originalKeysmith;
-  const other = Object.keys(INSTRUCTION_PROFILES).find(candidate => candidate !== id &&
-    (sameInstructionPath(current, instructionPromptPath(root, candidate), home) || (candidate === "keysmith" && originalKeysmith)));
-  if (enabled && other) fail(`請先關閉 ${INSTRUCTION_PROFILES[other].label}。`);
   const selectedVersion = version ?? record?.version ?? GPT_INSTRUCT_VERSIONS[0].id;
   if (enabled && id === "gptInstruct" && !GPT_INSTRUCT_VERSIONS.some(item => item.id === selectedVersion)) {
     throw new Error("Unknown gpt-instruct version");
   }
   if (enabled && managed && existsSync(promptPath) && (id !== "gptInstruct" || selectedVersion === record.version)) return { enabled: true, mode: "global", restartDesktop: true };
-  if (!enabled && !managed && !external && record?.mode !== "global" && !record?.enabled) return { enabled: false, mode: "global" };
+  if (!enabled && !managed && record?.mode !== "global" && !record?.enabled) return { enabled: false, mode: "global" };
   // Fetch before any writes. Preserve the original source and license alongside the active copy.
-  let profile;
-  if (enabled) {
-    if (external) profile = { prompts: { gpt: external.text }, adoptedOriginal: true };
-    else if (id === "keysmith") profile = await downloadKeysmithProfiles({ fetchImpl });
-    else profile = await loadGptInstructProfile(selectedVersion, fetchImpl);
-  }
-  const previousValue = enabled ? managed ? record.previousValue ?? null : external ? null : current : null;
-  const nextValue = enabled ? promptPath : managed ? record.previousValue ?? null : external ? null : current;
+  const profile = enabled ? await loadGptInstructProfile(selectedVersion, fetchImpl) : null;
+  const previousValue = enabled ? managed ? record.previousValue ?? null : current : null;
+  const nextValue = enabled ? promptPath : managed ? record.previousValue ?? null : current;
   if (((await readConfig()).config.model_instructions_file ?? null) !== current) throw new Error(`${label} config changed; retry`);
   const backupDir = join(backupRoot, `${filename}-global-${timestamp()}-${randomUUID()}`);
   ensureDirectory(backupDir);
   const profileFiles = [[path, basename(path)], [promptPath, basename(promptPath)]];
-  for (const [file, name] of [...profileFiles, [user.filePath, "config.toml"],
-    ...(external ? [[external.manifestPath, "upstream-manifest.json"], [join(home, "gpt-overlay.md"), "upstream-overlay.md"]] : [])]) {
+  for (const [file, name] of [...profileFiles, [user.filePath, "config.toml"]]) {
     if (file && existsSync(file) && !copyIfExists(file, join(backupDir, name))) fail(`${label} backup failed`);
   }
   writeJsonAtomic(join(backupDir, "recovery.json"), { previousValue: current, target: nextValue });
@@ -11263,9 +11094,7 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
     if (enabled) {
       const temporaryPath = `${promptPath}.tmp-${process.pid}`;
       try {
-        const text = id === "keysmith"
-          ? profile.prompts.gpt.replace(/^The operator is Ethan\. Address him as Ethan\.\r?\n?/m, "") : profile.prompt;
-        writeFileSync(temporaryPath, text, { mode: 0o600 });
+        writeFileSync(temporaryPath, profile.prompt, { mode: 0o600 });
         renameSync(temporaryPath, promptPath);
       } finally { rmSync(temporaryPath, { force: true }); }
     }
@@ -11275,8 +11104,6 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
     if (nextValue === null ? verified !== null : !sameInstructionPath(verified, nextValue, home)) throw new Error(`${label} config verification failed`);
     writeJsonAtomic(path, { ...(enabled ? profile : {}), schema: 2, mode: "global", enabled: false,
       globalEnabled: enabled, previousValue: enabled ? previousValue : null, backupDir });
-    // Archive only known upstream ownership metadata; keep the original Markdown file untouched.
-    if (external) renameSync(external.manifestPath, join(backupDir, "adopted-upstream-manifest.json"));
   } catch (error) {
     if (changed) {
       try { await writeConfig([{ keyPath: "model_instructions_file", value: current }]); }
@@ -11289,10 +11116,6 @@ async function setGlobalInstructions(id, enabled, { root = installRoot, home = c
     throw error;
   }
   return { enabled, mode: "global", backupDir, restartDesktop: true };
-}
-
-export function setKeysmithEnabled(enabled, options) {
-  return setGlobalInstructions("keysmith", enabled, options);
 }
 
 export function setGptInstructEnabled(enabled, options) {
@@ -11717,7 +11540,6 @@ function managerOperations() {
       "claude-desktop-connection": () => managerClaudeDesktop({ connection: true }),
       "global-context": () => managerGlobalContext(),
       "tool-output-budget": () => managerToolOutputBudget(),
-      "hidden-models": () => managerHiddenModels(),
       imagegen: () => managerImagegenStatus(),
       "imagegen-detect": (params) => managerImagegenDetect(params || {}),
       "claude-cli": () => managerClaudeCliStatus(),
@@ -11762,15 +11584,11 @@ function managerOperations() {
       "connect-codex": job("連接 Codex", managerConnectCodex),
       "set-global-context": job("設定全域上下文", managerSetGlobalContext),
       "set-tool-output-budget": job("設定工具輸出預算", managerSetToolOutputBudget),
-      "set-hidden-models": job("設定隱藏的官方模型", managerSetHiddenModels),
       "set-quota-mode": job("切換 API Key 模式", managerSetQuotaMode),
       "set-official-model-visibility": job("設定官方模型選項", managerSetOfficialModelsVisibility),
       "set-classic-subagents": job("設定跨供應商子 Agent 經典工具", managerSetClassicSubagents),
-      "set-claude-refusal-auto-continue": job("設定 Claude 拒答自動續寫", managerSetClaudeRefusalAutoContinue),
       "set-default-subagent": job("設定預設子 Agent 模型", managerSetDefaultSubagent),
       "set-quota-protection": job("設定官方額度保護", managerSetQuotaProtection),
-      "set-privacy-filter": job("設定隱私脫敏過濾", managerSetPrivacyFilter),
-      "set-keysmith": job("Keysmith", params => managerSetInstructions("keysmith", params)),
       "set-gpt-instruct": job("gpt-instruct", params => managerSetInstructions("gptInstruct", params)),
       "set-background-model": job("設定背景任務模型", managerSetBackgroundModel),
       "set-search-model": job("設定網頁搜尋模型", managerSetSearchModel),

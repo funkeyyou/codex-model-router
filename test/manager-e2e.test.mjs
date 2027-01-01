@@ -332,7 +332,7 @@ test("Standard 隱藏指令狀態並拒絕直接呼叫，指定 Plus 後重開�
   const state = (await ui.call("/api/state")).json;
   assert.equal(state.edition, "standard");
   assert.equal("keysmith" in state || "gptInstruct" in state, false);
-  for (const type of ["set-keysmith", "set-gpt-instruct"]) {
+  for (const type of ["set-gpt-instruct"]) {
     const result = await ui.runJob(type, { enabled: true, edition: "plus" });
     assert.equal(result.status, "failed");
     assert.match(JSON.stringify(result), /Standard/);
@@ -347,7 +347,7 @@ test("Standard 隱藏指令狀態並拒絕直接呼叫，指定 Plus 後重開�
     assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { ...original, edition: "plus" });
     const updated = (await ui.call("/api/state")).json;
     assert.equal(updated.edition, "plus");
-    assert.ok("keysmith" in updated && "gptInstruct" in updated);
+    assert.ok(!("keysmith" in updated) && "gptInstruct" in updated);
   }
 });
 
@@ -784,32 +784,11 @@ test("網頁管理介面：排序與修改只改模型目錄，Codex 模型清�
   assert.equal(autoSearch.status, "succeeded", autoSearch.output);
   assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")), "searchModel"), false);
 
-  // Claude 拒答自動續寫：預設關閉，切換後熱寫入 settings.json。
-  assert.equal((await ui.call("/api/state")).json.claudeRefusalAutoContinue, false);
-  const invalidRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: "yes" });
-  assert.equal(invalidRefusalContinue.status, "failed");
-  const enableRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: true });
-  assert.equal(enableRefusalContinue.status, "succeeded", enableRefusalContinue.output);
-  assert.equal(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")).claudeRefusalAutoContinue, true);
-  assert.equal((await ui.call("/api/state")).json.claudeRefusalAutoContinue, true);
-  const sameRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: true });
-  assert.deepEqual([sameRefusalContinue.status, sameRefusalContinue.result.changed], ["succeeded", false]);
-  const disableRefusalContinue = await ui.runJob("set-claude-refusal-auto-continue", { enabled: false });
-  assert.equal(disableRefusalContinue.status, "succeeded", disableRefusalContinue.output);
-  assert.equal(JSON.parse(readFileSync(join(runtime, "settings.json"), "utf8")).claudeRefusalAutoContinue, false);
-  assert.equal((await ui.call("/api/state")).json.claudeRefusalAutoContinue, false);
-
-  // 隱藏的官方模型：清單來自 Codex 內建目錄，只列 visibility=hide 的官方模型。
-  const hiddenResponse = await query("hidden-models");
-  assert.ok(Array.isArray(hiddenResponse.models), JSON.stringify(hiddenResponse));
-  const hiddenModels = hiddenResponse.models;
-  const expectedHidden = bundled.models.filter((model) => model.visibility === "hide" && !model.slug.startsWith("custom/")).map((model) => model.slug);
-  assert.deepEqual(hiddenModels.map((model) => model.slug), expectedHidden);
-  const unknownHidden = await ui.runJob("set-hidden-models", { slugs: ["custom/e2e-a"] });
-  assert.equal(unknownHidden.status, "failed");
-  assert.match(unknownHidden.error, /不是可強制顯示的隱藏模型/);
-
-  assert.equal((await ui.call("/api/jobs", { method: "POST", body: { type: "nope" } })).status, 400);
+  const cleanState = (await ui.call("/api/state")).json;
+  for (const key of ["claudeRefusalAutoContinue", "privacyFilter", "keysmith"]) assert.equal(key in cleanState, false);
+  for (const type of ["nope", "set-keysmith", "set-claude-refusal-auto-continue", "set-privacy-filter", "set-hidden-models"]) {
+    assert.equal((await ui.call("/api/jobs", { method: "POST", body: { type } })).status, 400);
+  }
   assert.equal((await ui.call("/api/shutdown", { method: "POST" })).status, 202);
   const [code] = await ui.waitExit();
   assert.equal(code, 0, ui.output());

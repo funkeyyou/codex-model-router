@@ -77,7 +77,15 @@ async function gateway(t, { onRequest = (_payload, connection, index) => connect
       }
     });
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  // Windows 可能分配到 Fetch/WebSocket 禁用的埠（例如 6669），與握手或路由能力無關。
+  const blocked = new Set([1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000,
+    6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+  for (let attempt = 0; ; attempt++) {
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    if (!blocked.has(server.address().port)) break;
+    await new Promise(resolve => server.close(resolve));
+    assert.ok(attempt < 16, "無法分配可用的測試埠");
+  }
   t.after(() => { for (const socket of sockets) socket.destroy(); return new Promise((resolve) => server.close(resolve)); });
   state.apiRoot = "http://127.0.0.1:" + server.address().port + "/v1";
   return state;
@@ -153,9 +161,9 @@ test("Codex 送完整歷史時同樣只傳新增項目；前文被改過就送�
   assert.equal(upstream.connections.length, 1);
 });
 
-test("沒有確認能接續的路由每輪送完整歷史", async (t) => {
+test("自動探測僅支援完整歷史的路由不嘗試增量", async (t) => {
   const upstream = await gateway(t);
-  const { run } = await setup(t, upstream, { webSocketProbe: "unsupported", webSocketManual: true });
+  const { run } = await setup(t, upstream, { webSocketProbe: "full" });
   await run({ input: [user("a")] });
   await run({ previous_response_id: "resp_1", input: [user("b")] });
   assert.equal(upstream.requests[1].previous_response_id, undefined);
@@ -473,6 +481,65 @@ test("固定 Responses：PJ Claude、Gemini 與閘道 AGY 別名保留原模型�
     assert.deepEqual(upstream.upgrades, ["/v1/responses"]);
     assert.deepEqual(upstream.requests.map(request => request.model), [upstreamModel, upstreamModel]);
     assert.equal(upstream.requests[1].previous_response_id, "resp_1");
+    assert.equal(upstream.http.length, 0);
+  }
+});
+
+test("手動開啟不用先探測，原生與固定 Responses 及自動轉譯都接續；歷史變更仍傳完整", async t => {
+  for (const route of [
+    { protocol: "responses", webSocketProbe: undefined },
+    { webSocketProbe: "unsupported" },
+    { translate: "chat", webSocketProbe: "unknown" },
+    { translate: "anthropic", webSocketProbe: undefined },
+  ]) {
+    const upstream = await gateway(t);
+    const { run } = await setup(t, upstream, { ...route, webSocketManual: true });
+    await run({ input: [user("a")] });
+    await run({ previous_response_id: "resp_1", input: [user("b")] });
+    await run({ input: [user("edited"), answer("resp_1"), user("c")] });
+    assert.deepEqual(upstream.requests.map(req => req.previous_response_id), [undefined, "resp_1", undefined]);
+    assert.deepEqual(upstream.requests.map(req => req.input.length), [1, 1, 3]);
+    assert.equal(upstream.http.length, 0);
+  }
+});
+
+test("手動增量明確被拒時只重播一次，同一模型跨連線暫記失敗，冷卻後再嘗試", async t => {
+  const upstream = await gateway(t, { onRequest(payload, connection, index) {
+    if (payload.previous_response_id && index === 2) {
+      connection.send({ type: "response.created", response: { id: "discard" } }, { type: "response.in_progress" },
+        { type: "response.failed", response: { error: { code: "unsupported_parameter", param: "previous_response_id" } } });
+    } else connection.send(...events("resp_" + index));
+  } });
+  const { run, newState } = await setup(t, upstream, { webSocketManual: true, webSocketProbe: undefined },
+    { upstreamWebSocketCooldownMs: 10000 });
+  await run({ input: [user("a")] });
+  const replay = await run({ input: [user("b")], previous_response_id: "resp_1" });
+  assert.equal(replay.at(-1).response.id, "resp_3");
+  assert.ok(!JSON.stringify(replay).includes("discard"));
+  assert.deepEqual(upstream.requests[2].input.map(item => item.role), ["user", "assistant", "user"]);
+  const state = newState();
+  await run({ input: [user("x")] }, { state });
+  await run({ input: [user("y")], previous_response_id: "resp_4" }, { state });
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 11000);
+  await run({ input: [user("z")], previous_response_id: "resp_5" }, { state });
+  assert.deepEqual(upstream.requests.map(req => req.previous_response_id), [undefined, "resp_1", undefined, undefined, undefined, "resp_5"]);
+  assert.equal(upstream.http.length, 0);
+});
+
+test("增量請求限流與已經開始輸出的錯誤不得重送", async t => {
+  for (const partial of [false, true]) {
+    const upstream = await gateway(t, { onRequest(_payload, conn, i) {
+      if (i === 1) return conn.send(...events("resp_1"));
+      if (partial) conn.send({ type: "response.output_text.delta", delta: "partial" });
+      conn.send({ type: "error", status: partial ? 400 : 429, error: { code: partial ? "invalid_request" : "rate_limit_exceeded", message: "previous_response_id" } });
+    } });
+    const { run } = await setup(t, upstream, { webSocketProbe: undefined, webSocketManual: true });
+    await run({ input: [user("first")] });
+    const received = await run({ input: [user("next")], previous_response_id: "resp_1" });
+    assert.equal(upstream.requests[1].previous_response_id, "resp_1");
+    assert.equal(upstream.requests.length, 2);
+    assert.ok(received.some(event => event.type === "error" || event.type === "response.failed"));
     assert.equal(upstream.http.length, 0);
   }
 });

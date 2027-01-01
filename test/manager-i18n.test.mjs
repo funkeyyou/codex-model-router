@@ -157,7 +157,7 @@ test("首次使用沒有模型也能開啟 API Key 模式，既有 Key 與寫入
       state: { installed: false, quotaMode: { enabled: false, login: "none", consistent: true, customModelCount: 0 } },
       codexAvailable: () => true, codexConnected: () => false, desktopName: () => "Codex",
       currentView: "settings", document: { getElementById: () => ({ replaceChildren(...children) { context.rendered = children; } }) },
-      renderGlobalContextPanel: () => ({ text: "context-setting" }), renderHiddenModelsPanel: () => ({ text: "hidden-setting" }),
+      renderGlobalContextPanel: () => ({ text: "context-setting" }),
       renderToolOutputBudgetPanel: () => ({ text: "tool-budget-setting" }),
       pageHead: () => null, paragraph: text => ({ text }), icon: () => null,
       settingRow: (head, ...children) => ({ tag: "row", head, children }),
@@ -170,13 +170,12 @@ test("首次使用沒有模型也能開啟 API Key 模式，既有 Key 與寫入
       context.state.quotaMode.login = login;
       context.state.writeBlocked = blocked;
       vm.runInContext("renderView()", context);
-      // 尚未連接供應商時的設定頁：帳號、上下文與歷史、模型選單三組。
+      // 尚未連接供應商時的設定頁：帳號、上下文與歷史兩組。
       const [panel] = context.rendered[1].rows;
       const [contextPanel, budgetPanel] = context.rendered[2].rows;
-      const [hiddenPanel] = context.rendered[3].rows;
+      assert.equal(context.rendered.length, 3);
       assert.equal(contextPanel.text, "context-setting");
       assert.equal(budgetPanel.text, "tool-budget-setting");
-      assert.equal(hiddenPanel.text, "hidden-setting");
       const switches = [];
       const visit = node => { if (node?.tag === "switch") switches.push(node); node?.children?.flat(Infinity).forEach(visit); };
       visit(panel);

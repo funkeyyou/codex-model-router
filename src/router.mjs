@@ -16,7 +16,6 @@ import {
   cacheUnknown,
   toAnthropicRequest,
   bridgeAnthropicStream,
-  buildClaudeRefusalContinueRequest,
   decodeCompaction,
   codexErrorFromUpstream,
   COMPACTION_REPLAY_PREFIX,
@@ -1222,7 +1221,6 @@ const stats = {
   responsesStreamRepairs: 0,
   responsesHistoryReordered: 0,
   xaiRequestsSanitized: 0,
-  privacyRedactions: 0,
   backgroundRerouted: 0,
   backgroundReroutedByKind: {},
   comboRequests: 0,
@@ -1279,6 +1277,7 @@ const stats = {
   customWebSocketConnects: 0,
   customWebSocketTurns: 0,
   customWebSocketIncremental: 0,
+  customWebSocketChainRejected: 0,
   customWebSocketReplays: 0,
   customWebSocketFallbacks: 0,
   customWebSocketCooldowns: 0,
@@ -1298,8 +1297,6 @@ const stats = {
   codexUserAgentProviders: [],
   translatedRequests: 0,
   claudeRefusals: 0,
-  claudeRefusalRetries: 0,
-  claudeRefusalRecovered: 0,
   claudeEmptyResponses: 0,
   claudeOutputLimitFailures: 0,
   lastClaudeFailure: null,
@@ -1749,6 +1746,7 @@ export function usageRecord(context, event, now = Date.now()) {
     model: context.model,
     upstreamModel: typeof event.response?.model === "string" ? event.response.model.slice(0, 160) : null,
     route: context.route, provider: context.provider, transport: context.transport,
+    ...(context.webSocketMode ? { webSocketMode: context.webSocketMode } : {}),
     background: context.backgroundKind, thread: context.thread, status,
     ...(context.combo ? { combo: context.combo, comboRole: context.comboRole } : {}),
     durationMs, firstTextMs, firstOutputMs, generationMs, hasText,
@@ -5229,200 +5227,6 @@ function unreadableAgentTaskResponse() {
   );
 }
 
-// --- 選配隱私脫敏過濾器（PII 與密鑰脫敏，預設關閉）--------------------------------
-//
-// 純正規 O(n) 單遍重建：只處理使用者輸入、系統提示與開發者提示，絕不碰 thinking、
-// 簽名、工具定義、工具呼叫參數與圖片；工具結果預設不動，避免破壞 apply_patch。
-export const DEFAULT_PRIVACY_FILTER = Object.freeze({
-  enabled: false,
-  scrubPii: true,
-  scrubSecrets: true,
-  scrubToolResults: false,
-});
-
-export function normalizePrivacyFilter(raw) {
-  return {
-    enabled: raw?.enabled === true,
-    scrubPii: raw?.scrubPii !== false,
-    scrubSecrets: raw?.scrubSecrets !== false,
-    scrubToolResults: raw?.scrubToolResults === true,
-  };
-}
-
-function privacyFilterSetting() {
-  const current = readHotSettings();
-  return normalizePrivacyFilter(current.privacyFilter ?? settings.privacyFilter);
-}
-
-function privacyFilterSummary() {
-  return { ...privacyFilterSetting(), redactions: stats.privacyRedactions };
-}
-
-export function claudeRefusalAutoContinueEnabled() {
-  const current = readHotSettings();
-  return (current.claudeRefusalAutoContinue ?? settings.claudeRefusalAutoContinue) === true;
-}
-
-function validLuhn(digits) {
-  let sum = 0;
-  let alt = false;
-  for (let i = digits.length - 1; i >= 0; i -= 1) {
-    let n = digits.charCodeAt(i) - 48;
-    if (alt) { n *= 2; if (n > 9) n -= 9; }
-    sum += n;
-    alt = !alt;
-  }
-  return sum % 10 === 0;
-}
-
-function validCnIdCard(id) {
-  if (!/^[1-9]\d{16}[\dXx]$/.test(id)) return false;
-  const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
-  const check = "10X98765432";
-  let sum = 0;
-  for (let i = 0; i < 17; i += 1) sum += (id.charCodeAt(i) - 48) * weights[i];
-  return check[sum % 11] === id[17].toUpperCase();
-}
-
-function isPublicIpv4(ip) {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-  if (a === 169 && b === 254) return false;
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && b === 168) return false;
-  return true;
-}
-
-const SECRET_RULES = [
-  { label: "PRIVATE_KEY", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
-  { label: "API_KEY", re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
-  { label: "API_KEY", re: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g },
-  { label: "GITHUB_TOKEN", re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/g },
-  { label: "AWS_KEY", re: /\bAKIA[0-9A-Z]{16}\b/g },
-  { label: "GOOGLE_KEY", re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-  { label: "SLACK_TOKEN", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g },
-  { label: "JWT", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g },
-];
-const LABELED_SECRET_RE = /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\b\s*[:=]\s*["']?([^\s"'`,;]{8,128})["']?/gi;
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,16}\b/g;
-const CN_PHONE_RE = /(?<!\d)(?:\+?86[-\s]?)?(1[3-9]\d{9})(?!\d)/g;
-const CN_ID_RE = /(?<!\d)([1-9]\d{16}[\dXx])(?!\d)/g;
-const CARD_RE = /(?<!\d)((?:[3-6]\d{3}[-\s]?){3}\d{3,4}|[3-6]\d{12,18})(?!\d)/g;
-const IPV4_RE = /(?<!\d)(\d{1,3}(?:\.\d{1,3}){3})(?!\d)/g;
-
-export function scrubSensitiveText(text, config = DEFAULT_PRIVACY_FILTER) {
-  if (typeof text !== "string" || !text) return { text, count: 0 };
-  const spans = [];
-  const add = (start, end, label) => { if (end > start) spans.push({ start, end, label }); };
-  if (config.scrubSecrets !== false) {
-    for (const rule of SECRET_RULES) {
-      rule.re.lastIndex = 0;
-      let match;
-      while ((match = rule.re.exec(text)) !== null) add(match.index, match.index + match[0].length, rule.label);
-    }
-    LABELED_SECRET_RE.lastIndex = 0;
-    let match;
-    while ((match = LABELED_SECRET_RE.exec(text)) !== null) {
-      const secret = match[1];
-      if (!secret || /^\[REDACTED:[A-Z_]+\]$/.test(secret)) continue;
-      const offset = match[0].lastIndexOf(secret);
-      add(match.index + offset, match.index + offset + secret.length, "SECRET");
-    }
-  }
-  if (config.scrubPii !== false) {
-    EMAIL_RE.lastIndex = 0;
-    let match;
-    while ((match = EMAIL_RE.exec(text)) !== null) add(match.index, match.index + match[0].length, "EMAIL");
-    CN_PHONE_RE.lastIndex = 0;
-    while ((match = CN_PHONE_RE.exec(text)) !== null) add(match.index, match.index + match[0].length, "PHONE");
-    CN_ID_RE.lastIndex = 0;
-    while ((match = CN_ID_RE.exec(text)) !== null) {
-      if (validCnIdCard(match[1])) add(match.index, match.index + match[0].length, "ID_CARD");
-    }
-    CARD_RE.lastIndex = 0;
-    while ((match = CARD_RE.exec(text)) !== null) {
-      const digits = match[1].replace(/[-\s]/g, "");
-      if (digits.length >= 13 && digits.length <= 19 && validLuhn(digits)) add(match.index, match.index + match[0].length, "BANK_CARD");
-    }
-    IPV4_RE.lastIndex = 0;
-    while ((match = IPV4_RE.exec(text)) !== null) {
-      if (isPublicIpv4(match[1])) add(match.index, match.index + match[0].length, "IPV4");
-    }
-  }
-  if (!spans.length) return { text, count: 0 };
-  spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
-  const merged = [];
-  for (const span of spans) {
-    const prev = merged.at(-1);
-    if (prev && span.start < prev.end) continue;
-    merged.push(span);
-  }
-  let out = "";
-  let cursor = 0;
-  let count = 0;
-  for (const span of merged) {
-    const token = `[REDACTED:${span.label}]`;
-    out += text.slice(cursor, span.start);
-    if (text.slice(span.start, span.end) !== token) count += 1;
-    out += token;
-    cursor = span.end;
-  }
-  out += text.slice(cursor);
-  return count ? { text: out, count } : { text, count: 0 };
-}
-
-export function applyPrivacyFilter(body, config = DEFAULT_PRIVACY_FILTER) {
-  if (!config?.enabled || !body || typeof body !== "object") return { body, redactions: 0 };
-  let redactions = 0;
-  let changed = false;
-  const scrubStr = (value) => {
-    const res = scrubSensitiveText(value, config);
-    if (res.count) { redactions += res.count; changed = true; }
-    return res.text;
-  };
-  const scrubContent = (content) => {
-    if (typeof content === "string") return scrubStr(content);
-    if (!Array.isArray(content)) return content;
-    let local = false;
-    const next = content.map((part) => {
-      if (!part || typeof part !== "object") return part;
-      if ((part.type === "input_text" || part.type === "text") && typeof part.text === "string") {
-        const t = scrubStr(part.text);
-        if (t !== part.text) { local = true; return { ...part, text: t }; }
-      }
-      return part;
-    });
-    return local ? next : content;
-  };
-  let instructions = body.instructions;
-  if (typeof instructions === "string") instructions = scrubStr(instructions);
-  let input = body.input;
-  if (typeof input === "string") {
-    input = scrubStr(input);
-  } else if (Array.isArray(input)) {
-    let inputChanged = false;
-    const nextInput = input.map((item) => {
-      if (!item || typeof item !== "object") return item;
-      const role = messageRoleOf(item);
-      if (role === "user" || role === "developer" || role === "system") {
-        const nextContent = scrubContent(item.content);
-        if (nextContent !== item.content) { inputChanged = true; return { ...item, content: nextContent }; }
-      } else if (config.scrubToolResults && (item.type === "function_call_output" || item.type === "custom_tool_call_output")) {
-        const nextOut = scrubContent(item.output);
-        if (nextOut !== item.output) { inputChanged = true; return { ...item, output: nextOut }; }
-      }
-      return item;
-    });
-    if (inputChanged) input = nextInput;
-  }
-  if (!changed) return { body, redactions: 0 };
-  return {
-    body: { ...body, ...(instructions !== body.instructions ? { instructions } : {}), ...(input !== body.input ? { input } : {}) },
-    redactions,
-  };
-}
 
 export async function fetchModelUpstream(
   requestHeaders,
@@ -5528,18 +5332,6 @@ export async function fetchModelUpstream(
   // 這一步對每一條路由都要做：view_image 是路由器自己合成的，沒有任何上游認得它。
   effectiveBody = normalizeToolCallIds(stripRouterImageArtifacts(effectiveBody));
 
-  // 選配隱私脫敏過濾（預設關閉）：僅對第三方上游生效，只處理文字內容，不動工具定義／密文／圖片。
-  if (isCustom) {
-    const pfConfig = privacyFilterSetting();
-    if (pfConfig.enabled) {
-      const scrubbed = applyPrivacyFilter(effectiveBody, pfConfig);
-      if (scrubbed.redactions > 0) {
-        effectiveBody = scrubbed.body;
-        stats.privacyRedactions += scrubbed.redactions;
-      }
-    }
-  }
-
   const outboundBodyObject = isCustom
     ? rewriteCustomBody(effectiveBody, route)
     : effectiveBody;
@@ -5573,7 +5365,7 @@ export async function fetchModelUpstream(
       const gateway = functions && budgetToolImages(functions.request);
       if (gateway && !upstreamRequestTooLarge(gateway.buffer.length, maxRelayRequestBytes)) {
         const webSocket = { state: meta.upstreamState, provider, model: route.upstreamModel,
-          chain: route.webSocketProbe === "supported", only: true, translate: route.translate };
+          chain: customChainMode(route), only: true, translate: route.translate };
         const response = await fetchCustom(provider, new URL(provider.apiRoot + "/responses"),
           requestHeaders, gateway.buffer, signal,
           { route, usage: meta.history.usage, webSocket, headerBuilder: responsesHeaderBuilder(provider) });
@@ -5655,40 +5447,6 @@ export async function fetchModelUpstream(
         recordUpstreamFailure(translated, { transport: meta.transport, route: "custom", model: body?.model, provider });
         return translated;
       };
-      if (claudeRefusalAutoContinueEnabled()) {
-        meta.retryOnRefusal = async ({ partialText }) => {
-          const retryRequest = buildClaudeRefusalContinueRequest(meta.anthropicRequest, partialText);
-          if (!retryRequest) return null;
-          const retryBody = Buffer.from(JSON.stringify(retryRequest));
-          if (upstreamRequestTooLarge(retryBody.length, messagesLimit)) return null;
-          stats.claudeRefusalRetries += 1;
-          process.stderr.write(`model-router-claude-refusal-retry:${JSON.stringify({
-            at: new Date().toISOString(),
-            model: typeof meta.model === "string" ? meta.model.slice(0, 160) : null,
-            transport: meta.transport || null,
-            provider: isLocalCli(route) ? route.transport : route?.providerId || null,
-            hadText: Boolean(partialText?.trim()),
-          })}\n`);
-          let retryUpstream;
-          try {
-            retryUpstream = await sendAnthropic(retryRequest, retryBody);
-          } catch (error) {
-            if (signal?.aborted) throw error;
-            return null;
-          }
-          if (retryUpstream.status >= 200 && retryUpstream.status < 300 && retryUpstream.body) {
-            return { body: meta.wrapRetryStream ? meta.wrapRetryStream(retryUpstream.body) : retryUpstream.body };
-          }
-          try {
-            const text = await retryUpstream.text();
-            const retryAfter = retryUpstream.headers?.get?.("retry-after") ?? null;
-            const details = upstreamErrorDetails(retryUpstream.status, text, retryAfter);
-            return { error: { code: details.code, message: details.message } };
-          } catch {
-            return null;
-          }
-        };
-      }
       return sendAnthropic(budget.request, anthropicBody);
     }
     const budget = budgetToolImages(outboundBodyObject);
@@ -5795,7 +5553,7 @@ export async function fetchModelUpstream(
       }
       const webSocket = route.webSocket === true && upstreamWebSocketEnabled && meta.upstreamState &&
         !compactEndpoint && nativeReq.stream === true
-        ? { state: meta.upstreamState, provider, model: route.upstreamModel, chain: route.webSocketProbe === "supported" } : null;
+        ? { state: meta.upstreamState, provider, model: route.upstreamModel, chain: customChainMode(route) } : null;
       return fetchCustom(
         provider,
         compactEndpoint ? new URL(provider.apiRoot + "/responses") : targetUrl(true, incomingUrl, provider),
@@ -6939,8 +6697,7 @@ function streamBridgeFor(meta) {
 //
 // 增量不看 Codex 給的 previous_response_id，而是比對實際要送出的內容：這次的 input 必須以
 // 「上次送出的 input＋上次的輸出」開頭，才只送後面新增的項目；任何一項不同（壓縮、圖片縮減、
-// 切換模型、編輯訊息）就送完整歷史。因此最壞情況只是多傳資料，不會讓模型看到錯的前文。
-// 有些閘道會默默忽略 previous_response_id，所以只有探測時確認能接續的路由（chain）才送增量。
+// 切換模型、編輯訊息）就送完整歷史。自動模式尊重探測；手動開啟視為信任閘道可接續。
 //
 // 冷卻狀態依供應商分開記，與官方的上游 WebSocket 互不影響。
 const customWebSocketBeta = "responses_websockets=2026-02-06";
@@ -6951,6 +6708,30 @@ const customWebSocketMaxAgeMs = 55 * 60 * 1000;
 // 與 fetch 的 bodyTimeout 相同：這麼久沒有任何事件就視為中斷。
 const customWebSocketSilenceMs = 5 * 60 * 1000;
 const customWebSocketHealth = new Map();
+
+// 不改探測紀錄。手動開啟即使之前沒探測或曾拒絕，也可在第一個匹配的後續回合試用增量。
+function customChainMode(route) {
+  if (!upstreamWebSocketEnabled || route.webSocket !== true || route.transport ||
+      route.protocol === "chat" || route.protocol === "anthropic") return null;
+  if (route.webSocketProbe === "supported") return "verified";
+  return route.webSocketManual === true ? "manual" : null;
+}
+
+// 只記拒絕增量的端點／模型／憑證摘要，不保存對話或回應 ID，也不讓其他模型退回 HTTP。
+const chainCooldowns = new Map();
+function pauseChain(key) {
+  chainCooldowns.delete(key);
+  chainCooldowns.set(key, Date.now() + upstreamWebSocketCooldownMs);
+  if (chainCooldowns.size > 256) chainCooldowns.delete(chainCooldowns.keys().next().value);
+}
+
+function rejectedChain(event, error) {
+  const status = Number(event.status ?? event.status_code ?? error.status);
+  if (status && ![400, 404, 409, 422].includes(status)) return false;
+  if (/rate_limit|overloaded|auth|permission|server_error/i.test([error.code, error.type].join(" "))) return false;
+  return error.code === "previous_response_not_found" || error.param === "previous_response_id" ||
+    /previous_response_id|previous response (?:id|not found)/i.test([error.code, error.message].join(" "));
+}
 
 // null、空陣列與欄位順序不影響語意；id 與 status 由上游產生，Codex 重送時不一定帶上。
 function canonicalInputValue(value) {
@@ -7108,10 +6889,9 @@ function runCustomWebSocketTurn(session, payload, digests, signal) {
       if (!controller) {
         const error = event.error || event.response?.error || {};
         if (type === "error" || type === "response.failed") {
-          if (payload.previous_response_id && (error.code === "previous_response_not_found" ||
-              error.param === "previous_response_id" || String(error.message || "").includes("previous_response_id"))) {
+          if (payload.previous_response_id && rejectedChain(event, error)) {
             stop();
-            resolve({ retry: true });
+            resolve({ retry: true, chainRejected: true, expired: error.code === "previous_response_not_found" });
             return;
           }
           if (error.code === "websocket_connection_limit_reached") {
@@ -7130,8 +6910,9 @@ function runCustomWebSocketTurn(session, payload, digests, signal) {
           resolve({ response: new Response(JSON.stringify({ error }), { status, headers }) });
           return;
         }
-        if (type === "response.created" || type === "response.queued") {
-          held.push([event, raw]);
+        if (type === "response.created" || type === "response.queued" ||
+            (payload.previous_response_id && type === "response.in_progress")) {
+          if (held.length < 16) held.push([event, raw]);
           return;
         }
         respond();
@@ -7163,6 +6944,7 @@ async function sendCustomWebSocket({ state, provider, model, chain, translate },
   const request = JSON.parse(Buffer.from(body).toString("utf8"));
   const digests = Array.isArray(request.input) ? request.input.map(inputItemDigest) : null;
   const sessionKey = historyDigest([health, String(target), model, headers.get("authorization"), headers.get("user-agent")]);
+  let replayedChain = false;
   const giveUp = (error) => {
     if (signal?.aborted) throw error;
     state.customSession = null;
@@ -7193,7 +6975,8 @@ async function sendCustomWebSocket({ state, provider, model, chain, translate },
     }
     const previous = session.previous;
     session.previous = null;
-    const incremental = chain && attempt === 0 && previous && digests && digests.length > previous.digests.length &&
+    const incremental = chain && (chainCooldowns.get(sessionKey) ?? 0) <= now &&
+      attempt === 0 && previous && digests && digests.length > previous.digests.length &&
       previous.digests.every((digest, index) => digest === digests[index]);
     const payload = { ...request, type: "response.create" };
     if (incremental) {
@@ -7212,6 +6995,12 @@ async function sendCustomWebSocket({ state, provider, model, chain, translate },
       if (error?.code === "ETIMEDOUT") throw error;
       return null;
     }
+    if (outcome.chainRejected) {
+      stats.customWebSocketChainRejected += 1;
+      replayedChain = true;
+      // 已驗證的閘道偶爾忘掉單筆 ID，不代表整個模型不支援接續。
+      if (chain === "manual" || !outcome.expired) pauseChain(sessionKey);
+    }
     if (outcome.retry) continue;
     customWebSocketHealth.delete(health);
     stats.customWebSocketTurns += 1;
@@ -7219,6 +7008,7 @@ async function sendCustomWebSocket({ state, provider, model, chain, translate },
     else if (reused || attempt > 0) stats.customWebSocketReplays += 1;
     if (usage) {
       usage.transport = "upstream-websocket";
+      usage.webSocketMode = incremental ? "incremental" : replayedChain ? "recovered" : "full";
       delete usage.httpAttempts;
     }
     return outcome.response;
@@ -7276,9 +7066,6 @@ export async function bridgeTranslatedToHttp(upstream, response, meta) {
     upstream.body,
     (event) => {
       if (isTerminalEvent(event)) { sawTerminal = true; response.routerTerminalSent = true; }
-      if (meta.claudeRefusalRetried && (event.type === "response.completed" || event.type === "response.incomplete")) {
-        stats.claudeRefusalRecovered += 1;
-      }
       recordClaudeBridgeFailure(event, meta);
       rememberHistoryEvent(meta.history, event);
       response.write("event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n");
@@ -7305,16 +7092,12 @@ export async function bridgeTranslatedToWebSocket(upstream, socket, meta, captur
         }
       }
     : null;
-  if (tee && meta.translate === "anthropic") meta.wrapRetryStream = tee;
   let sawTerminal = false;
   await streamBridgeFor(meta)(
     tee ? tee(upstream.body) : upstream.body,
     (event) => {
       captureAppend(captureId, "response.sse", `data: ${JSON.stringify(event)}\n\n`);
       if (isTerminalEvent(event)) sawTerminal = true;
-      if (meta.claudeRefusalRetried && (event.type === "response.completed" || event.type === "response.incomplete")) {
-        stats.claudeRefusalRecovered += 1;
-      }
       recordClaudeBridgeFailure(event, meta);
       rememberHistoryEvent(meta.history, event);
       sendWebSocketJson(socket, event);
@@ -7895,6 +7678,10 @@ const server = http.createServer(async (request, response) => {
         status: "ok",
         claudeDesktopGateway: true,
         version: settings.version,
+        webSocketContinuation: {
+          verified: settings.routes.filter(route => customChainMode(route) === "verified").length,
+          manual: settings.routes.filter(route => customChainMode(route) === "manual").length,
+        },
         requestLimits: {
           responses: maxRelayRequestBytes, messagesRelay: maxRelayRequestBytes,
           messagesDirect: maxDirectMessagesBytes, chatCompletions: maxUpstreamRequestBytes,
@@ -7906,9 +7693,7 @@ const server = http.createServer(async (request, response) => {
         keyPools: keyPoolSummary(),
         upstreamImageGuard: upstreamImageGuardEnabled(),
         classicSubagents: classicSubagentsEnabled(),
-        claudeRefusalAutoContinue: claudeRefusalAutoContinueEnabled(),
         quotaProtection: officialQuotaProtectionSummary(),
-        privacyFilter: privacyFilterSummary(),
         requestCompression: requestCompressionSummary(),
         stats,
       });

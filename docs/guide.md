@@ -136,7 +136,7 @@ Git 项目也可选用仓库提供的 [Actions 配置](../.codex/environments/en
 - **总览**：路由器状态、请求统计、最近的错误与诊断 ID、执行环境。
 - **模型**：拖曳排序，修改显示名称、上下文与输出，勾选删除。新增模型时可选中转供应商或 Claude 订阅；默认上下文 1,000,000、输出 128,000，上游回报的上限较小时以上游为准。
   - **SUB2API**：在「修改模型」选 Responses 并保存，再打开同一模型重新检测 WebSocket。固定 Chat Completions 或 Anthropic Messages 只使用 HTTP/SSE。下列转译检测适用于自动模式。
-  - **WebSocket**：Claude 和 Chat Completions 转译模型（含使用 Chat 的 Gemini）可在「修改模型」重新检测。路由器测试的是网关的 `/responses` WebSocket，并非网关到模型的连接。确认能续接才发送增量；仅支持流式响应时发送完整历史。连不上时仍以 HTTP/SSE 转译至 `/messages` 或 `/chat/completions`。CLI 和组合模型不适用。
+  - **WebSocket**：Claude 和 Chat Completions 转译模型（含使用 Chat 的 Gemini）可在「修改模型」重新检测。路由器测试的是网关的 `/responses` WebSocket，并非网关到模型的连接。自动模式确认能续接才发送增量。手动开启时，即使未通过检测，同一连接且历史匹配也会尝试增量；仅对可信的网关使用，因为无法识别上游是否悄悄忽略前文。手动尝试在输出前被明确拒绝时会重发一次完整历史，默认暂停增量 5 分钟。用量日志的 `webSocketMode` 为 `full`（完整）、`incremental`（增量）或 `recovered`（拒绝后重发）。连不上时仍以 HTTP/SSE 转译至 `/messages` 或 `/chat/completions`。CLI 和组合模型不适用。
   - 在 **修改模型** 中，为 **Ultra**（自动分工）和 **Persistent**（持续执行）分别选择上游推理强度。Ultra 优先使用 `xhigh`，Claude 优先使用 `max`。Persistent 一般优先使用 `high`。选项只包含这个模型已启用的档位，一般对话仍沿用 Codex 的选择。固定强度、没有可用档位的模型和组合模型沿用原设置。
   - 各供应商新加入的 GPT-6.3 Astra（Responses）默认采用 **原生优先**。如果上游明确拒绝 `reasoning.effort=disabled`，路由器会改用已启用的最高档重试一次。重试成功后，同一供应商、端点、上游模型与 API Key 的 Persistent 请求会在接下来 24 小时直接使用当前已启用的最高档。缓存重启后仍有效，到期后用下一次实际请求再试原生，不额外发送探测请求。限流、超时与工具错误不会触发缓存。只支持 Chat Completions 的 Astra 直接使用最高档。更新时保留已保存的固定档位，可在「修改模型」改选「原生优先」。
   - 保存后路由器会重启。首次更新或修改 Ultra 后，请重启桌面版来更新模型选择器。如果模式未显示，请在桌面版的 **设置 → 常规** 确认对应选项已启用。实际分工和长时间接续的表现取决于模型的工具调用能力。
@@ -149,7 +149,7 @@ Git 项目也可选用仓库提供的 [Actions 配置](../.codex/environments/en
 - **免费方案（free）**：账号模式下会读 Codex 登录资料里的方案（总览「环境」可看到，诊断包也会附上）。免费方案添加第三方模型后，
   若从未设置过，会自动勾选「隐藏官方模型选项」（之后可在「Codex设置」改回），并提示内置 image_gen 不可用、建议启用中转生图。
 - **生图**：检测、启用或停用中转 API 生图。
-- **设置**：设置或移除全局上下文，勾选强制显示被隐藏的官方模型；「诊断包」可下载或复制一份诊断资料，反馈问题时附上（见[疑难排解](troubleshooting.md)）。
+- **设置**：设置或移除全局上下文；「诊断包」可下载或复制一份诊断资料，反馈问题时附上（见[疑难排解](troubleshooting.md)）。
 - **版本**：左上角显示当前版本，有新版时列出更新内容，可一键更新。
 
 背后沿用菜单的流程：写入前备份，失败自动还原；会产生费用或使用订阅额度的探测、生图检测与 Claude 测试，都会先列出内容再确认。排序、改名与修改上下文只写入模型目录，不重启路由器；修改输出、添加或删除模型会重启路由器。输出上限只对 Claude 模型有效（送往 Claude 的 `max_tokens`，或 Claude CLI 的 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`），GPT 与 Chat Completions 模型不送这个值，由上游决定。
