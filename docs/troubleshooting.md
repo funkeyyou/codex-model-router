@@ -78,9 +78,11 @@ Get-Content "$env:USERPROFILE\.codex\model-router\router.err.log" -Tail 50 -Enco
 图片就超过 32 MB；总共不到 20 张，原本的图片张数限制完全不会触发。
 
 **1.18.2 起会自动缩减旧工具截图。** 自定义 GPT 与 Claude 路由在完成历史重建、格式转译后，
-依实际送出的 JSON 大小处理；超过请求上限的 75% 时，从最旧的工具截图开始替换成原图路径。
-默认上限仍是 32 MiB（消息显示为 MB），因此缩减目标为 24 MiB，保留后续工具往返的空间。
-`settings.json` 的 `maxUpstreamRequestBytes` 可调整请求上限；数值须符合实际上游限制。
+默认在 JSON 超过 24 MiB 时，从最旧的工具截图开始替换成原图路径。
+1.58.1 起，自定义原生 Responses 与中转 Messages 的本地转发上限默认为 64 MiB，
+直连 `api.anthropic.com` 的 Messages 为 128 MB（128,000,000 bytes），Chat Completions 仍为 32 MiB。
+若在 `settings.json` 指定 `maxUpstreamRequestBytes`，这些路由都采用指定上限，缩减目标为该值的 75%。
+上游仍可能有更低的限制。
 
 位元组预算会保留用户附件、文字与工具呼叫配对，至少留下最新四张工具截图，且最新一组
 工具结果中的图片全部保留。省略前会把原图存到 `<CODEX_HOME>/model-router/history-images/`，

@@ -178,7 +178,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.58.0";
+const INSTALLER_VERSION = "1.58.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -12683,32 +12683,40 @@ function captureAppend(id, suffix, data) {
 
 const closeOnUpstreamError = settings.closeOnUpstreamError === true;
 
-// 上游對單次請求有尺寸上限（Anthropic 的 Messages API 是 32 MB）。超過時閘道只會
+// 上游對單次請求有不同的尺寸上限。超過時部分閘道只會
 // 回一個通用的 5xx，客戶端看不出原因，而且會一直重試——每次重試都把整份歷史再上傳
 // 一遍。實測一條長對話：完整歷史 37.6 MB，其中 91% 是累積的工具輸出，重試 31 次等於
 // 白傳 1.1 GB，而且不可能成功。這裡在送出前就擋下來，並且說清楚是什麼原因。
 //
-// 只擋自訂路由：官方後端的上限不同，不該拿 Anthropic 的數字去限制它。
-const maxUpstreamRequestBytes =
-  Number(settings.maxUpstreamRequestBytes) > 0
-    ? Number(settings.maxUpstreamRequestBytes)
-    : 32 * 1024 * 1024;
+// 只擋自訂路由。舊工具截圖仍按原本的預算提前縮減，不跟著放寬。
+// 直連 Messages 依官方 128 MB；中轉的 64 MiB 是本機保護值，不保證上游接受。
+// https://platform.claude.com/docs/en/api/overview#request-size-limits
+const configuredUpstreamBytes = Number(settings.maxUpstreamRequestBytes);
+const upstreamOverride = Number.isFinite(configuredUpstreamBytes) && configuredUpstreamBytes > 0 ? configuredUpstreamBytes : null;
+const maxUpstreamRequestBytes = upstreamOverride ?? 32 * 1024 * 1024;
+const maxRelayRequestBytes = upstreamOverride ?? 64 * 1024 * 1024;
+const maxDirectMessagesBytes = upstreamOverride ?? 128_000_000;
+
+export function messagesRequestLimit(apiRoot) {
+  return isOfficialAnthropic(apiRoot) ? maxDirectMessagesBytes : maxRelayRequestBytes;
+}
 
 export function upstreamRequestTooLarge(bytes, limit = maxUpstreamRequestBytes) {
   return Number.isFinite(bytes) && bytes > limit;
 }
 
 export function oversizeMessage(bytes, limit) {
-  const mb = (value) => (value / (1024 * 1024)).toFixed(1);
+  const exact = (value) => `${value} ${value === 1 ? "byte" : "bytes"}`;
+  const size = (value) => value < 1024 ? exact(value) : `${formatByteSize(value)}（${exact(value)}）`;
   return (
-    `這一輪要送往上游的請求仍有 ${mb(bytes)} MB，超過路由器設定的 ${mb(limit)} MB 上限。` +
+    `這一輪要送往上游的請求為 ${size(bytes)}，路由器設定的上限為 ${size(limit)}，超出 ${exact(bytes - limit)}。` +
     "已嘗試縮減舊工具截圖；使用者圖片、近期截圖與文字內容會保留。" +
     "請縮小近期圖片或附件，或將工作摘要帶到新對話；重試相同內容不會解除限制。"
   );
 }
 
-// token 預算無法控制 Base64 圖片的傳輸大小。先以最終上游 JSON 的 75% 上限
-// 作為目標，為後續工具往返留空間；只替換較舊的工具截圖，不碰使用者附件與文字。
+// token 預算無法控制 Base64 圖片的傳輸大小。預設目標仍為 24 MiB，明訂上限時取其 75%。
+// 只替換較舊的工具截圖，不碰使用者附件與文字。
 const recentToolImagesToKeep = 4;
 const historyImageDirectory = join(routerDirectory, "history-images");
 
@@ -16120,7 +16128,9 @@ async function sendPersistentRequest(key, send, route, attempt) {
   attempt.sent = rewriteCustomReasoning(attempt.original, { ...route, modeEfforts });
   stats.lastForwardedReasoningEffort = attempt.sent.reasoning?.effort ?? null;
   const buffer = Buffer.from(JSON.stringify(attempt.sent));
-  if (upstreamRequestTooLarge(buffer.length)) return oversizeResponse(buffer.length);
+  if (upstreamRequestTooLarge(buffer.length, maxRelayRequestBytes)) {
+    return oversizeResponse(buffer.length, maxRelayRequestBytes);
+  }
   const fallback = await send(buffer);
   // 200 仍可能是錯誤串流。沿用下游解析器，只在完整回應成功時記住，不延遲首段輸出。
   if (!cached && fallback.ok) attempt.onCompleted = () => rememberPersistentFallback(key);
@@ -18056,8 +18066,9 @@ export async function fetchModelUpstream(
       meta.anthropicRequest = budget.request;
       stats.translatedRequests += 1;
       const anthropicBody = budget.buffer;
-      if (upstreamRequestTooLarge(anthropicBody.length)) {
-        return oversizeResponse(anthropicBody.length);
+      const messagesLimit = messagesRequestLimit(provider?.apiRoot);
+      if (upstreamRequestTooLarge(anthropicBody.length, messagesLimit)) {
+        return oversizeResponse(anthropicBody.length, messagesLimit);
       }
       const sendAnthropic = async (payload, payloadBody) => {
         traceCache(meta.history.usage, "messages", payload);
@@ -18099,7 +18110,7 @@ export async function fetchModelUpstream(
           const retryRequest = buildClaudeRefusalContinueRequest(meta.anthropicRequest, partialText);
           if (!retryRequest) return null;
           const retryBody = Buffer.from(JSON.stringify(retryRequest));
-          if (upstreamRequestTooLarge(retryBody.length)) return null;
+          if (upstreamRequestTooLarge(retryBody.length, messagesLimit)) return null;
           stats.claudeRefusalRetries += 1;
           process.stderr.write(`model-router-claude-refusal-retry:${JSON.stringify({
             at: new Date().toISOString(),
@@ -18229,7 +18240,9 @@ export async function fetchModelUpstream(
       if (sanitized.restoreMap.size > 0) xaiRestoreMap = sanitized.restoreMap;
     }
     const sendNativeResponses = async (reqBuf, persistent) => {
-      if (upstreamRequestTooLarge(reqBuf.length)) return oversizeResponse(reqBuf.length);
+      if (upstreamRequestTooLarge(reqBuf.length, maxRelayRequestBytes)) {
+        return oversizeResponse(reqBuf.length, maxRelayRequestBytes);
+      }
       const webSocket = route.webSocket === true && upstreamWebSocketEnabled && meta.upstreamState &&
         !compactEndpoint && nativeReq.stream === true
         ? { state: meta.upstreamState, provider, model: route.upstreamModel, chain: route.webSocketProbe === "supported" } : null;
@@ -18608,7 +18621,7 @@ async function handleResponses(request, response, incomingUrl) {
 }
 
 const websocketMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-// 本機必須先收得到含舊截圖的完整請求，才有機會縮減；與上游 32 MB 門檻分開。
+// 本機必須先收得到含舊截圖的完整請求，才有機會縮減；與上游門檻分開。
 // 與 maxHttpBodyBytes 共用上限，避免調高設定後仍被 WebSocket 寫死門檻截斷。
 const maxWebSocketMessageBytes = maxHttpBodyBytes;
 
@@ -18650,13 +18663,13 @@ function sendWebSocketFrame(socket, opcode, payload) {
 // Codex 不處理 type:"error"（日誌: unhandled responses event），只送它會無聲卡死。
 // 413 會被既有的錯誤路徑接住：HTTP 那條原樣轉發，WebSocket 那條轉成
 // type:"error" 加 response.failed。因此這裡不必自己處理兩種傳輸。
-function oversizeResponse(bytes) {
+function oversizeResponse(bytes, limit = maxUpstreamRequestBytes) {
   stats.oversizeRejects += 1;
   process.stderr.write(`model-router-request-too-large:${bytes}\n`);
   return new Response(
     JSON.stringify({
       error: {
-        message: oversizeMessage(bytes, maxUpstreamRequestBytes),
+        message: oversizeMessage(bytes, limit),
         type: "router_error",
         code: "request_too_large",
       },
@@ -20332,6 +20345,11 @@ const server = http.createServer(async (request, response) => {
         status: "ok",
         claudeDesktopGateway: true,
         version: settings.version,
+        requestLimits: {
+          responses: maxRelayRequestBytes, messagesRelay: maxRelayRequestBytes,
+          messagesDirect: maxDirectMessagesBytes, chatCompletions: maxUpstreamRequestBytes,
+          imageBudget: Math.floor(maxUpstreamRequestBytes * 0.75),
+        },
         uptimeSeconds: Math.floor(process.uptime()),
         historyCache: historyCacheInfo(),
         providers: providerSummary,

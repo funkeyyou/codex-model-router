@@ -1,6 +1,14 @@
 {
-  "latest": "1.58.0",
+  "latest": "1.58.1",
   "releases": [
+    {
+      "version": "1.58.1",
+      "date": "2027-01-01",
+      "changes": [
+        "修正 GPT 和 Claude 長對話略超過 32 MiB 就被本機攔下的問題。自訂原生 Responses 與中轉 Messages 預設上限改為 64 MiB，直連 Anthropic Messages 為 128 MB。已設定的上限優先，舊工具截圖預設仍從 24 MiB 開始縮減。",
+        "本機攔下過大的上游請求時，會列出實際大小、上限及超出的位元組數。"
+      ]
+    },
     {
       "version": "1.58.0",
       "date": "2027-01-01",
