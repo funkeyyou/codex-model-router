@@ -1,6 +1,14 @@
 {
-  "latest": "1.59.0",
+  "latest": "1.59.1",
   "releases": [
+    {
+      "version": "1.59.1",
+      "date": "2027-01-02",
+      "changes": [
+        "Claude API 模型也能在新增或修改時指定 Responses。使用 SUB2API 時，選 Responses、儲存，再重新偵測 WebSocket。",
+        "固定 Chat Completions 或 Anthropic Messages 時只走 HTTP/SSE；自動模式仍可探測閘道的 WebSocket。"
+      ]
+    },
     {
       "version": "1.59.0",
       "date": "2027-01-02",

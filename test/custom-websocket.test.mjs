@@ -297,7 +297,7 @@ test("探測要實際接續前文才算支援；忽略前文、握手失敗與�
   assert.equal(await installer.probeWebSocket(stuck.apiRoot, "key", "m", silent, { turnMs: 50 }), "unknown");
 });
 
-test("新增 Responses、Chat、Claude 和 Gemini 模型均探測閘道前端 /responses", async (t) => {
+test("新增 Responses、Claude 和 Gemini 模型探測閘道前端，固定 Chat / Anthropic 除外", async (t) => {
   const upstream = await probeGateway(t);
   t.mock.method(globalThis, "fetch", async () => Response.json({ choices: [], output: [
     { type: "function_call", name: "report_status", arguments: "{}", call_id: "1" },
@@ -311,14 +311,22 @@ test("新增 Responses、Chat、Claude 和 Gemini 模型均探測閘道前端 /r
   }
   assert.match(lines[1], /WebSocket/);
   assert.equal(upstream.handshakes, 2);
-  for (const [model, protocol, translate] of [["gemini-test", "chat", "chat"], ["claude-sonnet-5", "auto", "anthropic"]]) {
+  for (const [model, protocol, translate] of [["gemini-test", "responses", undefined], ["claude-sonnet-5", "auto", "anthropic"], ["pj-claude-sonnet-v4", "responses", undefined], ["pj-claude-opus-v5", "responses", undefined]]) {
     const { route } = await installer.buildRouteForModel({ apiRoot: upstream.apiRoot }, "key", model, silent, "default",
       { protocol, modelsDevCap: { contextWindow: 200000 } });
     assert.equal(route.translate, translate);
     assert.equal(route.webSocketProbe, "supported");
     assert.equal(route.webSocket, true);
   }
-  assert.deepEqual(upstream.upgrades, Array(4).fill("/v1/responses"));
+  for (const protocol of ["chat", "anthropic"]) {
+    const { route } = await installer.buildRouteForModel({ apiRoot: upstream.apiRoot }, "key", "pj-claude-test", silent,
+      "default", { protocol, modelsDevCap: { contextWindow: 200000 } });
+    assert.equal(route.translate, protocol);
+    assert.equal(route.protocol, protocol);
+    assert.equal(installer.webSocketConfigurable(route), false);
+    assert.equal(route.webSocketProbe, undefined);
+  }
+  assert.deepEqual(upstream.upgrades, Array(6).fill("/v1/responses"));
 });
 
 test("管理頁開關、重新偵測與重新探測", () => {
@@ -345,6 +353,23 @@ test("管理頁開關、重新偵測與重新探測", () => {
     assert.throws(() => edit({ ...route, ...other }, { webSocket: true }));
   }
   const detect = (item, probe) => installer.planDetectedWebSocket(...state(item), slug, probe);
+  const claude = { ...route, upstreamModel: "pj-claude-opus-v5", translate: "anthropic", maxOutputTokens: 64000 };
+  const pinned = edit(claude, { protocol: "responses" }).settings.routes[0];
+  assert.equal(pinned.protocol, "responses");
+  assert.equal(pinned.translate, undefined);
+  assert.equal(pinned.autoProtocol, "anthropic");
+  assert.equal(detect(pinned, "supported").webSocket, true);
+  assert.equal(edit(pinned, { protocol: "auto" }).settings.routes[0].translate, "anthropic");
+  assert.equal(edit(pinned, { protocol: "auto" }).settings.routes[0].maxOutputTokens, 64000);
+  const quick = installer.buildQuickRouteForModel({ apiRoot: "https://gateway.example/v1" }, claude.upstreamModel,
+    "default", null, { protocol: "responses" });
+  assert.equal(quick.translate, undefined);
+  assert.equal(quick.autoProtocol, "anthropic");
+  for (const protocol of ["anthropic", "chat"]) {
+    const forced = edit(pinned, { protocol }).settings.routes[0];
+    assert.equal(installer.webSocketConfigurable(forced), false);
+    assert.throws(() => detect(forced, "supported"));
+  }
   const switched = edit({ ...route, webSocket: true, webSocketProbe: "supported" }, { protocol: "chat" });
   assert.equal(switched.settings.routes[0].webSocketProbe, undefined);
   assert.equal(switched.settings.routes[0].webSocket, undefined);
@@ -427,4 +452,27 @@ test("轉譯 WebSocket 遇到 429 不轉 HTTP，關閉全域開關時直接走�
   await disabled.run({ input: [user("b")] });
   assert.equal(upstream.handshakes, 1);
   assert.deepEqual(upstream.paths, ["/v1/chat/completions"]);
+});
+
+test("固定 Chat / Anthropic 即使舊設定留有 WebSocket 也只使用 HTTP", async t => {
+  for (const [protocol, path] of [["chat", "/v1/chat/completions"], ["anthropic", "/v1/messages"]]) {
+    const upstream = await gateway(t);
+    const { run } = await setup(t, upstream, { protocol, translate: protocol, webSocket: true });
+    assert.equal((await run({ input: [user("a")] })).at(-1).type, "response.completed");
+    assert.equal(upstream.handshakes, 0);
+    assert.deepEqual(upstream.paths, [path]);
+  }
+});
+
+test("固定 Responses：PJ Claude、Gemini 與閘道 AGY 別名保留原模型名並接續兩輪", async t => {
+  for (const upstreamModel of ["pj-claude-sonnet-v4", "pj-claude-opus-v5", "pj-gemini-test", "agy-cli-test"]) {
+    const upstream = await gateway(t);
+    const { run } = await setup(t, upstream, { protocol: "responses", upstreamModel });
+    await run({ input: [user("a")] });
+    await run({ input: [user("b")], previous_response_id: "resp_1" });
+    assert.deepEqual(upstream.upgrades, ["/v1/responses"]);
+    assert.deepEqual(upstream.requests.map(request => request.model), [upstreamModel, upstreamModel]);
+    assert.equal(upstream.requests[1].previous_response_id, "resp_1");
+    assert.equal(upstream.http.length, 0);
+  }
 });

@@ -31,7 +31,7 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { inflateRawSync } from "node:zlib";
 
-const INSTALLER_VERSION = "1.59.0";
+const INSTALLER_VERSION = "1.59.1";
 export const CLAUDE_CLI_MIN_VERSION = "2.1.280";
 const isWindows = process.platform === "win32";
 // 憑證儲存：macOS 走鑰匙圈；Windows 走 DPAPI（CurrentUser 範圍）加密檔。
@@ -3124,7 +3124,8 @@ export function fastConfigurable(route) {
 
 // API 路由各自偵測；CLI 與組合模型沒有獨立的上游 WebSocket。
 export function webSocketConfigurable(route) {
-  return Boolean(route) && !route.transport && (!route.translate || ["chat", "anthropic"].includes(route.translate));
+  return Boolean(route) && !route.transport && !["chat", "anthropic"].includes(route.protocol) &&
+    (!route.translate || ["chat", "anthropic"].includes(route.translate));
 }
 
 export function customSpeedTiers(route) {
@@ -3386,8 +3387,8 @@ export function describeRouteLimits(route) {
 // Keep the original automatic route so switching back does not require inference.
 function withProtocol(route, protocol) {
   if (protocol === undefined || protocol === route.protocol) return route;
-  if (route.transport || route.translate === "anthropic") fail("這個模型的介面不能在這裡切換。");
-  if (!["auto", "chat", "responses"].includes(protocol)) fail("請選擇自動、Chat Completions 或 Responses。");
+  if (route.transport) fail("這個模型的介面不能在這裡切換。");
+  if (!["auto", "chat", "responses", "anthropic"].includes(protocol)) fail("無效的介面設定。");
   const next = { ...route };
   if (protocol === "auto") {
     if (!route.protocol) return route;
@@ -3395,15 +3396,17 @@ function withProtocol(route, protocol) {
     delete next.protocol;
     delete next.autoProtocol;
   } else {
-    next.autoProtocol = route.autoProtocol || (route.translate === "chat" ? "chat" : "responses");
+    next.autoProtocol = route.autoProtocol || routeTransport(route);
     next.protocol = protocol;
   }
   if (protocol === "chat") {
     next.translate = "chat";
     next.chatTools ??= true;
     next.chatStreamOptions ??= true;
+  } else if (protocol === "anthropic") {
+    next.translate = "anthropic";
   } else delete next.translate;
-  if (routeTransport(route) !== routeTransport(next)) {
+  if (routeTransport(route) !== routeTransport(next) || !webSocketConfigurable(next)) {
     delete next.webSocket;
     delete next.webSocketManual;
     delete next.webSocketProbe;
@@ -4851,6 +4854,8 @@ function isKnownChatOnlyHost(apiRoot) {
 }
 
 function defaultOpenAIProtocol(apiRoot, model) {
+  const owner = modelOwners.get(model) || "unknown";
+  if (owner === "anthropic" || (owner === "unknown" && looksAnthropic(model))) return "anthropic";
   return isKnownChatOnlyHost(apiRoot) ||
     (modelOwners.get(model) !== "openai" && !/^(?:gpt-|o[134]-|codex-)/i.test(model.split("/").at(-1)))
     ? "chat" : "responses";
@@ -4860,9 +4865,7 @@ function defaultOpenAIProtocol(apiRoot, model) {
 export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_PROVIDER_ID, cap = null, { protocol = "auto" } = {}) {
   if (!["auto", "chat", "responses", "anthropic"].includes(protocol)) fail("無效的介面設定。");
   const fixedReasoning = fixedReasoningEffort(model) !== null;
-  const owner = modelOwners.get(model) || "unknown";
-  const isAnthropic = protocol === "anthropic" || owner === "anthropic" || (owner === "unknown" && looksAnthropic(model));
-  if (isAnthropic && ["chat", "responses"].includes(protocol)) fail("請分開添加 Anthropic 模型。");
+  const autoProtocol = defaultOpenAIProtocol(discovery.apiRoot, model);
   const host = new URL(discovery.apiRoot).host;
   const base = {
     pickerSlug: pickerSlug(model, providerId),
@@ -4873,7 +4876,8 @@ export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_P
     contextWindow: positiveNumber(cap?.contextWindow) ?? null,
     ...(cap?.imageInput === false ? { inputModalities: ["text"] } : {}),
   };
-  if (isAnthropic) {
+  if (protocol !== "auto") Object.assign(base, { protocol, autoProtocol });
+  if ((base.protocol || autoProtocol) === "anthropic") {
     return normalizeFixedReasoningRoute({
       ...base,
       efforts: ["low", "medium", "high", "xhigh", "max"],
@@ -4885,8 +4889,6 @@ export function buildQuickRouteForModel(discovery, model, providerId = DEFAULT_P
       reasoningSummary: true,
     });
   }
-  const autoProtocol = defaultOpenAIProtocol(discovery.apiRoot, model);
-  if (protocol !== "auto") Object.assign(base, { protocol, autoProtocol });
   if ((base.protocol || autoProtocol) === "chat") {
     const efforts = fixedReasoning || cap?.reasoning === false
       ? []
@@ -4917,11 +4919,10 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   const ownerIsAnthropic = owner === "anthropic";
   // /models 沒標供應商時按模型名推斷，否則 Claude 會靜默落到通用 Responses
   // 路由——Codex 的 Code Mode 用 namespace 包裝工具，那條路必然失敗。
-  const guessedAnthropic = !ownerIsAnthropic && owner === "unknown" && looksAnthropic(model);
+  const guessedAnthropic = protocol === "auto" && owner === "unknown" && looksAnthropic(model);
 
-  if (!["auto", "chat", "responses"].includes(protocol)) fail("無效的介面設定。");
-  if (protocol !== "auto" && (ownerIsAnthropic || guessedAnthropic)) fail("請分開添加 Anthropic 模型。");
-  if (ownerIsAnthropic || guessedAnthropic) {
+  if (!["auto", "chat", "responses", "anthropic"].includes(protocol)) fail("無效的介面設定。");
+  if (protocol === "anthropic" || (protocol === "auto" && ownerIsAnthropic) || guessedAnthropic) {
     if (guessedAnthropic) {
       log.line("  供應商        /models 未標註，按模型名推斷為 Anthropic");
     }
@@ -4938,7 +4939,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
         probeAnthropicParam(discovery.apiRoot, apiKey, model, { output_config: { effort: "low" } }),
         probeAnthropicParam(discovery.apiRoot, apiKey, model, { thinking: { type: "adaptive", display: "summarized" } }),
         probeAnthropicParam(discovery.apiRoot, apiKey, model, { cache_control: { type: "ephemeral" } }),
-        probeWebSocket(discovery.apiRoot, apiKey, model, log, { allowFull: true }),
+        protocol === "auto" ? probeWebSocket(discovery.apiRoot, apiKey, model, log, { allowFull: true }) : null,
       ]);
       const { maxOutput, canonicalId } = maxOutRes;
       const supportsSummary = supportsOutputConfig === true ? rawSupportsSummary : null;
@@ -4983,7 +4984,7 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
         efforts: ["low", "medium", "high", "xhigh", "max"],
         stripReasoning: false,
         translate: "anthropic",
-        ...webSocketFieldsFromProbe(messagesSocket),
+        ...(protocol === "anthropic" ? { protocol, autoProtocol: defaultOpenAIProtocol(discovery.apiRoot, model) } : webSocketFieldsFromProbe(messagesSocket)),
         contextWindow,
         maxOutputTokens: maxOutput,
         // 探測不出來時一律保守：沿用舊行為，不會因為猜錯而整條路由 400。
@@ -5035,7 +5036,6 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
   });
   if (protocol === "chat") {
     const chat = await probeChatModel(discovery.apiRoot, apiKey, model, log);
-    if (chat.supported) webSocketProbe = await probeWebSocket(discovery.apiRoot, apiKey, model, log, { allowFull: true });
     return { route: chat.supported ? { ...chatRouteFor(chat), protocol, autoProtocol: defaultOpenAIProtocol(discovery.apiRoot, model) } : null,
       transient: chat.transient, transientEfforts: chat.transientEfforts || [] };
   }
@@ -5048,7 +5048,8 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
     const shapeLog = bufferedProbeLog();
     [webSocketProbe, earlyShapes] = await Promise.all([
       probeWebSocket(discovery.apiRoot, apiKey, model, webSocketLog, { allowFull: protocol === "auto" }),
-      probeCodexToolShapes((extra) => testResponse(discovery.apiRoot, apiKey, model, null, extra), shapeLog),
+      // 固定 Responses 已轉為一般函式工具，不用原生 Codex 形狀攔截。
+      protocol === "auto" ? probeCodexToolShapes((extra) => testResponse(discovery.apiRoot, apiKey, model, null, extra), shapeLog) : null,
     ]);
     log.write(webSocketLog.text());
     log.write(shapeLog.text());
@@ -5062,12 +5063,6 @@ export async function buildRouteForModel(discovery, apiKey, model, log = console
         log.line("  Chat Completions 也不可用，跳過這個模型。");
         return { route: null, transient: chat.transient, transientEfforts: [] };
       }
-      await testResponse(discovery.apiRoot, apiKey, model, null, {
-        input: "Call report_status exactly once.", tools: [{ type: "function", ...CHAT_PROBE_TOOL.function }],
-        tool_choice: "required", max_output_tokens: 1024,
-      }).catch(() => ({ ok: false, status: 0 }));
-      log.line("Responses 工具呼叫未通過，沒有切換至 Chat。");
-      return { route: null, transient: false, transientEfforts: [] };
     }
   }
 

@@ -5559,6 +5559,7 @@ export async function fetchModelUpstream(
     // 只探測／使用閘道前段 Responses WS。後段由閘道選協定；未接手時仍用原本
     // 的本機轉譯和 HTTP/SSE，不能把 Responses JSON POST 到只收 Messages/Chat 的端點。
     if ((route.translate === "anthropic" || route.translate === "chat") && !route.transport &&
+        route.protocol !== "chat" && route.protocol !== "anthropic" &&
         route.webSocket === true && upstreamWebSocketEnabled && meta.upstreamState &&
         outboundBodyObject.stream === true && !/\/responses\/compact\/?$/.test(incomingUrl.pathname)) {
       let functions;

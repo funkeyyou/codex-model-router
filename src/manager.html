@@ -773,8 +773,8 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 "全選": "Select all",
 "名稱": "Name",
 "介面": "Interface",
-"固定使用所選介面。Responses 會轉換工具格式，遇到錯誤時不會改用 Chat。": "Use the selected API only. Responses adapts tool definitions and never falls back to Chat on errors.",
-"介面選擇套用到本次所有模型。Anthropic 模型請使用自動。": "The selection applies to all models in this batch. Use Auto for Anthropic models.",
+"使用 SUB2API WebSocket 請選 Responses，儲存後重新偵測。固定 Chat 或 Anthropic 時只用 HTTP。": "For SUB2API WebSocket, select Responses, save, then retest. Forced Chat and Anthropic use HTTP only.",
+"介面選擇套用到本次所有模型。": "The selection applies to all models in this batch.",
 "推理強度": "Reasoning effort",
 "輸出": "Output",
 "{value} tokens（沿用官方模板，未實測）": "{value} tokens (from the official template, not measured)",
@@ -5296,11 +5296,11 @@ function modeEffortFields(model, boxes) {
 }
 
 function protocolField(current = "auto", batch = false) {
-  const select = h("select", {}, [["auto", t("自動")], ["responses", "Responses"], ["chat", "Chat Completions"]]
+  const select = h("select", {}, [["auto", t("自動")], ["responses", "Responses"], ["chat", "Chat Completions"], ["anthropic", "Anthropic Messages"]]
     .map(([value, text]) => h("option", { value, selected: current === value, text })));
   const node = h("label", { class: "field" }, h("span", { text: t("介面") }), select,
-    h("span", { class: "hint", text: t("固定使用所選介面。Responses 會轉換工具格式，遇到錯誤時不會改用 Chat。") }),
-    batch ? h("span", { class: "hint", text: t("介面選擇套用到本次所有模型。Anthropic 模型請使用自動。") }) : null);
+    h("span", { class: "hint", text: t("使用 SUB2API WebSocket 請選 Responses，儲存後重新偵測。固定 Chat 或 Anthropic 時只用 HTTP。") }),
+    batch ? h("span", { class: "hint", text: t("介面選擇套用到本次所有模型。") }) : null);
   return { node, select };
 }
 
@@ -5338,7 +5338,7 @@ function openEditModel(model) {
   const background = codexConnected() ? modelBackgroundFields(model) : null;
   const maxContext = model.transport === "claude-cli" ? 1000000 : TOKEN_LIMITS.maxContext;
   const name = h("input", { type: "text", value: model.displayName, maxlength: "80" });
-  const protocol = ["chat", "responses"].includes(model.transport) ? protocolField(model.protocol) : null;
+  const protocol = ["chat", "responses", "anthropic"].includes(model.transport) ? protocolField(model.protocol) : null;
   const limits = limitFields({
     context: model.contextWindow,
     output: model.outputTokens,
@@ -5384,6 +5384,9 @@ function openEditModel(model) {
       modal.close();
       runJob("detect-websocket", { slug: model.slug }, { title: t("偵測 WebSocket：{name}", { name: model.displayName }) });
     } }, icon("refresh"), t("重新偵測")))) : null;
+  if (protocol && webSocketField) protocol.select.addEventListener("change", () => {
+    webSocketField.hidden = protocol.select.value !== (model.protocol || "auto");
+  });
   // 推理強度：探測只認得標準檔位，其他檔位（例如 Gemini 的 Extra High）讓使用者自行勾選。
   const effortBoxes = model.effortsConfigurable
     ? EFFORTS.map((effort) => ({ effort, box: h("input", { type: "checkbox", checked: (model.efforts || []).includes(effort) }) }))
@@ -5424,7 +5427,7 @@ function openEditModel(model) {
       if (result.contextWindow != null && result.contextWindow !== model.contextWindow) params.contextWindow = result.contextWindow;
       if (result.maxOutputTokens != null && result.maxOutputTokens !== model.outputTokens) params.maxOutputTokens = result.maxOutputTokens;
       if (fastBox && fastBox.checked !== Boolean(model.fast)) params.fast = fastBox.checked;
-      if (webSocketBox && webSocketBox.checked !== Boolean(model.webSocket)) params.webSocket = webSocketBox.checked;
+      if (!params.protocol && webSocketBox && webSocketBox.checked !== Boolean(model.webSocket)) params.webSocket = webSocketBox.checked;
       if (effortBoxes) {
         const efforts = modes.available();
         if (!efforts.length && model.efforts?.length) { toast(t("至少要保留一個推理強度。"), "error"); return; }
